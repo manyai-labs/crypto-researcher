@@ -29,13 +29,22 @@ def test_dashboard_html_and_core_api_endpoints(tmp_path: Path) -> None:
     assert "btn-propose-shadow" in r_html.text
     assert "btn-draft-postmortem" in r_html.text
 
-    # 2. Overview returns 50 protocols & intact ledger
+    # 2. Overview returns 50 protocols, intact ledger, and auth_enabled=False locally
     r_ov = client.get("/api/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
+    assert ov["auth_enabled"] is False
     assert ov["protocols_total"] == 50
     assert ov["gate_d2_passed"] == 50
     assert ov["ledger"]["intact"] is True
+
+    # 2b. Vendored TradingView Lightweight Charts JS serves cleanly with cache headers
+    r_vendor = client.get("/static/vendor/lightweight-charts.standalone.production.js")
+    assert r_vendor.status_code == 200
+    assert "javascript" in r_vendor.headers.get("content-type", "")
+    assert "max-age=86400" in r_vendor.headers.get("cache-control", "")
+    assert "LightweightCharts" in r_vendor.text
+    assert "addCandlestickSeries" in r_vendor.text
 
     # 3. Protocols list returns all 50 with Tradoor deep-links
     r_prots = client.get("/api/protocols")
@@ -323,10 +332,14 @@ def test_dashboard_cookie_session_auth_flow_and_healthz(tmp_path: Path, monkeypa
     )
     client = TestClient(app)
 
-    # 1. /healthz and /login remain accessible without session
+    # 1. /healthz, /login, and vendored Lightweight Charts static JS remain accessible without session
     assert client.get("/healthz").status_code == 200
     assert client.get("/login").status_code == 200
     assert "CRUX INTELLIGENCE" in client.get("/login").text
+    r_vendor_auth = client.get("/static/vendor/lightweight-charts.standalone.production.js")
+    assert r_vendor_auth.status_code == 200
+    assert "javascript" in r_vendor_auth.headers.get("content-type", "")
+    assert "LightweightCharts" in r_vendor_auth.text
 
     # 2. Unauthenticated browser redirects to /login; API returns 401
     r_redir = client.get("/", follow_redirects=False)
@@ -339,12 +352,13 @@ def test_dashboard_cookie_session_auth_flow_and_healthz(tmp_path: Path, monkeypa
     # 4. Wrong password rejected with 401
     assert client.post("/api/auth/login", json={"username": "ali", "password": "wrong"}).status_code == 401
 
-    # 5. Valid credentials set HttpOnly cookie and grant full access
+    # 5. Valid credentials set HttpOnly cookie and grant full access (and /api/overview exposes auth_enabled=True)
     r_ok = client.post("/api/auth/login", json={"username": "ali", "password": "StrongTestPass!2026"})
     assert r_ok.status_code == 200
     assert "crux_session" in r_ok.cookies
     assert client.get("/").status_code == 200
     assert client.get("/api/opportunities").status_code == 200
+    assert client.get("/api/overview").json()["auth_enabled"] is True
 
     # 6. Logout clears session cookie cleanly (also works when CRUX_PUBLIC_READONLY=1 is set)
     monkeypatch.setenv("CRUX_PUBLIC_READONLY", "1")
@@ -369,3 +383,306 @@ def test_dashboard_cookie_session_auth_flow_and_healthz(tmp_path: Path, monkeypa
         headers={"X-Forwarded-For": "198.51.100.99"},
     )
     assert r_throttled.status_code == 429
+
+
+def test_charts_time_dedupe_invalidation_decimal_and_interval_defaults(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify TradingView Lightweight Charts candle contract: ascending unique epoch-sec time, Decimal invalidation, interval defaults."""
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from crux.opportunities.charts import (
+        normalize_and_dedupe_candles,
+        parse_invalidation_price_decimal,
+        resolve_chart_hours,
+    )
+
+    # 1. Interval default lookback hours and 12..336 clamping
+    assert resolve_chart_hours("15m", None) == 48
+    assert resolve_chart_hours("1h", None) == 72
+    assert resolve_chart_hours("4h", None) == 168
+    assert resolve_chart_hours("15m", 6) == 12
+    assert resolve_chart_hours("4h", 500) == 336
+    assert resolve_chart_hours("15m", 24) == 24
+
+    # 2. Pure Decimal invalidation parser handles direct, relative %, micro-cap/huge fixed-point, and rejects invalid/non-price values
+    assert parse_invalidation_price_decimal("63.50") == "63.50"
+    assert parse_invalidation_price_decimal("$63.50") == "63.50"
+    assert parse_invalidation_price_decimal("Price closes above $55") == "55"
+    assert parse_invalidation_price_decimal("Price closes above $63.50.") == "63.50"
+    rel_aave = parse_invalidation_price_decimal(
+        "Invalidated if top-whale net skew flips below 0% or AAVE closes >8% below $250.5"
+    )
+    assert rel_aave is not None and Decimal(rel_aave) == Decimal("230.46")
+    rel_above = parse_invalidation_price_decimal("closes >8% above $50.00")
+    assert rel_above is not None and Decimal(rel_above) == Decimal("54")
+    # Micro-cap & huge-base computed rules preserve exact fixed-point & fractional precision without truncation
+    assert parse_invalidation_price_decimal("closes >8% below $0.00000010") == "0.000000092"
+    rel_huge = parse_invalidation_price_decimal("closes >8% below $1000000000000000000000000000000.25")
+    assert rel_huge == "920000000000000000000000000000.23"
+    # Invalid / negative / zero relative percentage MUST fail closed (never fall through to base $50!)
+    assert parse_invalidation_price_decimal("Price closes -8% below $50") is None
+    assert parse_invalidation_price_decimal("closes 100% below $50") is None
+    assert parse_invalidation_price_decimal("closes 0% below $50") is None
+    assert parse_invalidation_price_decimal("closes 150% above $50") is None
+    # Non-price metric clauses (fees, TVL, volume, OI, etc.) rejected unless separate explicit price clause exists
+    assert parse_invalidation_price_decimal("Fees drop below $55", reference_price_usd=Decimal("50")) is None
+    assert parse_invalidation_price_decimal("TVL drops below $55", reference_price_usd=Decimal("50")) is None
+    assert parse_invalidation_price_decimal("Open interest falls below $55", reference_price_usd=Decimal("50")) is None
+    assert (
+        parse_invalidation_price_decimal(
+            "Invalidated if fees drop below $55 or price closes below $48",
+            reference_price_usd=Decimal("50"),
+        )
+        == "48"
+    )
+    assert parse_invalidation_price_decimal("Closes below $244.00") == "244.00"
+    assert (
+        parse_invalidation_price_decimal(
+            "Invalidated if 7d fee run-rate drops below 1.2x 30d pace (< $1,200,000/wk)"
+        )
+        is None
+    )
+    assert parse_invalidation_price_decimal("Fees drop below $1,234.56/day") is None
+    assert parse_invalidation_price_decimal("Invalidated if TVL drops under $5M") is None
+    assert parse_invalidation_price_decimal("Invalidated if Snapshot proposal fails quorum") is None
+    assert (
+        parse_invalidation_price_decimal(
+            "Invalidated if notional exceeds $500,000",
+            min_price_usd=Decimal("50"),
+            max_price_usd=Decimal("60"),
+        )
+        is None
+    )
+
+    # 3. Candle normalization sorts strictly ascending and deduplicates by epoch-second `time`
+    raw_unsorted = [
+        {"t": 1700007200000, "o": "60", "h": "62", "l": "59", "c": "61", "v": "100"},
+        {"t": 1700003600000, "o": "58", "h": "59", "l": "57", "c": "58.5", "v": "50"},
+        {"t": 1700003600000, "o": "58", "h": "60", "l": "57", "c": "59.5", "v": "75"},  # duplicate ts -> last wins
+    ]
+    norm = normalize_and_dedupe_candles(raw_unsorted)
+    assert [c["time"] for c in norm] == [1700003600, 1700007200]
+    assert norm[0]["c"] == "59.5"
+    assert norm[0]["t"] == 1700003600000
+    assert set(norm[0].keys()) == {"time", "t", "iso", "o", "h", "l", "c", "v"}
+
+    # 4. GET /api/charts/{symbol} returns ascending deduplicated epoch-sec candles, default/explicit lookbacks, and Decimal invalidation_price_usd
+    monkeypatch.setattr("crux.opportunities.charts._CANDLE_CACHE", {})
+    captured_hl_reqs: list[dict] = []
+
+    async def _fake_hl_post(_url: str, **kwargs):
+        captured_hl_reqs.append(kwargs.get("json_body", {}))
+        return SimpleNamespace(
+            status_code=200,
+            data=[
+                {"t": 1700007200000, "o": "59.0", "h": "60.5", "l": "58.0", "c": "58.5", "v": "1400"},
+                {"t": 1700003600000, "o": "59.5", "h": "60.0", "l": "58.8", "c": "59.0", "v": "900"},
+                {"t": 1700003600000, "o": "59.5", "h": "60.2", "l": "58.8", "c": "59.2", "v": "950"},
+                {"t": 1700010800000, "o": "58.5", "h": "59.0", "l": "56.0", "c": "56.24", "v": "2200"},
+            ],
+        )
+
+    monkeypatch.setattr("crux.opportunities.charts.proxy_aware_post", _fake_hl_post)
+
+    app = create_dashboard_app(
+        vault_dir=Path("crux-vault"),
+        ledger_path=tmp_path / "ledger.jsonl",
+        db_path=tmp_path / "crux.db",
+        shadow_db_path=tmp_path / "shadow.db",
+    )
+    client = TestClient(app)
+
+    r_15m = client.get(
+        "/api/charts/HYPE",
+        params={
+            "interval": "15m",
+            "ref_price": "59.20",
+            "direction": "SHORT / FADE",
+            "invalidation_text": "Price closes above $63.50",
+        },
+    )
+    assert r_15m.status_code == 200
+    d_15m = r_15m.json()
+    assert d_15m["symbol"] == "HYPE"
+    assert d_15m["interval"] == "15m"
+    assert d_15m["hours"] == 48
+    assert d_15m["invalidation_price_usd"] == "63.50"
+    assert d_15m["change_since_ref_pct"] == "5.00"
+    times = [c["time"] for c in d_15m["candles"]]
+    assert times == sorted(set(times))
+    assert times == [1700003600, 1700007200, 1700010800]
+    assert all(isinstance(c["time"], int) and c["time"] == c["t"] // 1000 for c in d_15m["candles"])
+    req_15m = captured_hl_reqs[-1]["req"]
+    assert req_15m["interval"] == "15m"
+    assert req_15m["endTime"] - req_15m["startTime"] == 48 * 3600 * 1000
+
+    # 1h defaults to 72h, 4h defaults to 168h, explicit 336h is accepted, out-of-bounds rejected
+    r_1h = client.get("/api/charts/HYPE?interval=1h")
+    assert r_1h.status_code == 200
+    assert r_1h.json()["hours"] == 72
+    req_1h = captured_hl_reqs[-1]["req"]
+    assert req_1h["endTime"] - req_1h["startTime"] == 72 * 3600 * 1000
+
+    r_4h = client.get("/api/charts/HYPE?interval=4h")
+    assert r_4h.status_code == 200
+    assert r_4h.json()["hours"] == 168
+    assert r_4h.json()["invalidation_price_usd"] is None
+    req_4h = captured_hl_reqs[-1]["req"]
+    assert req_4h["endTime"] - req_4h["startTime"] == 168 * 3600 * 1000
+
+    r_336 = client.get("/api/charts/HYPE?interval=4h&hours=336")
+    assert r_336.status_code == 200
+    assert r_336.json()["hours"] == 336
+    req_336 = captured_hl_reqs[-1]["req"]
+    assert req_336["endTime"] - req_336["startTime"] == 336 * 3600 * 1000
+
+    assert client.get("/api/charts/HYPE?interval=4h&hours=337").status_code == 422
+    assert client.get("/api/charts/HYPE?interval=15m&hours=11").status_code == 422
+
+    # Card/chart invalidation consistency: when ref_price is provided, candle highs/lows never widen the ref acceptance band
+    # Here ref_price=20 -> band [8, 50], candles sit around 56..60.5; $55 is outside ref_price band so chart MUST agree with card (None)
+    r_band = client.get(
+        "/api/charts/HYPE",
+        params={"interval": "15m", "ref_price": "20", "invalidation_text": "Price closes above $55"},
+    )
+    assert r_band.status_code == 200
+    assert r_band.json()["invalidation_price_usd"] is None
+
+    # 5. DefiLlama fallback computes interval-specific point span & spacing and preserves served hours
+    monkeypatch.setattr("crux.opportunities.charts._CANDLE_CACHE", {})
+    captured_llama_urls: list[str] = []
+
+    async def _empty_hl_post(_url: str, **_kwargs):
+        return SimpleNamespace(status_code=200, data=[])
+
+    async def _fake_llama_get(url: str, **_kwargs):
+        captured_llama_urls.append(url)
+        step_s = 900 if "period=15m" in url else (14400 if "period=4h" in url else 3600)
+        return SimpleNamespace(
+            status_code=200,
+            data={
+                "coins": {
+                    "ethereum:0x7Fc66500c84A76Ad7e9c93437bFc5Ac33E2DDaE9": {
+                        "prices": [
+                            {"timestamp": 1700000000, "price": 248.0},
+                            {"timestamp": 1700000000 + step_s, "price": 250.5},
+                            {"timestamp": 1700000000 + 2 * step_s, "price": 252.0},
+                        ]
+                    }
+                }
+            },
+        )
+
+    monkeypatch.setattr("crux.opportunities.charts.proxy_aware_post", _empty_hl_post)
+    monkeypatch.setattr("crux.opportunities.charts.proxy_aware_get", _fake_llama_get)
+
+    r_llama_15m = client.get("/api/charts/AAVE?interval=15m&hours=120")
+    assert r_llama_15m.status_code == 200
+    d_llama_15m = r_llama_15m.json()
+    assert d_llama_15m["source"] == "defillama_spot"
+    assert d_llama_15m["hours"] == 84  # 336 capped 15m points = 84h, preserved (not overwritten to 120!)
+    assert "period=15m&span=336" in captured_llama_urls[-1]
+    assert d_llama_15m["candles"][1]["time"] - d_llama_15m["candles"][0]["time"] == 900
+
+    r_llama_4h = client.get("/api/charts/AAVE?interval=4h&hours=12")
+    assert r_llama_4h.status_code == 200
+    d_llama_4h = r_llama_4h.json()
+    assert d_llama_4h["hours"] == 12
+    assert "period=4h&span=3" in captured_llama_urls[-1]
+    assert d_llama_4h["candles"][1]["time"] - d_llama_4h["candles"][0]["time"] == 14400
+
+    r_llama_4h_ceil = client.get("/api/charts/AAVE?interval=4h&hours=14")
+    assert r_llama_4h_ceil.status_code == 200
+    d_llama_4h_ceil = r_llama_4h_ceil.json()
+    assert d_llama_4h_ceil["hours"] == 16  # ceil(14/4)=4 points * 4h = 16h served
+    assert "period=4h&span=4" in captured_llama_urls[-1]
+    assert d_llama_4h_ceil["candles"][1]["time"] - d_llama_4h_ceil["candles"][0]["time"] == 14400
+
+    # 6. GET /api/opportunities enriches each setup with authoritative Decimal invalidation_price_usd
+    from datetime import datetime, timedelta, timezone
+
+    from crux.schemas.opportunity import (
+        HorizonBucket,
+        InvalidationRule,
+        LinkageStatus,
+        OpportunitySetup,
+        OpportunitySubScores,
+        SetupDirection,
+        SignalEngine,
+    )
+    from crux.storage.bitemporal import BiTemporalStore
+
+    store = BiTemporalStore(tmp_path / "crux.db")
+    now = datetime.now(timezone.utc)
+    store.upsert_opportunity_setup(
+        OpportunitySetup(
+            setup_id="OPP-INV-AAVE-1",
+            asset_symbol="AAVE",
+            protocol_slug="aave",
+            display_name="Aave",
+            linkage_status=LinkageStatus.REGISTRY_VERIFIED,
+            direction=SetupDirection.LONG,
+            primary_engine=SignalEngine.HL_WHALES,
+            engines_fired=[SignalEngine.HL_WHALES],
+            score=Decimal("82.0"),
+            sub_scores=OpportunitySubScores(whale_skew_pts=Decimal("52")),
+            horizon=HorizonBucket.SQUEEZE_3D,
+            reference_price_usd=Decimal("250.5"),
+            btc_benchmark_price_usd=Decimal("95000"),
+            why_now="Whales long [E-0123456789ab].",
+            invalidation=InvalidationRule(
+                condition="Invalidated if top-whale net skew flips below 0% or AAVE closes >8% below $250.5",
+                metric="whale_skew_pct",
+                threshold_value="< 0%",
+                horizon_days=3,
+            ),
+            bear_risk="Reversal risk [E-0123456789ab].",
+            bear_gate_d2_passed=True,
+            receipt_ids=["E-0123456789ab"],
+            venue_links={},
+            created_at_utc=now,
+            resolve_at_utc=now + timedelta(days=3),
+        )
+    )
+    store.upsert_opportunity_setup(
+        OpportunitySetup(
+            setup_id="OPP-INV-FEE-2",
+            asset_symbol="UNI",
+            protocol_slug="uniswap",
+            display_name="Uniswap",
+            linkage_status=LinkageStatus.REGISTRY_VERIFIED,
+            direction=SetupDirection.LONG,
+            primary_engine=SignalEngine.FEE_BREAKOUTS,
+            engines_fired=[SignalEngine.FEE_BREAKOUTS],
+            score=Decimal("76.0"),
+            sub_scores=OpportunitySubScores(fee_accel_pts=Decimal("50")),
+            horizon=HorizonBucket.SWING_14D,
+            reference_price_usd=Decimal("10.0"),
+            btc_benchmark_price_usd=Decimal("95000"),
+            why_now="Fees accelerating [E-abcdef012345].",
+            invalidation=InvalidationRule(
+                condition="Invalidated if 7d fee run-rate drops below 1.2x 30d pace (< $1,200,000/wk)",
+                metric="fee_accel_7d_vs_30d_x",
+                threshold_value="< 1.20x",
+                horizon_days=14,
+            ),
+            bear_risk="Fee decay risk [E-abcdef012345].",
+            bear_gate_d2_passed=True,
+            receipt_ids=["E-abcdef012345"],
+            venue_links={},
+            created_at_utc=now,
+            resolve_at_utc=now + timedelta(days=14),
+        )
+    )
+    r_opps = client.get("/api/opportunities")
+    assert r_opps.status_code == 200
+    opps_payload = r_opps.json()
+    by_id = {s["setup_id"]: s for s in opps_payload["setups"]}
+    top_by_id = {s["setup_id"]: s for s in opps_payload["top_setups"]}
+    assert Decimal(by_id["OPP-INV-AAVE-1"]["invalidation_price_usd"]) == Decimal("230.46")
+    assert Decimal(top_by_id["OPP-INV-AAVE-1"]["invalidation_price_usd"]) == Decimal("230.46")
+    assert by_id["OPP-INV-FEE-2"]["invalidation_price_usd"] is None
+    assert top_by_id["OPP-INV-FEE-2"]["invalidation_price_usd"] is None

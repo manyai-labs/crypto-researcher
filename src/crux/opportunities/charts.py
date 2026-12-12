@@ -7,9 +7,10 @@ Hard Invariants:
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timezone
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Any
 
 from ..proxy.clients.transport import proxy_aware_get, proxy_aware_post
@@ -18,10 +19,173 @@ from .universe import to_decimal
 _HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 _COINS_LLAMA_CHART_BASE = "https://coins.llama.fi/chart"
 
+DEFAULT_HOURS_BY_INTERVAL: dict[str, int] = {
+    "15m": 48,
+    "1h": 72,
+    "4h": 168,
+}
+MIN_CHART_HOURS = 12
+MAX_CHART_HOURS = 336
+MAX_LLAMA_SPAN = 336
+
+_PLAIN_PRICE_RE = re.compile(r"^\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s*$")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[;\n]+|,\s+(?=[A-Za-z])|\b(?:or|and|while)\b)", re.IGNORECASE)
+_NON_PRICE_METRIC_RE = re.compile(
+    r"\b(?:fees?|tvl|revenue|volume|vol|depth|slippage|oi|open\s+interest|"
+    r"inflows?|outflows?|unlocks?|market\s+cap|mcap|fdv|notional|liquidity|run-?rate)\b",
+    re.IGNORECASE,
+)
+_PCT_RELATIVE_PRICE_RE = re.compile(
+    r"(?:>=|≥|>|more\s+than|over)?\s*(?<![0-9.+-])([+-]?[0-9]+(?:\.[0-9]+)?)\s*%\s*(below|under|above|over)\s*"
+    r"\$([0-9][0-9,]*(?:\.[0-9]+)?)"
+    r"(?![0-9,])(?!\.[0-9])"
+    r"(?!\s*(?:[KMBT]\b|million\b|billion\b|thousand\b|/\s*(?:wk|week|day|d|mo|month|yr|year)\b))",
+    re.IGNORECASE,
+)
+_DOLLAR_PRICE_RE = re.compile(
+    r"\$([0-9][0-9,]*(?:\.[0-9]+)?)"
+    r"(?![0-9,])(?!\.[0-9])"
+    r"(?!\s*(?:[KMBT]\b|million\b|billion\b|thousand\b|/\s*(?:wk|week|day|d|mo|month|yr|year)\b))",
+    re.IGNORECASE,
+)
+
 _CANDLE_CACHE: dict[tuple[str, str, int], tuple[int, dict[str, Any]]] = {}
 _MARK_PRICE_CACHE: tuple[int, dict[str, Decimal]] | None = None
 _CANDLE_TTL_SEC = 120
 _MARK_TTL_SEC = 30
+
+
+def resolve_chart_hours(interval: str, hours: int | None = None) -> int:
+    """Resolve default lookback hours per interval (15m->48h, 1h->72h, 4h->168h) bounded to 12..336."""
+    default_h = DEFAULT_HOURS_BY_INTERVAL.get(interval, 72)
+    chosen = default_h if hours is None else hours
+    return max(MIN_CHART_HOURS, min(chosen, MAX_CHART_HOURS))
+
+
+def _format_decimal_fixed(val: Decimal) -> str:
+    """Serialize any finite Decimal in exact fixed-point form without lossy display quantization."""
+    text = format(val, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def parse_invalidation_price_decimal(
+    invalidation_text: str | None,
+    *,
+    reference_price_usd: Decimal | None = None,
+    min_price_usd: Decimal | None = None,
+    max_price_usd: Decimal | None = None,
+) -> str | None:
+    """Extract an invalidation trigger price in exact Decimal (ZERO float arithmetic).
+
+    Supports:
+    - Direct numeric / dollar values (e.g. `"63.50"`, `"$63.50"`, `"Price closes above $55"`)
+    - Relative percentage thresholds (e.g. `"closes >8% below $250.5"` -> `"230.46"`)
+    - Rejects non-price notional/run-rate strings (e.g. `"$1,200,000/wk"`, `"$5M TVL"`)
+    - Applies optional scale-compatibility check (`0.4x .. 2.5x`) against chart/reference prices.
+    """
+    if not invalidation_text or not invalidation_text.strip():
+        return None
+    text = invalidation_text.strip()
+
+    parsed: Decimal | None = None
+    computed = False
+
+    m_plain = _PLAIN_PRICE_RE.match(text)
+    if m_plain:
+        val = to_decimal(m_plain.group(1).replace(",", ""), default=Decimal("-1"))
+        if val.is_finite() and val > Decimal("0"):
+            parsed = val
+    else:
+        for raw_clause in _CLAUSE_SPLIT_RE.split(text):
+            clause = raw_clause.strip()
+            if not clause or _NON_PRICE_METRIC_RE.search(clause):
+                continue
+            m_rel = _PCT_RELATIVE_PRICE_RE.search(clause)
+            if m_rel:
+                pct = to_decimal(m_rel.group(1), default=Decimal("-1"))
+                side = m_rel.group(2).lower()
+                base = to_decimal(m_rel.group(3).replace(",", ""), default=Decimal("-1"))
+                if not (
+                    pct.is_finite()
+                    and base.is_finite()
+                    and Decimal("0") < pct < Decimal("100")
+                    and base > Decimal("0")
+                ):
+                    return None
+                with localcontext() as ctx:
+                    ctx.prec = max(28, len(str(base)) + len(str(pct)) + 10)
+                    factor = (
+                        Decimal("1") - (pct / Decimal("100"))
+                        if side in {"below", "under"}
+                        else Decimal("1") + (pct / Decimal("100"))
+                    )
+                    parsed = base * factor
+                computed = True
+                break
+            m_usd = _DOLLAR_PRICE_RE.search(clause)
+            if m_usd:
+                val = to_decimal(m_usd.group(1).replace(",", ""), default=Decimal("-1"))
+                if val.is_finite() and val > Decimal("0"):
+                    parsed = val
+                    break
+
+    if parsed is None or not parsed.is_finite() or parsed <= Decimal("0"):
+        return None
+
+    low_candidates = [p for p in (min_price_usd, reference_price_usd) if p is not None and p > Decimal("0")]
+    high_candidates = [p for p in (max_price_usd, reference_price_usd) if p is not None and p > Decimal("0")]
+    if low_candidates and high_candidates:
+        low_bound = min(low_candidates) * Decimal("0.4")
+        high_bound = max(high_candidates) * Decimal("2.5")
+        if parsed < low_bound or parsed > high_bound:
+            return None
+
+    return _format_decimal_fixed(parsed) if computed else format(parsed, "f")
+
+
+def normalize_and_dedupe_candles(candles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure every candle has integer epoch-second `time`, sorted strictly ascending & deduplicated."""
+    by_time: dict[int, dict[str, Any]] = {}
+    for row in candles:
+        if not isinstance(row, dict):
+            continue
+        raw_time = row.get("time")
+        raw_t = row.get("t")
+        if raw_time is not None:
+            t_s = int(to_decimal(raw_time))
+            t_ms = int(to_decimal(raw_t)) if raw_t is not None else t_s * 1000
+        elif raw_t is not None:
+            t_ms = int(to_decimal(raw_t))
+            t_s = t_ms // 1000
+        else:
+            continue
+        if t_s <= 0:
+            continue
+        o_px = to_decimal(row.get("o"))
+        h_px = to_decimal(row.get("h"))
+        l_px = to_decimal(row.get("l"))
+        c_px = to_decimal(row.get("c"))
+        v_val = to_decimal(row.get("v"))
+        if c_px <= Decimal("0"):
+            continue
+        if o_px <= Decimal("0"):
+            o_px = c_px
+        hi_px = max(h_px, o_px, c_px) if h_px > Decimal("0") else max(o_px, c_px)
+        lo_px = min(l_px, o_px, c_px) if l_px > Decimal("0") else min(o_px, c_px)
+        iso_str = str(row.get("iso") or datetime.fromtimestamp(t_s, tz=timezone.utc).strftime("%m-%d %H:%M"))
+        by_time[t_s] = {
+            "time": t_s,
+            "t": t_ms,
+            "iso": iso_str,
+            "o": str(o_px),
+            "h": str(hi_px),
+            "l": str(lo_px),
+            "c": str(c_px),
+            "v": str(v_val if v_val >= Decimal("0") else Decimal("0")),
+        }
+    return [by_time[ts] for ts in sorted(by_time)]
 
 
 async def fetch_live_hl_mark_prices(*, use_cache: bool = True) -> dict[str, Decimal]:
@@ -75,22 +239,26 @@ def _summarize_candles(
     source: str,
     interval: str,
     candles: list[dict[str, Any]],
+    hours: int | None = None,
 ) -> dict[str, Any]:
-    if not candles:
+    served_hours = resolve_chart_hours(interval, None) if hours is None else hours
+    normalized = normalize_and_dedupe_candles(candles)
+    if not normalized:
         return {
             "symbol": symbol,
             "source": source,
             "interval": interval,
+            "hours": served_hours,
             "candles": [],
             "latest_price": None,
             "change_period_pct": None,
             "high_period": None,
             "low_period": None,
         }
-    highs = [to_decimal(c["h"]) for c in candles]
-    lows = [to_decimal(c["l"]) for c in candles]
-    first_c = to_decimal(candles[0]["o"])
-    last_c = to_decimal(candles[-1]["c"])
+    highs = [to_decimal(c["h"]) for c in normalized]
+    lows = [to_decimal(c["l"]) for c in normalized]
+    first_c = to_decimal(normalized[0]["o"])
+    last_c = to_decimal(normalized[-1]["c"])
     chg_pct: str | None = None
     if first_c > Decimal("0"):
         pct = (((last_c - first_c) / first_c) * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
@@ -99,7 +267,8 @@ def _summarize_candles(
         "symbol": symbol,
         "source": source,
         "interval": interval,
-        "candles": candles,
+        "hours": served_hours,
+        "candles": normalized,
         "latest_price": str(last_c),
         "change_period_pct": chg_pct,
         "high_period": str(max(highs)),
@@ -110,14 +279,14 @@ def _summarize_candles(
 async def fetch_asset_mini_chart(
     *,
     symbol: str,
-    hours: int = 72,
+    hours: int | None = None,
     interval: str = "1h",
     defillama_coin_key: str | None = None,
     use_cache: bool = True,
 ) -> dict[str, Any]:
-    """Fetch 72h 1h OHLCV candles from Hyperliquid (or DefiLlama spot chart fallback)."""
+    """Fetch OHLCV candles from Hyperliquid (or DefiLlama spot chart fallback) for Lightweight Charts."""
     sym = symbol.strip().upper()
-    clamped_hours = max(12, min(hours, 168))
+    clamped_hours = resolve_chart_hours(interval, hours)
     cache_key = (sym, interval, clamped_hours)
     now_s = int(time.time())
     if use_cache and cache_key in _CANDLE_CACHE:
@@ -129,6 +298,7 @@ async def fetch_asset_mini_chart(
     start_ms = (now_s - clamped_hours * 3600) * 1000
     candles: list[dict[str, Any]] = []
     source = "hyperliquid"
+    served_hours = clamped_hours
 
     try:
         resp = await proxy_aware_post(
@@ -150,12 +320,14 @@ async def fetch_asset_mini_chart(
                 c_px = to_decimal(row.get("c"))
                 v_val = to_decimal(row.get("v"))
                 t_ms = int(to_decimal(row.get("t")))
-                if c_px <= Decimal("0") or t_ms <= 0:
+                t_s = t_ms // 1000
+                if c_px <= Decimal("0") or t_ms <= 0 or t_s <= 0:
                     continue
                 candles.append(
                     {
+                        "time": t_s,
                         "t": t_ms,
-                        "iso": datetime.fromtimestamp(t_ms // 1000, tz=timezone.utc).strftime("%m-%d %H:%M"),
+                        "iso": datetime.fromtimestamp(t_s, tz=timezone.utc).strftime("%m-%d %H:%M"),
                         "o": str(o_px),
                         "h": str(h_px),
                         "l": str(l_px),
@@ -170,7 +342,19 @@ async def fetch_asset_mini_chart(
     if not candles and defillama_coin_key:
         source = "defillama_spot"
         try:
-            url = f"{_COINS_LLAMA_CHART_BASE}/{defillama_coin_key}?period=1h&span={clamped_hours}"
+            if interval == "15m":
+                llama_period = "15m"
+                llama_span = max(2, min(clamped_hours * 4, MAX_LLAMA_SPAN))
+                served_hours = max(1, llama_span // 4)
+            elif interval == "4h":
+                llama_period = "4h"
+                llama_span = max(2, min((clamped_hours + 3) // 4, MAX_LLAMA_SPAN))
+                served_hours = llama_span * 4
+            else:
+                llama_period = "1h"
+                llama_span = max(2, min(clamped_hours, MAX_LLAMA_SPAN))
+                served_hours = llama_span
+            url = f"{_COINS_LLAMA_CHART_BASE}/{defillama_coin_key}?period={llama_period}&span={llama_span}"
             resp2 = await proxy_aware_get(
                 url,
                 allow_hosts={"coins.llama.fi"},
@@ -190,6 +374,7 @@ async def fetch_asset_mini_chart(
                     lo = min(prev_px, px)
                     candles.append(
                         {
+                            "time": ts_s,
                             "t": ts_s * 1000,
                             "iso": datetime.fromtimestamp(ts_s, tz=timezone.utc).strftime("%m-%d %H:%M"),
                             "o": str(prev_px),
@@ -202,7 +387,13 @@ async def fetch_asset_mini_chart(
         except Exception:
             candles = []
 
-    result = _summarize_candles(symbol=sym, source=source, interval=interval, candles=candles)
-    if candles:
+    result = _summarize_candles(
+        symbol=sym,
+        source=source,
+        interval=interval,
+        candles=candles,
+        hours=served_hours,
+    )
+    if result["candles"]:
         _CANDLE_CACHE[cache_key] = (now_s, result)
     return result
