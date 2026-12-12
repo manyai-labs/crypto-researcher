@@ -71,9 +71,9 @@ fi
 TS="$(date -u '+%Y%m%dT%H%M%SZ')"
 CONTAINER_TMP="/tmp/crux-backup-${TS}"
 
-# 1. Perform WAL-safe online SQLite backups + SHA-256 ledger snapshot inside container
-docker exec "$CONTAINER" python - "$CONTAINER_TMP" <<'PY'
-import os, shutil, sqlite3, sys
+# 1. Perform WAL-safe online SQLite backups + SHA-256 ledger snapshot inside container (-i required for stdin heredoc)
+SNAP_OUT="$(docker exec -i "$CONTAINER" python - "$CONTAINER_TMP" <<'PY'
+import shutil, sqlite3, sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
@@ -94,8 +94,13 @@ ledger_path = Path("/runtime/ledger/ledger.jsonl")
 if ledger_path.exists():
     shutil.copy2(ledger_path, out_dir / "ledger.jsonl")
 
-print("SNAP_OK", sorted(p.name for p in out_dir.iterdir()))
+files = sorted(p.name for p in out_dir.iterdir())
+if "crux.db" not in files:
+    raise SystemExit(f"Expected crux.db in backup snapshot, found: {files}")
+print("SNAP_OK", files)
 PY
+)"
+echo "$SNAP_OUT" | grep -q "SNAP_OK"
 
 # 2. Copy snapshot out of container, compress, and encrypt with AES-256-CBC + PBKDF2
 docker cp "${CONTAINER}:${CONTAINER_TMP}/." "${TMP_DIR}/"
