@@ -197,14 +197,18 @@ class BiTemporalStore:
                     direction TEXT NOT NULL,
                     entry_price_usd TEXT NOT NULL,
                     invalidation_price_usd TEXT,
+                    target_price_usd TEXT,
                     size_usd TEXT,
+                    trade_mode TEXT NOT NULL DEFAULT 'manual',
                     notes TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'OPEN',
                     opened_at_utc TEXT NOT NULL,
                     closed_at_utc TEXT,
                     exit_price_usd TEXT,
                     realized_pnl_pct TEXT,
-                    realized_pnl_usd TEXT
+                    realized_pnl_usd TEXT,
+                    stop_alert_sent_at_utc TEXT,
+                    target_alert_sent_at_utc TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_journal_status_opened
                     ON trade_journal(status, opened_at_utc DESC);
@@ -225,6 +229,15 @@ class BiTemporalStore:
                     conn.execute("ALTER TABLE opportunity_setups ADD COLUMN unlock_days_away INTEGER;")
                 if "unlock_pct_supply" not in opp_cols:
                     conn.execute("ALTER TABLE opportunity_setups ADD COLUMN unlock_pct_supply TEXT;")
+                journal_cols = {row["name"] for row in conn.execute("PRAGMA table_info(trade_journal)").fetchall()}
+                if "target_price_usd" not in journal_cols:
+                    conn.execute("ALTER TABLE trade_journal ADD COLUMN target_price_usd TEXT;")
+                if "trade_mode" not in journal_cols:
+                    conn.execute("ALTER TABLE trade_journal ADD COLUMN trade_mode TEXT NOT NULL DEFAULT 'manual';")
+                if "stop_alert_sent_at_utc" not in journal_cols:
+                    conn.execute("ALTER TABLE trade_journal ADD COLUMN stop_alert_sent_at_utc TEXT;")
+                if "target_alert_sent_at_utc" not in journal_cols:
+                    conn.execute("ALTER TABLE trade_journal ADD COLUMN target_alert_sent_at_utc TEXT;")
                 conn.commit()
             except sqlite3.OperationalError as exc:
                 conn.rollback()
@@ -757,6 +770,7 @@ class BiTemporalStore:
                     score = excluded.score,
                     sub_scores_json = excluded.sub_scores_json,
                     why_now = excluded.why_now,
+                    invalidation_json = excluded.invalidation_json,
                     bear_risk = CASE WHEN excluded.bear_risk IS NOT NULL THEN excluded.bear_risk ELSE opportunity_setups.bear_risk END,
                     bear_gate_d2_passed = CASE WHEN excluded.bear_risk IS NOT NULL THEN excluded.bear_gate_d2_passed ELSE opportunity_setups.bear_gate_d2_passed END,
                     cex_flow_shadow_note = excluded.cex_flow_shadow_note,
@@ -810,7 +824,7 @@ class BiTemporalStore:
             row = conn.execute("SELECT * FROM opportunity_setups WHERE setup_id = ?", (setup_id,)).fetchone()
         return self._row_to_opportunity_dict(row) if row is not None else None
 
-    # --- Trade Journal ("I Took This" 1-Click Tracker) ---
+    # --- Trade Journal ("I Took This" 1-Click & Auto-Paper Tracker) ---
     def open_journal_trade(
         self,
         *,
@@ -821,7 +835,9 @@ class BiTemporalStore:
         setup_id: str | None = None,
         protocol_slug: str | None = None,
         invalidation_price_usd: Decimal | None = None,
+        target_price_usd: Decimal | None = None,
         size_usd: Decimal | None = None,
+        trade_mode: str = "manual",
         notes: str = "",
         opened_at_utc: datetime | None = None,
     ) -> dict[str, Any]:
@@ -829,6 +845,7 @@ class BiTemporalStore:
             raise ValueError("entry_price_usd must be > 0")
         now = opened_at_utc or datetime.now(timezone.utc)
         norm_dir = "SHORT" if "SHORT" in direction.strip().upper() else "LONG"
+        norm_mode = "paper_auto" if trade_mode.strip().lower() == "paper_auto" else "manual"
         sym = asset_symbol.strip().upper()
         tid = f"TRD-{now.strftime('%Y%m%d')}-{secrets.token_hex(4)}"
         with self._connect() as conn:
@@ -836,9 +853,9 @@ class BiTemporalStore:
                 """
                 INSERT INTO trade_journal (
                     trade_id, setup_id, asset_symbol, protocol_slug, display_name,
-                    direction, entry_price_usd, invalidation_price_usd, size_usd,
-                    notes, status, opened_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
+                    direction, entry_price_usd, invalidation_price_usd, target_price_usd,
+                    size_usd, trade_mode, notes, status, opened_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
                 """,
                 (
                     tid,
@@ -849,7 +866,9 @@ class BiTemporalStore:
                     norm_dir,
                     str(entry_price_usd),
                     str(invalidation_price_usd) if invalidation_price_usd is not None else None,
+                    str(target_price_usd) if target_price_usd is not None else None,
                     str(size_usd) if size_usd is not None and size_usd > Decimal("0") else None,
+                    norm_mode,
                     notes.strip()[:500],
                     now.isoformat(),
                 ),
@@ -857,6 +876,47 @@ class BiTemporalStore:
             row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (tid,)).fetchone()
         assert row is not None
         return self._row_to_journal_dict(row)
+
+    def has_journal_trade_for_setup(self, setup_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM trade_journal WHERE setup_id = ? LIMIT 1",
+                (setup_id,),
+            ).fetchone()
+        return row is not None
+
+    def has_open_journal_trade_for_symbol(self, asset_symbol: str, *, direction: str | None = None) -> bool:
+        sym = asset_symbol.strip().upper()
+        with self._connect() as conn:
+            if direction:
+                norm_dir = "SHORT" if "SHORT" in direction.strip().upper() else "LONG"
+                row = conn.execute(
+                    "SELECT 1 FROM trade_journal WHERE status = 'OPEN' AND UPPER(asset_symbol) = ? AND direction = ? LIMIT 1",
+                    (sym, norm_dir),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM trade_journal WHERE status = 'OPEN' AND UPPER(asset_symbol) = ? LIMIT 1",
+                    (sym,),
+                ).fetchone()
+        return row is not None
+
+    def mark_journal_alert_sent(
+        self,
+        trade_id: str,
+        *,
+        kind: str,
+        sent_at_utc: datetime | None = None,
+    ) -> None:
+        if kind == "stop":
+            col = "stop_alert_sent_at_utc"
+        elif kind == "target":
+            col = "target_alert_sent_at_utc"
+        else:
+            raise ValueError(f"Unsupported journal alert kind: {kind!r}")
+        ts = (sent_at_utc or datetime.now(timezone.utc)).isoformat()
+        with self._connect() as conn:
+            conn.execute(f"UPDATE trade_journal SET {col} = ? WHERE trade_id = ?", (ts, trade_id))
 
     def get_journal_trade(self, trade_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -951,6 +1011,7 @@ class BiTemporalStore:
 
     @staticmethod
     def _row_to_journal_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "trade_id": str(row["trade_id"]),
             "setup_id": row["setup_id"],
@@ -960,7 +1021,9 @@ class BiTemporalStore:
             "direction": str(row["direction"]),
             "entry_price_usd": str(row["entry_price_usd"]),
             "invalidation_price_usd": row["invalidation_price_usd"],
+            "target_price_usd": row["target_price_usd"] if "target_price_usd" in keys else None,
             "size_usd": row["size_usd"],
+            "trade_mode": str(row["trade_mode"]) if "trade_mode" in keys and row["trade_mode"] else "manual",
             "notes": str(row["notes"] or ""),
             "status": str(row["status"]),
             "opened_at_utc": str(row["opened_at_utc"]),
@@ -968,6 +1031,8 @@ class BiTemporalStore:
             "exit_price_usd": row["exit_price_usd"],
             "realized_pnl_pct": row["realized_pnl_pct"],
             "realized_pnl_usd": row["realized_pnl_usd"],
+            "stop_alert_sent_at_utc": row["stop_alert_sent_at_utc"] if "stop_alert_sent_at_utc" in keys else None,
+            "target_alert_sent_at_utc": row["target_alert_sent_at_utc"] if "target_alert_sent_at_utc" in keys else None,
         }
 
     def list_opportunity_setups(

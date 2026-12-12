@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import shutil
+from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from crux.dashboard.app import create_dashboard_app
@@ -684,5 +686,389 @@ def test_charts_time_dedupe_invalidation_decimal_and_interval_defaults(
     top_by_id = {s["setup_id"]: s for s in opps_payload["top_setups"]}
     assert Decimal(by_id["OPP-INV-AAVE-1"]["invalidation_price_usd"]) == Decimal("230.46")
     assert Decimal(top_by_id["OPP-INV-AAVE-1"]["invalidation_price_usd"]) == Decimal("230.46")
+    assert by_id["OPP-INV-AAVE-1"]["target_price_usd"] is not None
+    assert Decimal(by_id["OPP-INV-AAVE-1"]["target_price_usd"]) > Decimal("250.5")
     assert by_id["OPP-INV-FEE-2"]["invalidation_price_usd"] is None
     assert top_by_id["OPP-INV-FEE-2"]["invalidation_price_usd"] is None
+
+
+def test_hl_whale_stop_buffer_gate_d2_and_chart_indicators() -> None:
+    """Verify HL Whales volatility stop buffers pass Gate D2 & Decimal EMA20/EMA50/VWAP math."""
+    from datetime import datetime, timezone
+
+    from crux.daemon.notifier import format_opportunity_alert_brief
+    from crux.gates.citation_linter import lint_markdown_output
+    from crux.opportunities.charts import (
+        compute_candle_indicators_decimal,
+        parse_invalidation_price_decimal,
+    )
+    from crux.opportunities.hl_whales import (
+        WhaleCohortAggregate,
+        compute_hl_stop_and_target_decimal,
+        evaluate_hl_whale_and_squeeze_signals,
+    )
+    from crux.opportunities.scorer import score_and_merge_signals
+    from crux.opportunities.universe import HyperliquidPerpMarket, RegistryBridge
+    from crux.registry import load_registry
+    from crux.schemas.opportunity import SetupDirection
+
+    # 1. Calm vs volatile SHORT & LONG stop buffers scale strictly in [6%, 12%] and separate from entry
+    buf_calm, stop_calm, tgt_calm = compute_hl_stop_and_target_decimal(
+        mark_price_usd=Decimal("60.00"),
+        change_24h_pct=Decimal("1.0"),
+        direction=SetupDirection.SHORT,
+    )
+    assert buf_calm == Decimal("6.5")
+    assert stop_calm == Decimal("63.90")
+    assert tgt_calm == Decimal("52.20")
+
+    buf_vol, stop_vol, tgt_vol = compute_hl_stop_and_target_decimal(
+        mark_price_usd=Decimal("0.002333"),
+        change_24h_pct=Decimal("-18.0"),
+        direction=SetupDirection.SHORT,
+    )
+    assert buf_vol == Decimal("12.0")
+    assert stop_vol > Decimal("0.002333")
+    assert Decimal("0") < tgt_vol < Decimal("0.002333")
+
+    # 2. Full HL Whales SHORT signal separates INVAL from REF and passes Universal Gate D2 on Telegram text
+    reg = load_registry(Path("crux-vault"))
+    bridge = RegistryBridge.from_registry(reg)
+    now = datetime.now(timezone.utc)
+    mkts = [
+        HyperliquidPerpMarket(
+            coin="HYPE",
+            mark_price_usd=Decimal("59.954"),
+            prev_day_price_usd=Decimal("58.00"),
+            change_24h_pct=Decimal("3.37"),
+            day_volume_usd=Decimal("120000000"),
+            open_interest_usd=Decimal("800000000"),
+            funding_8h_bps=Decimal("4.2"),
+            max_leverage=10,
+        )
+    ]
+    aggs = {
+        "HYPE": WhaleCohortAggregate(
+            coin="HYPE",
+            long_notional_usd=Decimal("500000"),
+            short_notional_usd=Decimal("50000000"),
+            net_notional_usd=Decimal("-49500000"),
+            gross_notional_usd=Decimal("50500000"),
+            skew_pct=Decimal("-98.0"),
+            long_whales=1,
+            short_whales=15,
+            total_whales=16,
+        )
+    }
+    sigs = evaluate_hl_whale_and_squeeze_signals(
+        liquid_markets=mkts,
+        whale_aggs=aggs,
+        depth_by_coin={"HYPE": Decimal("2500000")},
+        bridge=bridge,
+        traders_polled=50,
+        now=now,
+    )
+    assert len(sigs) == 1
+    sig = sigs[0]
+    assert sig.direction == SetupDirection.SHORT
+    assert "funding normalizes below +1.0 bps" in sig.invalidation.condition
+    parsed_stop = parse_invalidation_price_decimal(
+        sig.invalidation.condition,
+        reference_price_usd=sig.reference_price_usd,
+    )
+    assert parsed_stop is not None
+    assert Decimal(parsed_stop) > sig.reference_price_usd
+    assert Decimal(sig.metrics["target_price_usd"]) < sig.reference_price_usd
+
+    # Neutral-funding whale-led SHORT must NOT use already-satisfied funding-normalization clause
+    neutral_mkts = [
+        HyperliquidPerpMarket(
+            coin="HYPE",
+            mark_price_usd=Decimal("59.954"),
+            prev_day_price_usd=Decimal("59.00"),
+            change_24h_pct=Decimal("1.62"),
+            day_volume_usd=Decimal("120000000"),
+            open_interest_usd=Decimal("800000000"),
+            funding_8h_bps=Decimal("-1.5"),
+            max_leverage=10,
+        )
+    ]
+    neutral_sigs = evaluate_hl_whale_and_squeeze_signals(
+        liquid_markets=neutral_mkts,
+        whale_aggs=aggs,
+        depth_by_coin={"HYPE": Decimal("2500000")},
+        bridge=bridge,
+        traders_polled=50,
+        now=now,
+    )
+    assert len(neutral_sigs) == 1
+    assert "top-whale net skew flips above 0%" in neutral_sigs[0].invalidation.condition
+    assert "funding normalizes" not in neutral_sigs[0].invalidation.condition
+
+    setups = score_and_merge_signals(
+        signals=sigs,
+        btc_benchmark_price_usd=Decimal("95000"),
+        vault_dir=Path("crux-vault"),
+        now=now,
+    )
+    assert len(setups) == 1
+    brief = format_opportunity_alert_brief(setups[0])
+    lint = lint_markdown_output(brief, {sig.receipt.receipt_id: sig.receipt}, now=now)
+    assert lint.passed, f"Gate D2 failed on HL Whale stop brief: {lint.violations}"
+
+    # 3. Decimal EMA20, EMA50, and VWAP chart indicator math
+    candles = [
+        {
+            "time": 1700000000 + i * 3600,
+            "o": str(Decimal("100") + Decimal(i)),
+            "h": str(Decimal("102") + Decimal(i)),
+            "l": str(Decimal("98") + Decimal(i)),
+            "c": str(Decimal("100") + Decimal(i)),
+            "v": "1000",
+        }
+        for i in range(60)
+    ]
+    ind = compute_candle_indicators_decimal(candles, has_volume=True)
+    assert len(ind["ema20"]) == 41  # 60 - 20 + 1
+    assert len(ind["ema50"]) == 11  # 60 - 50 + 1
+    assert len(ind["vwap"]) == 60
+    # First EMA20 seed is exact SMA of 100..119 = 109.5
+    assert Decimal(ind["ema20"][0]["value"]) == Decimal("109.5")
+    # Constant equal volume + symmetric h/l around c means first VWAP = 100, final VWAP = 129.5
+    assert Decimal(ind["vwap"][0]["value"]) == Decimal("100")
+    assert Decimal(ind["vwap"][-1]["value"]) == Decimal("129.5")
+
+    ind_spot = compute_candle_indicators_decimal(candles[:15], has_volume=False)
+    assert ind_spot["ema20"] == []
+    assert ind_spot["ema50"] == []
+    assert ind_spot["vwap"] == []
+
+
+@pytest.mark.asyncio
+async def test_auto_paper_trader_and_stop_target_alerts(tmp_path: Path) -> None:
+    """Verify auto-paper deduplication, stop/target/horizon triggers, and manual non-auto-close alerts."""
+    from datetime import datetime, timedelta, timezone
+
+    from crux.opportunities.paper_trader import (
+        auto_log_paper_trades,
+        evaluate_open_journal_triggers,
+    )
+    from crux.schemas.opportunity import (
+        HorizonBucket,
+        InvalidationRule,
+        LinkageStatus,
+        OpportunitySetup,
+        OpportunitySubScores,
+        SetupDirection,
+        SignalEngine,
+    )
+    from crux.storage.bitemporal import BiTemporalStore
+
+    store = BiTemporalStore(tmp_path / "crux.db")
+    now = datetime.now(timezone.utc)
+
+    s_short = OpportunitySetup(
+        setup_id="OPP-PAPER-HYPE-1",
+        asset_symbol="HYPE",
+        protocol_slug="hyperliquid",
+        display_name="Hyperliquid",
+        linkage_status=LinkageStatus.REGISTRY_VERIFIED,
+        direction=SetupDirection.SHORT,
+        primary_engine=SignalEngine.HL_WHALES,
+        engines_fired=[SignalEngine.HL_WHALES],
+        score=Decimal("82.5"),
+        sub_scores=OpportunitySubScores(whale_skew_pts=Decimal("55")),
+        horizon=HorizonBucket.SQUEEZE_3D,
+        reference_price_usd=Decimal("60.00"),
+        btc_benchmark_price_usd=Decimal("95000"),
+        why_now="Whales net short [E-0123456789ab].",
+        invalidation=InvalidationRule(
+            condition="Invalidated if HYPE closes above $64.20 (7.0% stop)",
+            metric="invalidation_stop_price_usd",
+            threshold_value="> $64.20",
+            horizon_days=3,
+        ),
+        bear_risk="Squeeze risk [E-0123456789ab].",
+        bear_gate_d2_passed=True,
+        receipt_ids=["E-0123456789ab"],
+        metrics={"target_price_usd": "51.60"},
+        venue_links={},
+        created_at_utc=now,
+        resolve_at_utc=now + timedelta(days=3),
+    )
+    s_long_active = OpportunitySetup(
+        setup_id="OPP-PAPER-SOL-2",
+        asset_symbol="SOL",
+        protocol_slug=None,
+        display_name="SOL Perp",
+        linkage_status=LinkageStatus.PERP_ONLY_UNLINKED,
+        direction=SetupDirection.LONG,
+        primary_engine=SignalEngine.HL_WHALES,
+        engines_fired=[SignalEngine.HL_WHALES],
+        score=Decimal("75.0"),
+        sub_scores=OpportunitySubScores(whale_skew_pts=Decimal("45")),
+        horizon=HorizonBucket.SQUEEZE_3D,
+        reference_price_usd=Decimal("100.00"),
+        btc_benchmark_price_usd=Decimal("95000"),
+        why_now="Whales net long [E-0123456789ab].",
+        invalidation=InvalidationRule(
+            condition="Invalidated if SOL closes below $92.00 (8.0% stop)",
+            metric="invalidation_stop_price_usd",
+            threshold_value="< $92.00",
+            horizon_days=3,
+        ),
+        bear_risk="Reversal risk [E-0123456789ab].",
+        bear_gate_d2_passed=True,
+        receipt_ids=["E-0123456789ab"],
+        venue_links={},
+        created_at_utc=now,
+        resolve_at_utc=now + timedelta(hours=1),
+    )
+    s_already_expired = OpportunitySetup(
+        setup_id="OPP-PAPER-EXPIRED-3",
+        asset_symbol="AVAX",
+        protocol_slug=None,
+        display_name="AVAX Perp",
+        linkage_status=LinkageStatus.PERP_ONLY_UNLINKED,
+        direction=SetupDirection.LONG,
+        primary_engine=SignalEngine.HL_WHALES,
+        engines_fired=[SignalEngine.HL_WHALES],
+        score=Decimal("88.0"),
+        sub_scores=OpportunitySubScores(whale_skew_pts=Decimal("60")),
+        horizon=HorizonBucket.SQUEEZE_3D,
+        reference_price_usd=Decimal("30.00"),
+        btc_benchmark_price_usd=Decimal("95000"),
+        why_now="Expired setup [E-0123456789ab].",
+        invalidation=InvalidationRule(
+            condition="Invalidated if AVAX closes below $27.60 (8.0% stop)",
+            metric="invalidation_stop_price_usd",
+            threshold_value="< $27.60",
+            horizon_days=3,
+        ),
+        bear_risk="Expired risk [E-0123456789ab].",
+        bear_gate_d2_passed=True,
+        receipt_ids=["E-0123456789ab"],
+        venue_links={},
+        created_at_utc=now - timedelta(days=4),
+        resolve_at_utc=now - timedelta(hours=1),
+    )
+    s_stale_locked = OpportunitySetup(
+        setup_id="OPP-PAPER-STALE-4",
+        asset_symbol="ARB",
+        protocol_slug="arbitrum",
+        display_name="Arbitrum",
+        linkage_status=LinkageStatus.REGISTRY_VERIFIED,
+        direction=SetupDirection.LONG,
+        primary_engine=SignalEngine.HL_WHALES,
+        engines_fired=[SignalEngine.HL_WHALES],
+        score=Decimal("74.0"),
+        sub_scores=OpportunitySubScores(whale_skew_pts=Decimal("44")),
+        horizon=HorizonBucket.SQUEEZE_3D,
+        reference_price_usd=Decimal("1.00"),
+        btc_benchmark_price_usd=Decimal("95000"),
+        why_now="Older locked setup [E-0123456789ab].",
+        invalidation=InvalidationRule(
+            condition="Invalidated if ARB closes below $0.92 (8.0% stop)",
+            metric="invalidation_stop_price_usd",
+            threshold_value="< $0.92",
+            horizon_days=3,
+        ),
+        bear_risk="Reversal risk [E-0123456789ab].",
+        bear_gate_d2_passed=True,
+        receipt_ids=["E-0123456789ab"],
+        venue_links={},
+        created_at_utc=now - timedelta(hours=6),
+        resolve_at_utc=now + timedelta(days=2),
+    )
+    store.upsert_opportunity_setup(s_short)
+    store.upsert_opportunity_setup(s_long_active)
+    store.upsert_opportunity_setup(s_already_expired)
+    store.upsert_opportunity_setup(s_stale_locked)
+
+    # 1. Without live marks: opens ONLY fresh active setups (HYPE + SOL), rejecting expired AVAX and stale ARB
+    opened = auto_log_paper_trades(store=store, size_usd=Decimal("1000"), max_open=8, now=now)
+    assert [t["asset_symbol"] for t in opened] == ["HYPE", "SOL"]
+    assert all(t["trade_mode"] == "paper_auto" for t in opened)
+    hype_paper = next(t for t in opened if t["asset_symbol"] == "HYPE")
+    assert Decimal(hype_paper["invalidation_price_usd"]) == Decimal("64.20")
+    assert Decimal(hype_paper["target_price_usd"]) == Decimal("51.60")
+    assert auto_log_paper_trades(store=store, size_usd=Decimal("1000"), max_open=8, now=now) == []
+
+    # 1b. With live marks: stale locked ARB enters at CURRENT live mark $1.20 (NOT retrospective $1.00!) & expired AVAX still rejected
+    opened_live = auto_log_paper_trades(
+        store=store,
+        live_mark_prices={"ARB": Decimal("1.20"), "AVAX": Decimal("35.00")},
+        size_usd=Decimal("1000"),
+        max_open=8,
+        now=now,
+    )
+    assert [t["asset_symbol"] for t in opened_live] == ["ARB"]
+    assert Decimal(opened_live[0]["entry_price_usd"]) == Decimal("1.20")
+    assert Decimal(opened_live[0]["invalidation_price_usd"]) < Decimal("1.20")
+
+    # 2. Manual trade on ETH with stop at $3600 (should alert once under Gate D2, NOT auto-close!)
+    eth_manual = store.open_journal_trade(
+        asset_symbol="ETH",
+        direction="SHORT",
+        entry_price_usd=Decimal("3400.00"),
+        invalidation_price_usd=Decimal("3600.00"),
+        target_price_usd=Decimal("3000.00"),
+        size_usd=Decimal("2000"),
+        trade_mode="manual",
+    )
+
+    # 3. Advance clock +2h past SOL's horizon; trigger HYPE target hit, SOL horizon expiry, ETH manual stop hit
+    later = now + timedelta(hours=2)
+    res1 = await evaluate_open_journal_triggers(
+        store=store,
+        mark_prices={
+            "HYPE": Decimal("51.00"),
+            "SOL": Decimal("104.00"),
+            "ETH": Decimal("3620.00"),
+        },
+        notify=True,
+        dry_run=True,
+        now=later,
+    )
+    assert res1["alerts_sent"] == 3
+    assert res1["auto_closed"] == 2  # HYPE paper (target) + SOL paper (horizon); ETH manual stays OPEN!
+    assert all(ev["gate_d2_delivered"] and ev["receipt_id"] for ev in res1["events"])
+    for ev in res1["events"]:
+        assert store.get_receipt_by_id(ev["receipt_id"]) is not None
+
+    hype_after = store.get_journal_trade(hype_paper["trade_id"])
+    assert hype_after is not None and hype_after["status"] == "CLOSED"
+    assert Decimal(hype_after["realized_pnl_pct"]) == Decimal("15.00")
+    assert Decimal(hype_after["realized_pnl_usd"]) == Decimal("150.00")
+    assert hype_after["target_alert_sent_at_utc"] is not None
+
+    sol_after = store.get_journal_trade(next(t["trade_id"] for t in opened if t["asset_symbol"] == "SOL"))
+    assert sol_after is not None and sol_after["status"] == "CLOSED"
+    assert Decimal(sol_after["realized_pnl_pct"]) == Decimal("4.00")
+
+    eth_after = store.get_journal_trade(eth_manual["trade_id"])
+    assert eth_after is not None and eth_after["status"] == "OPEN"
+    assert eth_after["stop_alert_sent_at_utc"] is not None
+
+    # 4. Re-running monitor at same prices NEVER double-alerts the already-pinged manual stop
+    res2 = await evaluate_open_journal_triggers(
+        store=store,
+        mark_prices={"ETH": Decimal("3650.00")},
+        notify=True,
+        dry_run=True,
+        now=later,
+    )
+    assert res2["alerts_sent"] == 0
+    assert res2["auto_closed"] == 0
+
+    # 5. API POST /api/journal/auto-paper endpoint works cleanly (idempotent)
+    app = create_dashboard_app(
+        vault_dir=Path("crux-vault"),
+        ledger_path=tmp_path / "ledger.jsonl",
+        db_path=tmp_path / "crux.db",
+        shadow_db_path=tmp_path / "shadow.db",
+    )
+    client = TestClient(app)
+    r_sync = client.post("/api/journal/auto-paper")
+    assert r_sync.status_code == 200
+    assert r_sync.json()["opened_count"] == 0  # active setups already logged; expired AVAX skipped

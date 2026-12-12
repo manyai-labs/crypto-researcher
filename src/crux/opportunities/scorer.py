@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -40,6 +41,7 @@ from .bear_check import run_blind_bear_check
 from .fee_breakouts import scan_fee_breakouts
 from .gov_catalysts import scan_governance_catalysts
 from .hl_whales import scan_hyperliquid_whales
+from .paper_trader import auto_log_paper_trades, is_auto_paper_enabled
 from .universe import (
     DEFAULT_MIN_FEES_7D_USD,
     DEFAULT_MIN_HL_DAY_VOL_USD,
@@ -308,6 +310,7 @@ async def run_opportunity_scan(
     use_whale_cache: bool = True,
     include_cex_flows: bool = True,
     top_bear_limit: int = 8,
+    auto_paper_trade: bool | None = None,
 ) -> OpportunityScanResult:
     """Execute full live $0 Opportunities scan -> score -> Blind Bear -> Auto-Lock >=70 -> Telegram >=80."""
     now = datetime.now(timezone.utc)
@@ -575,6 +578,16 @@ async def run_opportunity_scan(
         key=lambda x: (x.score, len(x.engines_fired), x.day_volume_usd or Decimal("0")),
         reverse=True,
     )
+    should_paper = is_auto_paper_enabled() if auto_paper_trade is None else auto_paper_trade
+    if should_paper:
+        live_marks = {coin: mkt.mark_price_usd for coin, mkt in all_hl_markets.items() if mkt.mark_price_usd > Decimal("0")}
+        opened_paper = auto_log_paper_trades(
+            store=store,
+            setups=[json.loads(s.model_dump_json()) for s in final_setups],
+            live_mark_prices=live_marks,
+            now=now,
+        )
+        engine_meta["auto_paper_opened"] = len(opened_paper)
     store.set_state("last_opportunity_scan_utc", now.isoformat())
     top_setups = [s for s in final_setups if s.score >= AUTO_LOCK_MIN_SCORE][:5]
     if not top_setups:
