@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..agents.crux_court import run_crux_court
@@ -37,6 +37,8 @@ from ..opportunities.charts import (
     compute_chart_directional_move_decimal,
     fetch_asset_mini_chart,
     fetch_live_hl_mark_prices,
+    parse_invalidation_price_decimal,
+    resolve_chart_hours,
 )
 from ..opportunities.scorer import run_opportunity_scan
 from ..opportunities.universe import RegistryBridge, to_decimal
@@ -495,6 +497,17 @@ def create_dashboard_app(
         html_path = STATIC_DIR / "index.html"
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
+    @app.get("/static/vendor/lightweight-charts.standalone.production.js")
+    async def static_vendor_lightweight_charts() -> FileResponse:
+        asset_path = STATIC_DIR / "vendor" / "lightweight-charts.standalone.production.js"
+        if not asset_path.is_file():
+            raise HTTPException(status_code=404, detail="Vendored Lightweight Charts bundle not found")
+        return FileResponse(
+            path=asset_path,
+            media_type="application/javascript",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/api/overview")
     async def api_overview() -> dict[str, Any]:
         reg = load_registry(vault_dir)
@@ -545,6 +558,7 @@ def create_dashboard_app(
         ratchet = ShadowRatchetStore(shadow_db_path)
 
         return {
+            "auth_enabled": is_auth_enabled(),
             "protocols_total": len(reg),
             "gate_d2_passed": dossiers_passed,
             "court_verdicts_count": court_verdicts,
@@ -1219,7 +1233,14 @@ def create_dashboard_app(
         if not is_auth_enabled():
             return await call_next(request)
         path = request.url.path
-        if path in {"/healthz", "/login", "/api/auth/login", "/api/auth/logout", "/favicon.ico"}:
+        if path in {
+            "/healthz",
+            "/login",
+            "/api/auth/login",
+            "/api/auth/logout",
+            "/favicon.ico",
+            "/static/vendor/lightweight-charts.standalone.production.js",
+        }:
             return await call_next(request)
 
         # Allow valid HttpOnly signed session cookie
@@ -1239,6 +1260,17 @@ def create_dashboard_app(
         return RedirectResponse(url="/login", status_code=303)
 
     # --- Opportunities Engine & Alpha Attribution Endpoints (Slices 3 & 4) ---
+    def _enrich_setup_invalidation(setup: dict[str, Any]) -> dict[str, Any]:
+        enriched = dict(setup)
+        inv_obj = enriched.get("invalidation")
+        inv_cond = str(inv_obj.get("condition") or "") if isinstance(inv_obj, dict) else ""
+        ref_px = to_decimal(enriched.get("reference_price_usd"), default=Decimal("0"))
+        enriched["invalidation_price_usd"] = parse_invalidation_price_decimal(
+            inv_cond,
+            reference_price_usd=ref_px if ref_px > Decimal("0") else None,
+        )
+        return enriched
+
     @app.get("/api/opportunities")
     async def api_opportunities(
         min_score: float = Query(0.0, ge=0.0, le=100.0),
@@ -1256,8 +1288,23 @@ def create_dashboard_app(
             horizon=horizon or None,
             limit=0,
         )
-        returned = all_matching[:limit]
-        top_70 = [s for s in all_matching if Decimal(str(s["score"])) >= Decimal("70")][:5]
+        returned_raw = all_matching[:limit]
+        top_70_raw = [s for s in all_matching if Decimal(str(s["score"])) >= Decimal("70")][:5]
+        top_raw = top_70_raw if top_70_raw else returned_raw[:5]
+
+        enriched_by_id: dict[str, dict[str, Any]] = {}
+
+        def _get_enriched(row: dict[str, Any]) -> dict[str, Any]:
+            sid = str(row.get("setup_id") or "")
+            if sid and sid in enriched_by_id:
+                return enriched_by_id[sid]
+            item = _enrich_setup_invalidation(row)
+            if sid:
+                enriched_by_id[sid] = item
+            return item
+
+        returned = [_get_enriched(s) for s in returned_raw]
+        top_setups = [_get_enriched(s) for s in top_raw]
         return {
             "last_scan_utc": store.get_state("last_opportunity_scan_utc"),
             "public_readonly": os.getenv("CRUX_PUBLIC_READONLY", "").strip() == "1",
@@ -1268,7 +1315,7 @@ def create_dashboard_app(
             "actionable_count": sum(1 for s in all_matching if Decimal(str(s["score"])) >= Decimal("70")),
             "alert_grade_count": sum(1 for s in all_matching if Decimal(str(s["score"])) >= Decimal("80")),
             "locked_count": sum(1 for s in all_matching if s.get("locked_in_ledger")),
-            "top_setups": top_70 if top_70 else returned[:5],
+            "top_setups": top_setups,
             "setups": returned,
         }
 
@@ -1297,7 +1344,7 @@ def create_dashboard_app(
             "alerts_sent_count": res.alerts_sent_count,
             "alerts_suppressed": res.alerts_suppressed,
             "engine_meta": res.engine_meta,
-            "top_setups": [json.loads(s.model_dump_json()) for s in res.top_setups],
+            "top_setups": [_enrich_setup_invalidation(json.loads(s.model_dump_json())) for s in res.top_setups],
         }
 
     @app.get("/api/engine-performance")
@@ -1335,14 +1382,16 @@ def create_dashboard_app(
     @app.get("/api/charts/{symbol}")
     async def api_asset_chart(
         symbol: str,
-        hours: int = Query(72, ge=12, le=168),
+        hours: int | None = Query(None, ge=12, le=336),
         interval: Literal["15m", "1h", "4h"] = Query("1h"),
         ref_price: str | None = Query(None),
         direction: str | None = Query(None),
+        invalidation_text: str | None = Query(None, max_length=400),
     ) -> dict[str, Any]:
         sym = symbol.strip().upper()
         if not re.fullmatch(r"[A-Z0-9._-]{1,24}", sym):
             raise HTTPException(status_code=400, detail="Invalid symbol format")
+        resolved_hours = resolve_chart_hours(interval, hours)
         defillama_coin_key: str | None = None
         try:
             reg = load_registry(vault_dir)
@@ -1365,11 +1414,12 @@ def create_dashboard_app(
         chart = dict(
             await fetch_asset_mini_chart(
                 symbol=sym,
-                hours=hours,
+                hours=resolved_hours,
                 interval=interval,
                 defillama_coin_key=defillama_coin_key,
             )
         )
+        chart.setdefault("hours", resolved_hours)
         ref_dec = to_decimal(ref_price, default=Decimal("0")) if ref_price else Decimal("0")
         latest_dec = to_decimal(chart.get("latest_price"), default=Decimal("0"))
         chart["change_since_ref_pct"] = (
@@ -1381,6 +1431,20 @@ def create_dashboard_app(
             if ref_dec > Decimal("0") and latest_dec > Decimal("0")
             else None
         )
+        if ref_dec > Decimal("0"):
+            # Match /api/opportunities acceptance band strictly when ref_price is known so card & chart never disagree
+            chart["invalidation_price_usd"] = parse_invalidation_price_decimal(
+                invalidation_text,
+                reference_price_usd=ref_dec,
+            )
+        else:
+            low_dec = to_decimal(chart.get("low_period"), default=Decimal("0"))
+            high_dec = to_decimal(chart.get("high_period"), default=Decimal("0"))
+            chart["invalidation_price_usd"] = parse_invalidation_price_decimal(
+                invalidation_text,
+                min_price_usd=low_dec if low_dec > Decimal("0") else None,
+                max_price_usd=high_dec if high_dec > Decimal("0") else None,
+            )
         return chart
 
     @app.get("/api/journal")
