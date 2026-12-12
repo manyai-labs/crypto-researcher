@@ -258,6 +258,46 @@ async def _probe_l2_depth_2pct(coin: str) -> Decimal | None:
         return None
 
 
+def _format_stop_price_decimal(price: Decimal) -> str:
+    """Format a Decimal stop/target price cleanly across majors and micro-caps (zero float)."""
+    if price >= Decimal("100"):
+        q = price.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        return format(q, "f")
+    if price >= Decimal("1"):
+        q = price.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        s = format(q, "f").rstrip("0")
+        if s.endswith("."):
+            return s + "00"
+        dec_len = len(s.split(".")[1]) if "." in s else 0
+        return s + ("0" * max(0, 2 - dec_len))
+    if price >= Decimal("0.01"):
+        q = price.quantize(Decimal("0.00001"), rounding=ROUND_HALF_EVEN)
+        return format(q, "f").rstrip("0").rstrip(".") or "0"
+    q = price.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_EVEN)
+    return format(q, "f").rstrip("0").rstrip(".") or "0"
+
+
+def compute_hl_stop_and_target_decimal(
+    *,
+    mark_price_usd: Decimal,
+    change_24h_pct: Decimal,
+    direction: SetupDirection,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Compute volatility-scaled stop buffer (6%-12%), invalidation stop, and 2:1 R:R target in Decimal."""
+    vol_add = (abs(change_24h_pct) * Decimal("0.5")).quantize(Decimal("0.5"), rounding=ROUND_HALF_EVEN)
+    buffer_pct = max(Decimal("6.0"), min(Decimal("12.0"), Decimal("6.0") + vol_add)).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_EVEN
+    )
+    buf_frac = buffer_pct / Decimal("100")
+    if direction == SetupDirection.SHORT:
+        stop_px = mark_price_usd * (Decimal("1") + buf_frac)
+        target_px = mark_price_usd * (Decimal("1") - (buf_frac * Decimal("2")))
+    else:
+        stop_px = mark_price_usd * (Decimal("1") - buf_frac)
+        target_px = mark_price_usd * (Decimal("1") + (buf_frac * Decimal("2")))
+    return buffer_pct, stop_px, target_px
+
+
 def evaluate_hl_whale_and_squeeze_signals(
     *,
     liquid_markets: list[HyperliquidPerpMarket],
@@ -334,6 +374,14 @@ def evaluate_hl_whale_and_squeeze_signals(
         display_name = entry.name if entry is not None else f"{mkt.coin} Perp"
         asset = make_canonical_asset_for_signal(entry=entry, fallback_slug=mkt.coin.lower(), chain_id="perp:hyperliquid")
 
+        buffer_pct, stop_px, target_px = compute_hl_stop_and_target_decimal(
+            mark_price_usd=mkt.mark_price_usd,
+            change_24h_pct=mkt.change_24h_pct,
+            direction=best_dir,
+        )
+        stop_str = _format_stop_price_decimal(stop_px)
+        target_str = _format_stop_price_decimal(target_px)
+
         metrics: dict[str, str] = {
             "hl_coin": mkt.coin,
             "reference_price_usd": str(mkt.mark_price_usd),
@@ -343,13 +391,20 @@ def evaluate_hl_whale_and_squeeze_signals(
             "hl_funding_8h_bps": str(funding),
             "hl_oi_to_vol_ratio": str(oi_to_vol),
             "traders_polled": str(traders_polled),
+            "invalidation_buffer_pct": str(buffer_pct),
+            "invalidation_stop_price_usd": stop_str,
+            "target_price_usd": target_str,
+            "funding_norm_threshold_bps": "1.0",
+            "whale_flip_threshold_pct": "0",
         }
         if depth_2pct is not None:
             metrics["hl_depth_2pct_usd"] = str(depth_2pct)
         if agg is not None:
             metrics["whale_net_notional_usd"] = str(agg.net_notional_usd)
+            metrics["whale_net_notional_abs_usd"] = str(abs(agg.net_notional_usd))
             metrics["whale_gross_notional_usd"] = str(agg.gross_notional_usd)
             metrics["whale_skew_pct"] = str(agg.skew_pct)
+            metrics["whale_skew_abs_pct"] = str(abs(agg.skew_pct))
             metrics["whale_long_count"] = str(agg.long_whales)
             metrics["whale_short_count"] = str(agg.short_whales)
 
@@ -376,9 +431,9 @@ def evaluate_hl_whale_and_squeeze_signals(
             )
             summary = f"{whale_txt}; 8h funding {funding} bps, OI ${mkt.open_interest_usd:,.0f}, 24h vol ${mkt.day_volume_usd:,.0f} [{rid}]."
             invalidation = InvalidationRule(
-                condition=f"Invalidated if top-whale net skew flips below 0% or {mkt.coin} closes >8% below ${mkt.mark_price_usd}",
-                metric="whale_skew_pct",
-                threshold_value="< 0%",
+                condition=f"Invalidated if {mkt.coin} closes below ${stop_str} ({buffer_pct}% stop) or top-whale net skew flips below 0%",
+                metric="invalidation_stop_price_usd",
+                threshold_value=f"< ${stop_str}",
                 horizon_days=3,
             )
         else:
@@ -388,10 +443,15 @@ def evaluate_hl_whale_and_squeeze_signals(
                 else "Overcrowded long funding setup"
             )
             summary = f"{whale_txt}; 8h funding {funding} bps, OI ${mkt.open_interest_usd:,.0f}, 24h vol ${mkt.day_volume_usd:,.0f} [{rid}]."
+            short_clause = (
+                "or 8h funding normalizes below +1.0 bps"
+                if funding >= Decimal("3.5")
+                else "or top-whale net skew flips above 0%"
+            )
             invalidation = InvalidationRule(
-                condition=f"Invalidated if 8h funding normalizes below +1.0 bps and whales turn net long above ${mkt.mark_price_usd}",
-                metric="hl_funding_8h_bps",
-                threshold_value="< 1.0 bps",
+                condition=f"Invalidated if {mkt.coin} closes above ${stop_str} ({buffer_pct}% stop) {short_clause}",
+                metric="invalidation_stop_price_usd",
+                threshold_value=f"> ${stop_str}",
                 horizon_days=3,
             )
 

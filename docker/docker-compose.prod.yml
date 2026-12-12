@@ -72,6 +72,8 @@ services:
       - CRUX_WATCHDOG_SCOPE=${CRUX_WATCHDOG_SCOPE:-portfolio}
       - CRUX_WATCHDOG_INTERVAL_SEC=${CRUX_WATCHDOG_INTERVAL_SEC:-300}
       - CRUX_WATCHDOG_NOTIFY=${CRUX_WATCHDOG_NOTIFY:-1}
+      - CRUX_AUTO_PAPER_TRADE=${CRUX_AUTO_PAPER_TRADE:-1}
+      - CRUX_PAPER_SIZE_USD=${CRUX_PAPER_SIZE_USD:-1000}
     volumes:
       - ../crux-vault:/vault:${CRUX_VAULT_MOUNT_MODE:-rw}
       - crux_runtime:/runtime

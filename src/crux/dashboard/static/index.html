@@ -1009,6 +1009,32 @@
       color: var(--text-primary);
     }
 
+    .tv-controls-cluster {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .ov-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 3px 7px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background-color 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
+    }
+    .ov-btn:hover:not(:disabled) { color: var(--text-primary); }
+    .ov-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .ov-btn.active-ema20 { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.42); color: #38bdf8; }
+    .ov-btn.active-ema50 { background: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.42); color: #a78bfa; }
+    .ov-btn.active-vwap { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.42); color: #f59e0b; }
+
     .tv-chart-canvas-host {
       width: 100%;
       max-width: 100%;
@@ -2436,9 +2462,12 @@
         <div id="hud-journal-body" style="display:flex;flex-direction:column;gap:8px;">
           <div style="font-size:12px;color:var(--text-muted);">Loading live journal...</div>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;padding-top:4px;border-top:1px solid var(--border-hairline);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding-top:4px;border-top:1px solid var(--border-hairline);flex-wrap:wrap;">
           <span class="mono" id="hud-journal-meta" style="font-size:11px;color:var(--text-muted);">0 open · 0 closed</span>
-          <button type="button" class="btn-mini" onclick="closeAlphaHud();switchView('scoreboard');">Full Track Record →</button>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" class="btn-mini" id="btn-sync-paper" data-testid="btn-sync-paper" onclick="syncAutoPaperTrades()" title="Auto-log top Score ≥70 setups as $1K paper trades">Sync Paper</button>
+            <button type="button" class="btn-mini" onclick="closeAlphaHud();switchView('scoreboard');">Full Track Record →</button>
+          </div>
         </div>
       </section>
 
@@ -2497,6 +2526,9 @@
       oppShowAll: false,
       spotlightSetupId: null,
       spotlightTimeframe: '1h',
+      spotlightOverlays: { ema20: false, ema50: false, vwap: false },
+      spotlightOverlaySeries: {},
+      spotlightLastChartData: null,
       spotlightChart: null,
       spotlightResizeObs: null,
       spotlightChartReqSeq: 0,
@@ -3977,6 +4009,11 @@
     }
 
     function getJournalKpiDisplay() {
+      const syncBtn = document.getElementById('btn-sync-paper');
+      if (syncBtn) {
+        syncBtn.style.display = (state.journalPublicHidden || state.opportunitiesData?.public_readonly) ? 'none' : '';
+      }
+
       if (state.journalPublicHidden) {
         return { val: 'Private', cls: '', meta: 'Read-only mode · Open HUD' };
       }
@@ -4041,12 +4078,16 @@
       const safeId = safeDomId(s.setup_id);
       const jFormId = `jform-${safeId}`;
       const defaultEntry = s.reference_price_usd ? String(s.reference_price_usd) : '';
+      const defaultStop = s.invalidation_price_usd ? String(s.invalidation_price_usd) : '';
+      const defaultTarget = s.target_price_usd ? String(s.target_price_usd) : '';
       return `
         <div class="opp-journal-inline" id="${esc(jFormId)}">
           <span style="color:var(--text-secondary);font-weight:500;">Log ${esc(s.asset_symbol)}:</span>
           <input type="text" id="${esc(jFormId)}-entry" value="${esc(defaultEntry)}" placeholder="Entry $" aria-label="Entry price USD" />
+          <input type="text" id="${esc(jFormId)}-stop" value="${esc(defaultStop)}" placeholder="Stop $ (opt)" aria-label="Stop loss price USD" />
+          <input type="text" id="${esc(jFormId)}-target" value="${esc(defaultTarget)}" placeholder="Target $ (opt)" aria-label="Target price USD" />
           <input type="text" id="${esc(jFormId)}-size" value="" placeholder="Size $ (opt)" aria-label="Position size USD" />
-          <input type="text" id="${esc(jFormId)}-notes" value="" placeholder="Note (opt)" style="width:140px;font-family:inherit;" aria-label="Trade note" />
+          <input type="text" id="${esc(jFormId)}-notes" value="" placeholder="Note (opt)" style="width:130px;font-family:inherit;" aria-label="Trade note" />
           <button type="button" class="btn-mini taken" style="height:28px;" data-setup-id="${esc(s.setup_id)}" onclick="submitQuickJournalTrade(this.dataset.setupId)">Confirm</button>
           <button type="button" class="btn-mini" data-setup-id="${esc(s.setup_id)}" onclick="toggleQuickJournalForm(this.dataset.setupId)">Cancel</button>
         </div>
@@ -4097,6 +4138,10 @@
         : '';
       const tf = state.spotlightTimeframe || '1h';
       const tfBtn = (val) => `<button type="button" class="tf-btn${tf === val ? ' active' : ''}" data-testid="tf-btn-${val}" data-tf="${val}" onclick="setSpotlightTimeframe('${val}')">${val}</button>`;
+      const ovBtn = (key, label) => {
+        const isOn = Boolean(state.spotlightOverlays?.[key]);
+        return `<button type="button" class="ov-btn${isOn ? ` active-${key}` : ''}" data-testid="overlay-btn-${key}" data-overlay="${key}" aria-pressed="${isOn ? 'true' : 'false'}" onclick="toggleSpotlightOverlay('${key}')">${label}</button>`;
+      };
 
       return `
         <div class="spotlight-wrap" data-testid="opportunity-card">
@@ -4134,10 +4179,17 @@
                   <span class="tv-ohlc-kv num" id="spotlight-ohlc">Loading live OHLCV...</span>
                   <span id="spotlight-since-ref" class="num"></span>
                 </div>
-                <div class="tf-switch" role="group" aria-label="Chart timeframe">
-                  ${tfBtn('15m')}
-                  ${tfBtn('1h')}
-                  ${tfBtn('4h')}
+                <div class="tv-controls-cluster">
+                  <div class="tf-switch" role="group" aria-label="Chart technical overlays">
+                    ${ovBtn('ema20', 'EMA 20')}
+                    ${ovBtn('ema50', 'EMA 50')}
+                    ${ovBtn('vwap', 'VWAP')}
+                  </div>
+                  <div class="tf-switch" role="group" aria-label="Chart timeframe">
+                    ${tfBtn('15m')}
+                    ${tfBtn('1h')}
+                    ${tfBtn('4h')}
+                  </div>
                 </div>
               </div>
               <div id="spotlight-tv-container" class="tv-chart-canvas-host" data-testid="spotlight-tv-chart">
@@ -4412,7 +4464,15 @@
     }
 
     /* ==================== TRADINGVIEW LIGHTWEIGHT CHARTS v4.2.3 (SPOTLIGHT) ==================== */
+    const OVERLAY_STYLES = {
+      ema20: { color: '#38bdf8', title: 'EMA 20' },
+      ema50: { color: '#a78bfa', title: 'EMA 50' },
+      vwap: { color: '#f59e0b', title: 'VWAP' },
+    };
+
     function destroySpotlightChart() {
+      state.spotlightOverlaySeries = {};
+      state.spotlightLastChartData = null;
       if (state.spotlightResizeObs) {
         try { state.spotlightResizeObs.disconnect(); } catch {}
         state.spotlightResizeObs = null;
@@ -4421,6 +4481,66 @@
         try { state.spotlightChart.remove(); } catch {}
         state.spotlightChart = null;
       }
+    }
+
+    function updateOverlayButtonsUi() {
+      const ind = state.spotlightLastChartData?.indicators || {};
+      ['ema20', 'ema50', 'vwap'].forEach((key) => {
+        const btn = document.querySelector(`[data-testid="overlay-btn-${key}"]`);
+        if (!btn) return;
+        const pts = Array.isArray(ind[key]) ? ind[key] : [];
+        const hasPts = pts.length > 0;
+        const isOn = Boolean(state.spotlightOverlays[key]);
+        btn.disabled = Boolean(state.spotlightLastChartData) && !hasPts;
+        btn.classList.toggle(`active-${key}`, isOn && (!state.spotlightLastChartData || hasPts));
+        btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+        if (btn.disabled) {
+          btn.title = key === 'vwap' ? 'VWAP requires exchange volume data' : `Need more candles for ${OVERLAY_STYLES[key].title}`;
+        } else {
+          btn.title = `Toggle ${OVERLAY_STYLES[key].title} overlay`;
+        }
+      });
+    }
+
+    function syncSpotlightOverlaySeries() {
+      const chart = state.spotlightChart;
+      const chartData = state.spotlightLastChartData;
+      if (!chart || !chartData) {
+        updateOverlayButtonsUi();
+        return;
+      }
+      const ind = chartData.indicators || {};
+      ['ema20', 'ema50', 'vwap'].forEach((key) => {
+        const existing = state.spotlightOverlaySeries[key];
+        const rawPts = Array.isArray(ind[key]) ? ind[key] : [];
+        const wantsOn = Boolean(state.spotlightOverlays[key]) && rawPts.length > 0;
+        if (wantsOn && !existing) {
+          const pts = rawPts
+            .map(p => ({ time: Math.floor(Number(p.time)), value: Number(p.value) }))
+            .filter(p => Number.isFinite(p.time) && Number.isFinite(p.value));
+          if (pts.length) {
+            const lineSeries = chart.addLineSeries({
+              color: OVERLAY_STYLES[key].color,
+              lineWidth: 1,
+              priceLineVisible: false,
+              lastValueVisible: false,
+              crosshairMarkerVisible: false,
+            });
+            lineSeries.setData(pts);
+            state.spotlightOverlaySeries[key] = lineSeries;
+          }
+        } else if (!wantsOn && existing) {
+          try { chart.removeSeries(existing); } catch {}
+          delete state.spotlightOverlaySeries[key];
+        }
+      });
+      updateOverlayButtonsUi();
+    }
+
+    function toggleSpotlightOverlay(key) {
+      if (!['ema20', 'ema50', 'vwap'].includes(key)) return;
+      state.spotlightOverlays[key] = !state.spotlightOverlays[key];
+      syncSpotlightOverlaySeries();
     }
 
     function chartPriceFormat(samplePrice) {
@@ -4659,6 +4779,25 @@
         }
       }
 
+      const setupDir = String(setup.direction || '').toUpperCase().includes('SHORT') ? 'SHORT' : 'LONG';
+      const openWithTarget = (state.journalData?.trades || []).filter(t => t.status === 'OPEN' && t.target_price_usd);
+      const matchingTrade = openWithTarget.find(t => t.setup_id && t.setup_id === setup.setup_id)
+        || openWithTarget.find(
+          t => String(t.asset_symbol || '').toUpperCase() === String(setup.asset_symbol || '').toUpperCase()
+            && String(t.direction || '').toUpperCase() === setupDir
+        );
+      const tpNum = matchingTrade ? Number(matchingTrade.target_price_usd) : NaN;
+      if (Number.isFinite(tpNum) && tpNum > 0) {
+        candleSeries.createPriceLine({
+          price: tpNum,
+          color: '#34d399',
+          lineWidth: 1,
+          lineStyle: LWC.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'TP',
+        });
+      }
+
       chart.subscribeCrosshairMove((param) => {
         if (!param || !param.time || !param.seriesData) {
           updateSpotlightOhlcBar(lastBar);
@@ -4672,8 +4811,10 @@
         }
       });
 
-      chart.timeScale().fitContent();
       state.spotlightChart = chart;
+      state.spotlightLastChartData = chartData;
+      syncSpotlightOverlaySeries();
+      chart.timeScale().fitContent();
 
       if (typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver((entries) => {
@@ -4818,6 +4959,8 @@
     async function submitQuickJournalTrade(setupId) {
       const formId = `jform-${safeDomId(setupId)}`;
       const entry = document.getElementById(`${formId}-entry`)?.value?.trim() || null;
+      const stopPx = document.getElementById(`${formId}-stop`)?.value?.trim() || null;
+      const targetPx = document.getElementById(`${formId}-target`)?.value?.trim() || null;
       const size = document.getElementById(`${formId}-size`)?.value?.trim() || null;
       const notes = document.getElementById(`${formId}-notes`)?.value?.trim() || '';
       try {
@@ -4827,6 +4970,8 @@
           body: JSON.stringify({
             setup_id: setupId,
             entry_price_usd: entry || null,
+            invalidation_price_usd: stopPx || null,
+            target_price_usd: targetPx || null,
             size_usd: size || null,
             notes,
           }),
@@ -4899,6 +5044,11 @@
       const kpiEl = document.getElementById('journal-kpis');
       const pill = document.getElementById('journal-summary-pill');
       if (!body) return;
+      const syncBtn = document.getElementById('btn-sync-paper');
+      if (syncBtn) {
+        syncBtn.style.display = (state.journalPublicHidden || state.opportunitiesData?.public_readonly) ? 'none' : '';
+      }
+
       if (state.journalPublicHidden) {
         if (pill) pill.textContent = 'Private (read-only mode)';
         if (kpiEl) kpiEl.innerHTML = '';
@@ -4962,11 +5112,20 @@
           ? `<button type="button" class="btn-mini" data-tid="${esc(t.trade_id)}" onclick="deleteJournalTrade(this.dataset.tid)">Remove</button>`
           : `<button type="button" class="btn-mini" data-tid="${esc(t.trade_id)}" onclick="closeJournalTrade(this.dataset.tid, true)">Close @ Live</button> <button type="button" class="btn-mini" data-tid="${esc(t.trade_id)}" onclick="closeJournalTrade(this.dataset.tid, false)">Close @ Price</button> <button type="button" class="btn-mini" data-tid="${esc(t.trade_id)}" onclick="deleteJournalTrade(this.dataset.tid)">Remove</button>`;
         const noteSub = t.notes ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${esc(t.notes)}</div>` : '';
+        const modeBadge = t.trade_mode === 'paper_auto'
+          ? ' <span class="meta-tag mono" style="color:var(--state-blue);border-color:rgba(96,165,250,0.35);padding:1px 5px;font-size:9.5px;">AUTO PAPER</span>'
+          : '';
+        const levelParts = [];
+        if (t.invalidation_price_usd) levelParts.push(`Stop ${fmtPrice(t.invalidation_price_usd)}`);
+        if (t.target_price_usd) levelParts.push(`TP ${fmtPrice(t.target_price_usd)}`);
+        const levelSub = levelParts.length
+          ? `<div class="mono" style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">${esc(levelParts.join(' · '))}</div>`
+          : '';
         return `
           <tr>
-            <td><strong>${esc(t.asset_symbol)}</strong><div style="font-size:11px;color:var(--text-muted);">${esc((t.opened_at_utc || '').slice(0, 10))}</div>${noteSub}</td>
+            <td><strong>${esc(t.asset_symbol)}</strong>${modeBadge}<div style="font-size:11px;color:var(--text-muted);">${esc((t.opened_at_utc || '').slice(0, 10))}</div>${noteSub}</td>
             <td><span class="flag-pill ${sideCls}" style="padding:2px 7px;font-size:10.5px;">${esc(t.direction)}</span></td>
-            <td class="mono num">${esc(entryFmt)} → ${esc(curFmt)}</td>
+            <td class="mono num">${esc(entryFmt)} → ${esc(curFmt)}${levelSub}</td>
             <td class="mono num">${esc(sizeFmt)}</td>
             <td>${pnlHtml}</td>
             <td><span class="flag-pill ${stCls}" style="padding:2px 7px;font-size:10.5px;">${esc(t.status)}</span></td>
@@ -5018,6 +5177,27 @@
       }
     }
 
+    async function syncAutoPaperTrades() {
+      const btn = document.getElementById('btn-sync-paper');
+      if (btn) { btn.disabled = true; btn.textContent = 'Syncing...'; }
+      try {
+        const resp = await fetch('/api/journal/auto-paper', { method: 'POST' });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(`Auto-paper sync failed: ${data.detail || `HTTP ${resp.status}`}`);
+          return;
+        }
+        const n = Number(data.opened_count || 0);
+        showToast(n > 0 ? `Auto-logged ${n} paper trade(s) into Journal.` : 'Paper portfolio is already synced with top setups.');
+        await loadJournal(true);
+        if (state.view === 'opportunities') renderOpportunities();
+      } catch (e) {
+        showToast(`Auto-paper sync error: ${e}`);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Sync Paper'; }
+      }
+    }
+
     /* ==================== LIVE ALPHA HUD DRAWER (CONCEPT C CHERRY-PICK) ==================== */
     async function refreshAlphaHud() {
       await Promise.all([
@@ -5035,6 +5215,11 @@
       const pnlEl = document.getElementById('hud-journal-pnl');
       const metaEl = document.getElementById('hud-journal-meta');
       if (!body) return;
+
+      const syncBtn = document.getElementById('btn-sync-paper');
+      if (syncBtn) {
+        syncBtn.style.display = (state.journalPublicHidden || state.opportunitiesData?.public_readonly) ? 'none' : '';
+      }
 
       if (state.journalPublicHidden) {
         if (pnlEl) { pnlEl.textContent = 'Private'; pnlEl.className = 'mono num'; }
@@ -5082,9 +5267,18 @@
 
       body.innerHTML = staleBanner + openTrades.map(t => {
         const sideCls = t.direction === 'LONG' ? 'ok' : 'crit';
+        const modeBadge = t.trade_mode === 'paper_auto'
+          ? '<span class="meta-tag mono" style="color:var(--state-blue);border-color:rgba(96,165,250,0.35);padding:1px 5px;font-size:9.5px;">AUTO PAPER</span>'
+          : '';
         const entryFmt = fmtPrice(t.entry_price_usd);
         const liveFmt = t.live_price_usd ? fmtPrice(t.live_price_usd) : '—';
         const sizeFmt = t.size_usd ? fmtUsd(t.size_usd) : 'No size';
+        const levels = [];
+        if (t.invalidation_price_usd) levels.push(`Stop ${fmtPrice(t.invalidation_price_usd)}`);
+        if (t.target_price_usd) levels.push(`TP ${fmtPrice(t.target_price_usd)}`);
+        const levelsHtml = levels.length
+          ? `<div class="hud-trade-meta num" style="color:var(--text-muted);"><span>${esc(levels.join(' · '))}</span><span>${t.stop_alert_sent_at_utc ? 'Stop pinged' : (t.target_alert_sent_at_utc ? 'TP pinged' : '24/7 watch')}</span></div>`
+          : '';
         let pnlHtml = '<span style="color:var(--text-muted);">—</span>';
         if (t.unrealized_pnl_pct !== null && t.unrealized_pnl_pct !== undefined) {
           const n = Number(t.unrealized_pnl_pct);
@@ -5096,9 +5290,10 @@
         return `
           <div class="hud-trade-row">
             <div class="hud-trade-top">
-              <div style="display:flex;align-items:center;gap:6px;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <strong style="font-size:13px;">${esc(t.asset_symbol)}</strong>
                 <span class="flag-pill ${sideCls}" style="padding:1px 6px;font-size:10px;">${esc(t.direction)}</span>
+                ${modeBadge}
               </div>
               <div style="display:flex;align-items:center;gap:4px;">
                 <button type="button" class="btn-mini" style="height:24px;padding:0 7px;font-size:11px;" data-tid="${esc(t.trade_id)}" onclick="closeJournalTrade(this.dataset.tid, true)">Close @ Live</button>
@@ -5109,6 +5304,7 @@
               <span>${esc(entryFmt)} → ${esc(liveFmt)}</span>
               <span>${esc(sizeFmt)}</span>
             </div>
+            ${levelsHtml}
             <div class="hud-trade-meta">
               <span style="color:var(--text-muted);">Unrealized</span>
               ${pnlHtml}

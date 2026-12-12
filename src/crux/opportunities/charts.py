@@ -233,6 +233,76 @@ def compute_chart_directional_move_decimal(
     return str(raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
 
 
+def _format_indicator_price_decimal(val: Decimal) -> str:
+    """Compact fixed-point Decimal formatting for EMA/VWAP chart overlay values."""
+    abs_v = abs(val)
+    if abs_v >= Decimal("100"):
+        q = Decimal("0.01")
+    elif abs_v >= Decimal("1"):
+        q = Decimal("0.0001")
+    elif abs_v >= Decimal("0.01"):
+        q = Decimal("0.00001")
+    else:
+        q = Decimal("0.00000001")
+    return _format_decimal_fixed(val.quantize(q, rounding=ROUND_HALF_EVEN))
+
+
+def compute_candle_indicators_decimal(
+    candles: list[dict[str, Any]],
+    *,
+    has_volume: bool = True,
+) -> dict[str, list[dict[str, Any]]]:
+    """Compute EMA 20, EMA 50, and rolling-window VWAP strictly in Decimal (zero float)."""
+    if not candles:
+        return {"ema20": [], "ema50": [], "vwap": []}
+
+    closes = [to_decimal(c.get("c")) for c in candles]
+    times = [int(c["time"]) for c in candles]
+
+    def _compute_ema(period: int) -> list[dict[str, Any]]:
+        if len(candles) < period:
+            return []
+        with localcontext() as ctx:
+            ctx.prec = 28
+            seed = sum(closes[:period], Decimal("0")) / Decimal(period)
+            k = Decimal("2") / Decimal(period + 1)
+            ema_val = seed
+            series: list[dict[str, Any]] = [
+                {"time": times[period - 1], "value": _format_indicator_price_decimal(ema_val)}
+            ]
+            for idx in range(period, len(candles)):
+                ema_val = ((closes[idx] - ema_val) * k) + ema_val
+                series.append({"time": times[idx], "value": _format_indicator_price_decimal(ema_val)})
+            return series
+
+    vwap_series: list[dict[str, Any]] = []
+    if has_volume:
+        with localcontext() as ctx:
+            ctx.prec = 28
+            cum_pv = Decimal("0")
+            cum_vol = Decimal("0")
+            for idx, row in enumerate(candles):
+                vol = to_decimal(row.get("v"))
+                if vol <= Decimal("0"):
+                    continue
+                hi = to_decimal(row.get("h"))
+                lo = to_decimal(row.get("l"))
+                cl = closes[idx]
+                typical = (hi + lo + cl) / Decimal("3")
+                cum_pv += typical * vol
+                cum_vol += vol
+                if cum_vol > Decimal("0"):
+                    vwap_series.append(
+                        {"time": times[idx], "value": _format_indicator_price_decimal(cum_pv / cum_vol)}
+                    )
+
+    return {
+        "ema20": _compute_ema(20),
+        "ema50": _compute_ema(50),
+        "vwap": vwap_series,
+    }
+
+
 def _summarize_candles(
     *,
     symbol: str,
@@ -250,6 +320,7 @@ def _summarize_candles(
             "interval": interval,
             "hours": served_hours,
             "candles": [],
+            "indicators": {"ema20": [], "ema50": [], "vwap": []},
             "latest_price": None,
             "change_period_pct": None,
             "high_period": None,
@@ -263,12 +334,14 @@ def _summarize_candles(
     if first_c > Decimal("0"):
         pct = (((last_c - first_c) / first_c) * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
         chg_pct = str(pct)
+    indicators = compute_candle_indicators_decimal(normalized, has_volume=(source == "hyperliquid"))
     return {
         "symbol": symbol,
         "source": source,
         "interval": interval,
         "hours": served_hours,
         "candles": normalized,
+        "indicators": indicators,
         "latest_price": str(last_c),
         "change_period_pct": chg_pct,
         "high_period": str(max(highs)),

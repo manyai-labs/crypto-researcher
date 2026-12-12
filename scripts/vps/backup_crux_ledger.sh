@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Crux v2 Daily Encrypted Ledger & Trade Journal Backup (Hostinger VPS)
+# - Uses SQLite's online .backup API inside crux-crux-dashboard-1 (WAL-safe, zero corruption)
+# - Captures crux.db (Opportunities + Trade Journal + Claims), shadow_ratchet.db, and SHA-256 ledger.jsonl
+# - Encrypts archive with AES-256-CBC + PBKDF2 using root-only /root/.crux-backup-key (mode 600)
+# - Verifies decrypt + tar listing integrity, rotates backups > 14 days, alerts Telegram on failure
+set -euo pipefail
+umask 077
+
+ENV_FILE="${CRUX_ENV_FILE:-/opt/crux/.env}"
+CONTAINER="${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
+BACKUP_DIR="${CRUX_BACKUP_DIR:-/var/backups/crux}"
+KEY_FILE="${CRUX_BACKUP_KEY_FILE:-/root/.crux-backup-key}"
+RETENTION_DAYS="${CRUX_BACKUP_RETENTION_DAYS:-14}"
+NOTIFY_OK=0
+if [[ "${1:-}" == "--notify-ok" ]]; then
+  NOTIFY_OK=1
+fi
+
+read_env_var() {
+  local key="$1"
+  [[ -f "$ENV_FILE" ]] || return 0
+  local line
+  line="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 || true)"
+  [[ -n "$line" ]] || return 0
+  local val="${line#*=}"
+  val="${val%$'\r'}"
+  if [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+    val="${val:1:${#val}-2}"
+  elif [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+    val="${val:1:${#val}-2}"
+  fi
+  printf '%s' "$val"
+}
+
+send_telegram() {
+  local msg="$1"
+  local token chat_id
+  token="$(read_env_var TELEGRAM_BOT_TOKEN)"
+  chat_id="$(read_env_var TELEGRAM_CHAT_ID)"
+  [[ -n "$token" && -n "$chat_id" ]] || return 0
+  curl -fsS --max-time 12 -X POST "https://api.telegram.org/bot${token}/sendMessage" \
+    --data-urlencode "chat_id=${chat_id}" \
+    --data-urlencode "text=${msg}" \
+    --data-urlencode "disable_web_page_preview=true" >/dev/null || true
+}
+
+TMP_DIR="$(mktemp -d)"
+CONTAINER_TMP=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [[ -n "$CONTAINER_TMP" ]]; then
+    docker exec "$CONTAINER" rm -rf "$CONTAINER_TMP" >/dev/null 2>&1 || true
+  fi
+}
+on_err() {
+  local ec=$?
+  send_telegram "CRUX VPS BACKUP FAILED on $(hostname) (exit ${ec}) at $(date -u '+%Y-%m-%d %H:%M UTC'). Inspect /var/log/crux-backup.log."
+  cleanup
+  exit "$ec"
+}
+trap on_err ERR
+trap cleanup EXIT
+
+mkdir -p "$BACKUP_DIR"
+if [[ ! -f "$KEY_FILE" ]]; then
+  openssl rand -hex 32 > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+fi
+
+TS="$(date -u '+%Y%m%dT%H%M%SZ')"
+CONTAINER_TMP="/tmp/crux-backup-${TS}"
+
+# 1. Perform WAL-safe online SQLite backups + SHA-256 ledger snapshot inside container
+docker exec "$CONTAINER" python - "$CONTAINER_TMP" <<'PY'
+import os, shutil, sqlite3, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+out_dir.mkdir(parents=True, exist_ok=True)
+
+for db_name in ("crux.db", "shadow_ratchet.db"):
+    src_path = Path("/runtime") / db_name
+    if src_path.exists():
+        src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(out_dir / db_name))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+
+ledger_path = Path("/runtime/ledger/ledger.jsonl")
+if ledger_path.exists():
+    shutil.copy2(ledger_path, out_dir / "ledger.jsonl")
+
+print("SNAP_OK", sorted(p.name for p in out_dir.iterdir()))
+PY
+
+# 2. Copy snapshot out of container, compress, and encrypt with AES-256-CBC + PBKDF2
+docker cp "${CONTAINER}:${CONTAINER_TMP}/." "${TMP_DIR}/"
+ARCHIVE_OUT="${BACKUP_DIR}/crux-backup-${TS}.tar.gz.enc"
+tar -C "$TMP_DIR" -czf - . | \
+  openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:${KEY_FILE}" -out "$ARCHIVE_OUT"
+chmod 600 "$ARCHIVE_OUT"
+
+# 3. Verify encrypted backup decrypts cleanly and lists valid tar contents
+FILE_LIST="$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:${KEY_FILE}" -in "$ARCHIVE_OUT" | tar -tzf -)"
+echo "$FILE_LIST" | grep -q "crux.db"
+sha256sum "$ARCHIVE_OUT" > "${ARCHIVE_OUT}.sha256"
+chmod 600 "${ARCHIVE_OUT}.sha256"
+
+# 4. Rotate encrypted backups older than RETENTION_DAYS
+find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'crux-backup-*.tar.gz.enc' -o -name 'crux-backup-*.tar.gz.enc.sha256' \) \
+  -mtime "+${RETENTION_DAYS}" -delete
+
+SIZE_BYTES="$(stat -c%s "$ARCHIVE_OUT")"
+echo "BACKUP_OK ${ARCHIVE_OUT} (${SIZE_BYTES} bytes)"
+
+if [[ "$NOTIFY_OK" == "1" ]]; then
+  send_telegram "CRUX VPS BACKUP OK ($(hostname)): $(basename "$ARCHIVE_OUT") (${SIZE_BYTES} bytes, AES-256 verified, ${RETENTION_DAYS}d retention)."
+fi

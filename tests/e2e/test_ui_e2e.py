@@ -341,7 +341,10 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
             "AAVE": {"15m": 268.11, "1h": 268.52, "4h": 268.93},
         }
         final_close = interval_final_closes.get(symbol, {}).get(interval)
-        candles = _build_stub_candles(base_px, interval=interval, count=36, final_close=final_close)
+        candles = _build_stub_candles(base_px, interval=interval, count=60, final_close=final_close)
+        from crux.opportunities.charts import compute_candle_indicators_decimal
+
+        indicators = compute_candle_indicators_decimal(candles, has_volume=True)
         highs = [float(str(c["h"])) for c in candles]
         lows = [float(str(c["l"])) for c in candles]
         payload = {
@@ -356,6 +359,7 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
             "low_period": f"{min(lows):.3f}",
             "invalidation_price_usd": inv_px,
             "candles": candles,
+            "indicators": indicators,
         }
         route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
 
@@ -434,6 +438,15 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         assert any("/api/charts/HYPE?" in u and "interval=4h" in u for u in chart_requests), (
             f"Expected 4h HYPE chart request, saw: {chart_requests}"
         )
+
+        # 2b. Verify EMA 20 / EMA 50 / VWAP chart overlay toggles work cleanly without console errors
+        for ov_key in ("ema20", "ema50", "vwap"):
+            btn = page.locator(f"[data-testid='overlay-btn-{ov_key}']")
+            assert btn.is_enabled(), f"Expected overlay button {ov_key} to be enabled on Hyperliquid chart"
+            btn.click()
+            assert btn.get_attribute("aria-pressed") == "true"
+        page.locator("[data-testid='overlay-btn-ema50']").click()
+        assert page.locator("[data-testid='overlay-btn-ema50']").get_attribute("aria-pressed") == "false"
 
         # 3. Verify 1-click "+ I Took This" Trade Journal flow on the Spotlight Card
         page.locator("[data-testid='spotlight-card'] [data-testid='btn-take-trade']").click()
@@ -532,6 +545,16 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
                         page.evaluate("window.scrollTo(0, 0)")
                 ov = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
                 assert ov <= 2, f"Horizontal overflow detected at {width}x{height} ({tab_view}): {ov}px"
+
+        # 13. Verify 1-click Auto-Paper Sync inside Alpha HUD opens deduplicated AUTO PAPER trades with Stop/TP
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.locator("[data-testid='btn-alpha-hud']").click()
+        page.wait_for_selector("[data-testid='alpha-hud-drawer'].open", timeout=5000)
+        page.locator("[data-testid='btn-sync-paper']").click()
+        page.wait_for_selector("#hud-journal-body:has-text('AUTO PAPER')", timeout=10000)
+        page.wait_for_selector("#hud-journal-body:has-text('Stop ')", timeout=10000)
+        page.wait_for_selector("#hud-journal-body:has-text('TP ')", timeout=10000)
+        page.keyboard.press("Escape")
 
         browser.close()
 

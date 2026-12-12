@@ -40,6 +40,12 @@ from ..opportunities.charts import (
     parse_invalidation_price_decimal,
     resolve_chart_hours,
 )
+from ..opportunities.paper_trader import (
+    auto_log_paper_trades,
+    derive_optional_target_price_str,
+    evaluate_open_journal_triggers,
+    is_auto_paper_enabled,
+)
 from ..opportunities.scorer import run_opportunity_scan
 from ..opportunities.universe import RegistryBridge, to_decimal
 from ..ratchet.baselines import (
@@ -137,7 +143,9 @@ class JournalOpenRequest(BaseModel):
     direction: Literal["LONG", "SHORT", "LONG SETUP", "SHORT / FADE"] | None = None
     entry_price_usd: str | None = Field(default=None, max_length=40)
     invalidation_price_usd: str | None = Field(default=None, max_length=40)
+    target_price_usd: str | None = Field(default=None, max_length=40)
     size_usd: str | None = Field(default=None, max_length=40)
+    trade_mode: Literal["manual", "paper_auto"] = "manual"
     notes: str = Field(default="", max_length=500)
 
 
@@ -322,6 +330,19 @@ class WatchdogLoopController:
                     raise
                 except Exception as exc:
                     self.last_error = f"opportunity_scan: {exc}"
+
+                # Isolate open-journal stop-hit, target-hit, and auto-paper horizon expiry checks (every cycle)
+                try:
+                    journal_store = BiTemporalStore(self.db_path)
+                    await evaluate_open_journal_triggers(
+                        store=journal_store,
+                        notify=self.notify,
+                        dry_run=not self.notify,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.last_error = f"journal_triggers: {exc}"
                 await asyncio.sleep(self.interval_sec)
         except asyncio.CancelledError:
             return
@@ -1265,9 +1286,17 @@ def create_dashboard_app(
         inv_obj = enriched.get("invalidation")
         inv_cond = str(inv_obj.get("condition") or "") if isinstance(inv_obj, dict) else ""
         ref_px = to_decimal(enriched.get("reference_price_usd"), default=Decimal("0"))
-        enriched["invalidation_price_usd"] = parse_invalidation_price_decimal(
+        inv_price = parse_invalidation_price_decimal(
             inv_cond,
             reference_price_usd=ref_px if ref_px > Decimal("0") else None,
+        )
+        enriched["invalidation_price_usd"] = inv_price
+        metrics = enriched.get("metrics") if isinstance(enriched.get("metrics"), dict) else None
+        enriched["target_price_usd"] = derive_optional_target_price_str(
+            entry_price_usd=ref_px if ref_px > Decimal("0") else None,
+            invalidation_price_usd=inv_price,
+            direction=str(enriched.get("direction") or "LONG"),
+            metrics=metrics,
         )
         return enriched
 
@@ -1528,6 +1557,7 @@ def create_dashboard_app(
         return {
             "trades": filtered,
             "taken_setup_ids": list(dict.fromkeys(taken_setup_ids)),
+            "auto_paper_enabled": is_auto_paper_enabled(),
             "summary": {
                 "open_count": open_count,
                 "closed_count": closed_count,
@@ -1572,6 +1602,16 @@ def create_dashboard_app(
             raise HTTPException(status_code=400, detail="Valid positive entry_price_usd is required")
 
         inv_px = _parse_optional_positive_decimal(req.invalidation_price_usd, field_name="invalidation_price_usd")
+        if inv_px is None and setup_row is not None:
+            inv_obj = setup_row.get("invalidation")
+            inv_cond = str(inv_obj.get("condition") or "") if isinstance(inv_obj, dict) else ""
+            parsed_inv = parse_invalidation_price_decimal(inv_cond, reference_price_usd=entry_px)
+            if parsed_inv:
+                cand_inv = to_decimal(parsed_inv, default=Decimal("0"))
+                is_short = "SHORT" in direction.strip().upper()
+                if (is_short and cand_inv > entry_px) or (not is_short and Decimal("0") < cand_inv < entry_px):
+                    inv_px = cand_inv
+        tgt_px = _parse_optional_positive_decimal(req.target_price_usd, field_name="target_price_usd")
         size_d = _parse_optional_positive_decimal(req.size_usd, field_name="size_usd")
         trade = store.open_journal_trade(
             asset_symbol=sym,
@@ -1581,10 +1621,36 @@ def create_dashboard_app(
             setup_id=req.setup_id,
             protocol_slug=proto_slug,
             invalidation_price_usd=inv_px,
+            target_price_usd=tgt_px,
             size_usd=size_d,
+            trade_mode=req.trade_mode,
             notes=req.notes,
         )
         return {"status": "ok", "trade": trade}
+
+    @app.post("/api/journal/auto-paper")
+    async def api_auto_paper_sync(
+        size_usd: str | None = Query(None),
+        min_score: float | None = Query(None, ge=50.0, le=100.0),
+        max_open: int | None = Query(None, ge=1, le=25),
+    ) -> dict[str, Any]:
+        parsed_size = _parse_optional_positive_decimal(size_usd, field_name="size_usd")
+        parsed_score = Decimal(str(min_score)) if min_score is not None else None
+        live_marks = await fetch_live_hl_mark_prices(use_cache=False)
+        async with watchdog_ctrl.scan_lock:
+            store = BiTemporalStore(db_path)
+            opened = auto_log_paper_trades(
+                store=store,
+                live_mark_prices=live_marks,
+                min_score=parsed_score,
+                size_usd=parsed_size,
+                max_open=max_open,
+            )
+        return {
+            "status": "ok",
+            "opened_count": len(opened),
+            "opened_trades": opened,
+        }
 
     @app.post("/api/journal/{trade_id}/close")
     async def api_close_journal_trade(trade_id: str, req: JournalCloseRequest | None = None) -> dict[str, Any]:
