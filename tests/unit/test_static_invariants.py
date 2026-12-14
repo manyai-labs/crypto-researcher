@@ -67,3 +67,27 @@ def test_dashboard_inline_js_passes_node_syntax_check(tmp_path: Path) -> None:
             timeout=15,
         )
         assert proc.returncode == 0, f"Inline JS syntax error in index.html script #{idx}:\n{proc.stderr}"
+
+
+def test_vps_scripts_lf_syntax_and_multisite_compose_guard() -> None:
+    """Verify VPS bash scripts stay pure LF (valid syntax) and prod compose keeps Caddy isolated."""
+    vps_dir = Path("scripts/vps")
+    scripts = sorted(vps_dir.glob("*.sh"))
+    assert len(scripts) >= 3, f"Expected backup, health_monitor, and deploy scripts in {vps_dir}"
+
+    bash_bin = shutil.which("bash")
+    bash_usable = False
+    if bash_bin:
+        probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=10)
+        bash_usable = probe.returncode == 0
+
+    for script in scripts:
+        raw = script.read_bytes()
+        assert b"\r\n" not in raw, f"{script} contains CRLF line endings; must be pure LF for Linux VPS"
+        if bash_bin and bash_usable:
+            proc = subprocess.run([bash_bin, "-n", str(script)], capture_output=True, text=True, timeout=15)
+            assert proc.returncode == 0, f"Bash syntax error in {script}:\n{proc.stderr}"
+
+    compose_text = Path("docker/docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert 'profiles: ["standalone-https"]' in compose_text
+    assert 'profiles: ["https"]' not in compose_text

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Crux v2 VPS Container Health & Unexpected-Restart Monitor
-# - Checks Docker container status, healthcheck, restart count, and live HTTPS /healthz
+# Crux v2 Multi-Site VPS Container Health, Unexpected-Restart & Live HTTPS Monitor
+# - Checks Crux containers + shared edge proxy container (edge-caddy by default when present)
+# - Probes live HTTPS /healthz AND every hosted site in /opt/edge-caddy/sites.d/*.caddy
 # - Sends deduplicated Telegram alerts (30-min cooldown) on failure/restart and a RECOVERED ping on restore
 set -euo pipefail
 umask 077
@@ -11,12 +12,8 @@ STATE_FILE="${STATE_DIR}/state.tsv"
 ALERT_STAMP_FILE="${STATE_DIR}/last_alert_epoch"
 DEGRADED_FLAG="${STATE_DIR}/degraded"
 HEALTH_URL="${CRUX_HEALTH_URL:-https://crux.aiglobe.tech/healthz}"
+EDGE_SITES_DIR="${CRUX_EDGE_SITES_DIR:-/opt/edge-caddy/sites.d}"
 COOLDOWN_SEC="${CRUX_ALERT_COOLDOWN_SEC:-1800}"
-CONTAINERS=(
-  "${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}"
-  "${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
-  "${CRUX_CADDY_CONTAINER:-crux-caddy-1}"
-)
 
 INIT_ONLY=0
 DRY_RUN=0
@@ -43,6 +40,30 @@ read_env_var() {
   printf '%s' "$val"
 }
 
+resolve_caddy_container() {
+  if [[ -n "${CRUX_CADDY_CONTAINER:-}" ]]; then
+    printf '%s' "$CRUX_CADDY_CONTAINER"
+    return 0
+  fi
+  local env_val
+  env_val="$(read_env_var CRUX_CADDY_CONTAINER)"
+  if [[ -n "$env_val" ]]; then
+    printf '%s' "$env_val"
+    return 0
+  fi
+  if docker inspect edge-caddy >/dev/null 2>&1; then
+    printf '%s' "edge-caddy"
+  else
+    printf '%s' "crux-caddy-1"
+  fi
+}
+
+CONTAINERS=(
+  "${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}"
+  "${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
+  "$(resolve_caddy_container)"
+)
+
 send_telegram() {
   local msg="$1"
   if [[ "$DRY_RUN" == "1" ]]; then
@@ -57,6 +78,51 @@ send_telegram() {
     --data-urlencode "chat_id=${chat_id}" \
     --data-urlencode "text=${msg}" \
     --data-urlencode "disable_web_page_preview=true" >/dev/null || true
+}
+
+discover_edge_domains() {
+  [[ -d "$EDGE_SITES_DIR" ]] || return 0
+  shopt -s nullglob
+  local files=("$EDGE_SITES_DIR"/*.caddy)
+  shopt -u nullglob
+  [[ "${#files[@]}" -gt 0 ]] || return 0
+  # Extract ALL top-level Caddy site addresses (single, space-separated, comma-separated, and multiline)
+  awk '
+    {
+      line = $0
+      sub(/[[:space:]]*#.*/, "", line)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "") next
+
+      if (depth == 0) {
+        if (index(line, "{") > 0) {
+          before = line
+          sub(/\{.*/, "", before)
+          full_hdr = hdr " " before
+          hdr = ""
+          if (full_hdr !~ /^[[:space:]]*\(/ && full_hdr !~ /^[[:space:]]*$/) {
+            n = split(full_hdr, parts, /[,[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+              tok = parts[i]
+              sub(/^https?:\/\//, "", tok)
+              sub(/:[0-9]+$/, "", tok)
+              if (tok ~ /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/ && !seen[tok]++) {
+                print tok
+              }
+            }
+          }
+        } else {
+          hdr = hdr " " line
+        }
+      }
+
+      opens = gsub(/\{/, "{", line)
+      closes = gsub(/\}/, "}", line)
+      depth += opens - closes
+      if (depth < 0) depth = 0
+      if (depth == 0 && opens > 0) hdr = ""
+    }
+  ' "${files[@]}"
 }
 
 mkdir -p "$STATE_DIR"
@@ -101,15 +167,27 @@ chmod 600 "$STATE_FILE"
 
 if [[ "$INIT_ONLY" == "1" ]]; then
   rm -f "$DEGRADED_FLAG" "$ALERT_STAMP_FILE"
-  echo "HEALTH_MONITOR_INITIALIZED"
+  echo "HEALTH_MONITOR_INITIALIZED (${CONTAINERS[*]})"
   exit 0
 fi
 
-# Live HTTPS /healthz probe
+# 1. Live Crux HTTPS /healthz probe
 HEALTH_BODY="$(curl -fsS --max-time 8 "$HEALTH_URL" 2>/dev/null || true)"
 if [[ "$HEALTH_BODY" != *'"status":"ok"'* && "$HEALTH_BODY" != *'"status": "ok"'* ]]; then
   ISSUES+=("HTTPS /healthz probe failed (${HEALTH_URL})")
 fi
+
+# 2. Live HTTPS probe across EVERY website configured under /opt/edge-caddy/sites.d/*.caddy
+CHECKED_SITES=0
+while IFS= read -r domain; do
+  [[ -n "$domain" ]] || continue
+  CHECKED_SITES=$((CHECKED_SITES + 1))
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://${domain}/" 2>/dev/null || echo "000")"
+  case "$code" in
+    200|204|301|302|303|307|308) ;;
+    *) ISSUES+=("HTTPS site down: https://${domain}/ (HTTP ${code})") ;;
+  esac
+done < <(discover_edge_domains)
 
 NOW_EPOCH="$(date +%s)"
 
@@ -133,7 +211,7 @@ fi
 
 if [[ -f "$DEGRADED_FLAG" ]]; then
   rm -f "$DEGRADED_FLAG" "$ALERT_STAMP_FILE"
-  send_telegram "CRUX VPS RECOVERED ($(hostname)): all containers healthy and ${HEALTH_URL} returned status=ok."
+  send_telegram "CRUX VPS RECOVERED ($(hostname)): all containers healthy, ${HEALTH_URL} ok, and ${CHECKED_SITES} hosted site(s) responding."
 fi
 
-echo "HEALTH_OK ($(date -u '+%Y-%m-%d %H:%M:%S UTC'))"
+echo "HEALTH_OK ($(date -u '+%Y-%m-%d %H:%M:%S UTC') | containers=${CONTAINERS[*]} | sites_checked=${CHECKED_SITES})"
