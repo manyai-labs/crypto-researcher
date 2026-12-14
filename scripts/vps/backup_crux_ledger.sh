@@ -102,8 +102,18 @@ PY
 )"
 echo "$SNAP_OUT" | grep -q "SNAP_OK"
 
-# 2. Copy snapshot out of container, compress, and encrypt with AES-256-CBC + PBKDF2
+# 2. Copy snapshot out of container, include standalone /opt/edge-caddy configs if present, compress, and encrypt
 docker cp "${CONTAINER}:${CONTAINER_TMP}/." "${TMP_DIR}/"
+EDGE_CADDY_DIR="${CRUX_EDGE_CADDY_DIR:-/opt/edge-caddy}"
+if [[ -d "$EDGE_CADDY_DIR" ]]; then
+  mkdir -p "${TMP_DIR}/edge-caddy"
+  for cfg in Caddyfile docker-compose.yml reload.sh add-site.sh README.md; do
+    [[ -f "${EDGE_CADDY_DIR}/${cfg}" ]] && cp -a "${EDGE_CADDY_DIR}/${cfg}" "${TMP_DIR}/edge-caddy/"
+  done
+  if [[ -d "${EDGE_CADDY_DIR}/sites.d" ]]; then
+    cp -a "${EDGE_CADDY_DIR}/sites.d" "${TMP_DIR}/edge-caddy/"
+  fi
+fi
 ARCHIVE_OUT="${BACKUP_DIR}/crux-backup-${TS}.tar.gz.enc"
 tar -C "$TMP_DIR" -czf - . | \
   openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:${KEY_FILE}" -out "$ARCHIVE_OUT"

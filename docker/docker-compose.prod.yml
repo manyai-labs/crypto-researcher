@@ -1,6 +1,11 @@
-# Crux v2 Production VPS Deployment (1-Command 24/7 Opportunities Engine & Public Track Record)
-# Usage:
-#   docker compose -f docker/docker-compose.prod.yml up -d --build
+# Crux v2 Production VPS Deployment (24/7 Opportunities Engine & Track Record)
+#
+# Multi-site VPS (Hostinger with /opt/edge-caddy owning ports 80/443):
+#   /opt/crux/scripts/vps/deploy_crux.sh
+#   (NEVER pass --profile standalone-https on a shared VPS — /opt/edge-caddy owns 80/443!)
+#
+# Single-tenant VPS only (when Crux is the ONLY website on the server):
+#   docker compose -p crux --profile standalone-https -f docker/docker-compose.prod.yml up -d --build
 #
 # Recommended .env overrides for a public VPS:
 #   CRUX_PUBLIC_READONLY=1          # Blocks POST/PUT/DELETE with HTTP 403 unless Bearer token provided
@@ -94,9 +99,11 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  # Single-tenant opt-in HTTPS proxy ONLY. On shared multi-site VPS hosts, run standalone
+  # /opt/edge-caddy/ instead so app deploys never touch ports 80/443 or other websites.
   caddy:
     image: caddy:2-alpine
-    profiles: ["https"]
+    profiles: ["standalone-https"]
     depends_on:
       crux-dashboard:
         condition: service_healthy
