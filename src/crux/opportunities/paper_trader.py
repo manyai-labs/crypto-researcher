@@ -28,7 +28,9 @@ from .universe import make_canonical_asset_for_signal, to_decimal
 
 DEFAULT_PAPER_SIZE_USD = Decimal("1000")
 DEFAULT_PAPER_MIN_SCORE = Decimal("70")
-DEFAULT_PAPER_MAX_OPEN = 8
+DEFAULT_PAPER_MAX_OPEN = 12
+DEFAULT_PAPER_ALERT_RESERVE = 6
+ALERT_PRIORITY_MIN_SCORE = Decimal("80")
 DEFAULT_FALLBACK_STOP_PCT = Decimal("8.0")
 MAX_FALLBACK_REF_AGE_MINUTES = 30
 _SCRIPT_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).exists() else "0" * 64
@@ -61,7 +63,17 @@ def get_paper_max_open() -> int:
         parsed = int(raw) if raw else DEFAULT_PAPER_MAX_OPEN
     except ValueError:
         parsed = DEFAULT_PAPER_MAX_OPEN
-    return max(1, min(parsed, 25))
+    return max(1, min(parsed, 30))
+
+
+def get_paper_alert_reserve() -> int:
+    """Extra paper-book slots reserved exclusively for Score >= 80 Telegram alert-grade setups."""
+    raw = os.getenv("CRUX_PAPER_ALERT_RESERVE", "").strip()
+    try:
+        parsed = int(raw) if raw else DEFAULT_PAPER_ALERT_RESERVE
+    except ValueError:
+        parsed = DEFAULT_PAPER_ALERT_RESERVE
+    return max(0, min(parsed, 15))
 
 
 def _format_level_decimal(val: Decimal) -> Decimal:
@@ -174,17 +186,24 @@ def auto_log_paper_trades(
     min_score: Decimal | None = None,
     size_usd: Decimal | None = None,
     max_open: int | None = None,
+    alert_reserve: int | None = None,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Automatically open forward-only paper trades for active actionable setups (zero retrospective PnL)."""
+    """Automatically open forward-only paper trades for active actionable setups (zero retrospective PnL).
+
+    Score >= 80 (Telegram alert-grade) setups are evaluated first and may use up to `alert_reserve`
+    additional slots beyond `max_open` so lower-scoring 70-79 trades can never starve high-conviction alerts.
+    """
     ref_now = now or datetime.now(timezone.utc)
     score_floor = min_score if min_score is not None else get_paper_min_score()
     pos_size = size_usd if size_usd is not None else get_paper_size_usd()
     open_cap = max_open if max_open is not None else get_paper_max_open()
+    reserve = max(0, alert_reserve) if alert_reserve is not None else get_paper_alert_reserve()
+    hard_cap = open_cap + reserve
 
     open_trades = store.list_journal_trades(status="OPEN", limit=0)
     open_paper_count = sum(1 for t in open_trades if t.get("trade_mode") == "paper_auto")
-    if open_paper_count >= open_cap:
+    if open_paper_count >= hard_cap:
         return []
 
     candidates = (
@@ -196,10 +215,13 @@ def auto_log_paper_trades(
 
     opened: list[dict[str, Any]] = []
     for setup in candidates:
-        if open_paper_count >= open_cap:
+        if open_paper_count >= hard_cap:
             break
         score_d = to_decimal(setup.get("score"))
         if score_d < score_floor:
+            continue
+        is_alert_grade = score_d >= ALERT_PRIORITY_MIN_SCORE
+        if not is_alert_grade and open_paper_count >= open_cap:
             continue
 
         # Never admit already-expired setups into live paper trading

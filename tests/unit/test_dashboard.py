@@ -1072,3 +1072,72 @@ async def test_auto_paper_trader_and_stop_target_alerts(tmp_path: Path) -> None:
     r_sync = client.post("/api/journal/auto-paper")
     assert r_sync.status_code == 200
     assert r_sync.json()["opened_count"] == 0  # active setups already logged; expired AVAX skipped
+
+
+def test_auto_paper_alert_grade_priority_slots_never_starved(tmp_path: Path) -> None:
+    """Verify Score >= 80 Telegram alert setups bypass a full 70-79 max_open cap via alert_reserve."""
+    from datetime import datetime, timedelta, timezone
+
+    from crux.opportunities.paper_trader import auto_log_paper_trades
+    from crux.schemas.opportunity import (
+        HorizonBucket,
+        InvalidationRule,
+        LinkageStatus,
+        OpportunitySetup,
+        OpportunitySubScores,
+        SetupDirection,
+        SignalEngine,
+    )
+    from crux.storage.bitemporal import BiTemporalStore
+
+    store = BiTemporalStore(tmp_path / "crux.db")
+    now = datetime.now(timezone.utc)
+
+    def _mk(sid: str, sym: str, score: str, px: str, direction: SetupDirection = SetupDirection.LONG) -> OpportunitySetup:
+        return OpportunitySetup(
+            setup_id=sid,
+            asset_symbol=sym,
+            protocol_slug=None,
+            display_name=f"{sym} Perp",
+            linkage_status=LinkageStatus.PERP_ONLY_UNLINKED,
+            direction=direction,
+            primary_engine=SignalEngine.HL_WHALES,
+            engines_fired=[SignalEngine.HL_WHALES],
+            score=Decimal(score),
+            sub_scores=OpportunitySubScores(whale_skew_pts=Decimal("45")),
+            horizon=HorizonBucket.SQUEEZE_3D,
+            reference_price_usd=Decimal(px),
+            btc_benchmark_price_usd=Decimal("95000"),
+            why_now=f"{sym} setup [E-0123456789ab].",
+            invalidation=InvalidationRule(
+                condition=f"Invalidated if {sym} moves against entry",
+                metric="invalidation_stop_price_usd",
+                threshold_value="8%",
+                horizon_days=3,
+            ),
+            bear_risk="Risk [E-0123456789ab].",
+            bear_gate_d2_passed=True,
+            receipt_ids=["E-0123456789ab"],
+            venue_links={},
+            created_at_utc=now,
+            resolve_at_utc=now + timedelta(days=3),
+        )
+
+    # Fill base max_open=2 with two lower-70s setups
+    store.upsert_opportunity_setup(_mk("OPP-LOW-1", "KPEPE", "70.4", "0.0035"))
+    store.upsert_opportunity_setup(_mk("OPP-LOW-2", "VVV", "71.0", "22.00"))
+    first = auto_log_paper_trades(store=store, max_open=2, alert_reserve=2, now=now)
+    assert [t["asset_symbol"] for t in first] == ["VVV", "KPEPE"]
+
+    # Now add a 78.0 setup (should wait for base slot) AND two >=80.0 alert setups (MUST open via alert_reserve!)
+    store.upsert_opportunity_setup(_mk("OPP-MID-3", "BTC", "78.0", "48000", SetupDirection.SHORT))
+    store.upsert_opportunity_setup(_mk("OPP-ALERT-4", "TAO", "80.0", "142.95", SetupDirection.LONG))
+    store.upsert_opportunity_setup(_mk("OPP-ALERT-5", "HYPE", "84.5", "60.00", SetupDirection.SHORT))
+    store.upsert_opportunity_setup(_mk("OPP-ALERT-6", "SUI", "81.0", "2.10", SetupDirection.LONG))
+
+    second = auto_log_paper_trades(store=store, max_open=2, alert_reserve=2, now=now)
+    # Highest-scoring 80+ alerts fill the 2 reserve slots (HYPE 84.5, SUI 81.0); BTC 78.0 & TAO 80.0 wait at hard cap 4
+    assert [t["asset_symbol"] for t in second] == ["HYPE", "SUI"]
+
+    # Hard ceiling (max_open + alert_reserve = 4) strictly respected on re-run
+    assert auto_log_paper_trades(store=store, max_open=2, alert_reserve=2, now=now) == []

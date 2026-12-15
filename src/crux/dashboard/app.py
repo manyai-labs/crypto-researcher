@@ -1632,7 +1632,7 @@ def create_dashboard_app(
     async def api_auto_paper_sync(
         size_usd: str | None = Query(None),
         min_score: float | None = Query(None, ge=50.0, le=100.0),
-        max_open: int | None = Query(None, ge=1, le=25),
+        max_open: int | None = Query(None, ge=1, le=30),
     ) -> dict[str, Any]:
         parsed_size = _parse_optional_positive_decimal(size_usd, field_name="size_usd")
         parsed_score = Decimal(str(min_score)) if min_score is not None else None

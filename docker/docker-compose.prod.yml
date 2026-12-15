@@ -79,6 +79,8 @@ services:
       - CRUX_WATCHDOG_NOTIFY=${CRUX_WATCHDOG_NOTIFY:-1}
       - CRUX_AUTO_PAPER_TRADE=${CRUX_AUTO_PAPER_TRADE:-1}
       - CRUX_PAPER_SIZE_USD=${CRUX_PAPER_SIZE_USD:-1000}
+      - CRUX_PAPER_MAX_OPEN=${CRUX_PAPER_MAX_OPEN:-12}
+      - CRUX_PAPER_ALERT_RESERVE=${CRUX_PAPER_ALERT_RESERVE:-6}
     volumes:
       - ../crux-vault:/vault:${CRUX_VAULT_MOUNT_MODE:-rw}
       - crux_runtime:/runtime
