@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import mimetypes
 import os
 import re
+import threading
+import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
-from pathlib import Path
-from typing import Any, Literal
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, get_args
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -59,12 +63,14 @@ from ..ratchet.simulator import run_mechanism_stress_simulation
 from ..ratchet.stats_gate import evaluate_candidate_promotion
 from ..registry import ProtocolEntry, append_protocol_to_registry, load_registry
 from ..schemas.discrepancy import DiscrepancyRecord
+from ..schemas.forecast import OracleTemplate
 from ..schemas.identity import build_tradoor_deep_link
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
 from ..security.mcp_pin import inspect_mcp_lock_status
 from ..security.prior_masker import mask_user_query
 from ..security.quarantine import QuarantinedNarrative
 from ..storage.bitemporal import BiTemporalStore, compute_trade_pnl_decimal
+from ..verifiers.runner import FORBIDDEN_SECRET_ENV_VARS
 from .analytics import (
     build_comparison_matrix,
     build_investor_summary,
@@ -83,11 +89,309 @@ from .auth import (
     LoginRateLimiter,
     create_session_token,
     is_auth_enabled,
+    sanitize_next_url,
     verify_credentials,
     verify_session_token,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
+LANDING_DIR = STATIC_DIR / "landing"
+
+_LANDING_MIME_TYPES: dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".json": "application/json; charset=utf-8",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+_LANDING_FALLBACK_HTML = """<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CRUX v2 — Autonomous Crypto Forensic Intelligence</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: radial-gradient(circle at 20% 10%, rgba(16, 185, 129, 0.08), transparent 45%), #07090e;
+      color: #eef1f6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    .shell {
+      width: 100%;
+      max-width: 560px;
+      padding: 36px 32px;
+      border-radius: 14px;
+      background: #0c1018;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #10b981;
+      margin-bottom: 14px;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 999px; background: #10b981; }
+    h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 12px; }
+    p { color: #9ca3af; font-size: 14.5px; line-height: 1.6; margin-bottom: 20px; }
+    .cmd {
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: #07090e;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      color: #cbd5e1;
+      margin-bottom: 24px;
+    }
+    .cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 9px;
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      color: #d1fae5;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .cta:hover { background: rgba(16, 185, 129, 0.24); }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="eyebrow"><span class="dot"></span>CRUX v2 // Forensic Intelligence</div>
+    <h1>Zero-Hallucination Crypto Forensics</h1>
+    <p>The interactive landing bundle has not been compiled yet. Build the frontend bundle to unlock the full interactive overview, or launch the Intelligence Cockpit directly.</p>
+    <div class="cmd">cd landing &amp;&amp; npm install &amp;&amp; npm run build</div>
+    <a class="cta" href="/app">Launch Intelligence Cockpit →</a>
+  </main>
+</body>
+</html>
+"""
+
+
+_FEATURED_SHOWCASE_SLUGS: tuple[str, ...] = ("aave", "hyperliquid", "pendle", "pyusd-solana")
+_ORACLE_TEMPLATE_COUNT: int = len(get_args(get_args(OracleTemplate)[0]))
+_SHOWCASE_CACHE_TTL_SEC: float = 15.0
+
+
+def _fmt_utc_z(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _select_featured_receipt(slug: str, receipts: list[EvidenceReceipt]) -> EvidenceReceipt | None:
+    verified = [r for r in receipts if r.status == EvidenceStatus.VERIFIED]
+    if not verified:
+        return None
+    if slug == "pyusd-solana":
+        for r in verified:
+            if r.verifier_name == "solana_mint_authority_audit.py":
+                return r
+    else:
+        for r in verified:
+            if r.verifier_name == "protocol_economics_audit.py" and (
+                "fees_30d_usd" in r.extracted_metrics or "net_deduplicated_tvl_usd" in r.extracted_metrics
+            ):
+                return r
+    return verified[0]
+
+
+def _build_public_showcase_payload(*, vault_dir: Path, ledger_path: Path) -> dict[str, Any]:
+    """Build strictly public, zero-secrets telemetry & protocol showcase JSON from vault_dir."""
+    reg = load_registry(vault_dir)
+    chain_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+    total_receipt_count = 0
+    verified_receipt_count = 0
+    unverified_receipt_count = 0
+    receipts_by_slug: dict[str, list[EvidenceReceipt]] = {}
+    protocols_out: list[dict[str, Any]] = []
+
+    for slug, entry in reg.items():
+        chain_counts[entry.chain_id] = chain_counts.get(entry.chain_id, 0) + 1
+        category_counts[entry.category] = category_counts.get(entry.category, 0) + 1
+
+        rcpts = load_protocol_receipts(vault_dir, slug)
+        receipts_by_slug[slug] = rcpts
+        ver_cnt = sum(1 for r in rcpts if r.status == EvidenceStatus.VERIFIED)
+        total_receipt_count += len(rcpts)
+        verified_receipt_count += ver_cnt
+        unverified_receipt_count += len(rcpts) - ver_cnt
+
+        latest_rcpt = rcpts[0] if rcpts else None
+        protocols_out.append(
+            {
+                "slug": slug,
+                "name": entry.name,
+                "category": entry.category,
+                "tier": entry.tier,
+                "chain_id": entry.chain_id,
+                "chain_label": friendly_chain_name(entry.chain_id),
+                "token_address": entry.token_address,
+                "expected_decimals": entry.expected_decimals,
+                "is_lst_lrt": bool(entry.is_lst_lrt),
+                "verified_receipts": ver_cnt,
+                "total_receipts": len(rcpts),
+                "latest_receipt_id": latest_rcpt.receipt_id if latest_rcpt else None,
+                "latest_observed_utc": _fmt_utc_z(latest_rcpt.observed_at_utc) if latest_rcpt else None,
+                "highlights": {
+                    "net_tvl_usd": latest_metric(rcpts, "net_deduplicated_tvl_usd"),
+                    "fees_30d_usd": latest_metric(rcpts, "fees_30d_usd"),
+                    "sell_impact_250k_bps": latest_metric(rcpts, "sell_impact_250k_bps"),
+                    "mid_price_usd": latest_metric(rcpts, "mid_price_usd"),
+                    "is_upgradeable_proxy": latest_metric(rcpts, "is_upgradeable_proxy"),
+                    "mint_authority_active": latest_metric(rcpts, "mint_authority_active"),
+                },
+            }
+        )
+
+    featured_receipts: list[dict[str, Any]] = []
+    for slug in _FEATURED_SHOWCASE_SLUGS:
+        entry = reg.get(slug)
+        if entry is None:
+            continue
+        chosen = _select_featured_receipt(slug, receipts_by_slug.get(slug, []))
+        if chosen is None:
+            continue
+        capped_metrics = {str(k): str(v) for k, v in list(chosen.extracted_metrics.items())[:8]}
+        featured_receipts.append(
+            {
+                "slug": slug,
+                "protocol_name": entry.name,
+                "chain_id": entry.chain_id,
+                "chain_label": friendly_chain_name(entry.chain_id),
+                "receipt_id": chosen.receipt_id,
+                "verifier_name": chosen.verifier_name,
+                "source_id": chosen.source_id,
+                "status": chosen.status.value,
+                "block_or_bar_ts": chosen.block_or_bar_ts,
+                "observed_at_utc": _fmt_utc_z(chosen.observed_at_utc),
+                "raw_payload_sha256": chosen.raw_payload_sha256,
+                "extracted_metrics": capped_metrics,
+            }
+        )
+
+    g = ContagionGraph(":memory:")
+    try:
+        g.ingest_vault_shared_admins(vault_dir)
+        raw_edges = g.conn.execute(
+            """
+            SELECT source_node, target_protocol, dependency_type, exposure_weight, evidence_note
+            FROM contagion_edges
+            ORDER BY source_node ASC, target_protocol ASC, dependency_type ASC
+            """
+        ).fetchall()
+    finally:
+        g.conn.close()
+
+    dep_type_counts: dict[str, int] = {}
+    edges_out: list[dict[str, Any]] = []
+    for src, tgt, dep_type, weight, note in raw_edges:
+        dep_key = str(dep_type)
+        dep_type_counts[dep_key] = dep_type_counts.get(dep_key, 0) + 1
+        edges_out.append(
+            {
+                "source_node": str(src),
+                "target_protocol": str(tgt),
+                "dependency_type": dep_key,
+                "exposure_weight": float(weight),
+                "evidence_note": str(note),
+            }
+        )
+    dep_type_sorted = dict(sorted(dep_type_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    ledger_chain_valid = True
+    ledger_entry_count = 0
+    if ledger_path.is_file():
+        try:
+            ledger_entry_count = HashChainLedger(ledger_path).verify_chain()
+        except LedgerTamperError:
+            ledger_chain_valid = False
+            ledger_entry_count = 0
+
+    chains_out = [
+        {"chain_id": cid, "label": friendly_chain_name(cid), "count": cnt}
+        for cid, cnt in sorted(chain_counts.items(), key=lambda kv: (-kv[1], friendly_chain_name(kv[0])))
+    ]
+    categories_out = [
+        {"category": cat, "count": cnt}
+        for cat, cnt in sorted(category_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    return {
+        "schema_version": 1,
+        "generated_at_utc": _fmt_utc_z(datetime.now(timezone.utc)),
+        "telemetry": {
+            "protocol_count": len(reg),
+            "chain_count": len(chain_counts),
+            "total_receipt_count": total_receipt_count,
+            "verified_receipt_count": verified_receipt_count,
+            "unverified_receipt_count": unverified_receipt_count,
+            "contagion_edge_count": len(edges_out),
+            "ledger_entry_count": ledger_entry_count,
+            "ledger_chain_valid": ledger_chain_valid,
+            "oracle_template_count": _ORACLE_TEMPLATE_COUNT,
+            "stripped_secret_count": len(FORBIDDEN_SECRET_ENV_VARS),
+        },
+        "chains": chains_out,
+        "categories": categories_out,
+        "featured_receipts": featured_receipts,
+        "contagion": {
+            "edge_count": len(edges_out),
+            "dependency_types": dep_type_sorted,
+            "edges": edges_out,
+        },
+        "protocols": protocols_out,
+    }
+
+
+def _resolve_landing_asset_path(landing_root: Path, asset_path: str) -> Path:
+    """Safely resolve a relative file inside the landing bundle directory (blocks path traversal & symlink escape)."""
+    if (
+        not asset_path
+        or "\x00" in asset_path
+        or "\\" in asset_path
+        or ":" in asset_path
+        or asset_path.startswith("/")
+    ):
+        raise HTTPException(status_code=404, detail="Landing asset not found")
+    parts = PurePosixPath(asset_path).parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise HTTPException(status_code=404, detail="Landing asset not found")
+    root_resolved = landing_root.resolve()
+    candidate = (root_resolved / Path(*parts)).resolve()
+    if candidate == root_resolved or not candidate.is_relative_to(root_resolved):
+        raise HTTPException(status_code=404, detail="Landing asset not found")
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Landing asset not found")
+    return candidate
 
 
 class AddProtocolRequest(BaseModel):
@@ -415,8 +719,10 @@ def create_dashboard_app(
     ledger_path: Path = Path(".crux-runtime/ledger/ledger.jsonl"),
     db_path: Path = Path(".crux-runtime/crux.db"),
     shadow_db_path: Path = Path(".crux-runtime/shadow_ratchet.db"),
+    landing_dir: Path | None = None,
 ) -> FastAPI:
     load_local_env()
+    resolved_landing_dir = landing_dir if landing_dir is not None else LANDING_DIR
     watchdog_ctrl = WatchdogLoopController(
         vault_dir=vault_dir,
         db_path=db_path,
@@ -440,17 +746,21 @@ def create_dashboard_app(
 
     app = FastAPI(title="Crux v2 Intelligence Console", version="0.2.0", lifespan=lifespan)
     login_limiter = LoginRateLimiter()
+    showcase_cache_lock = threading.Lock()
+    showcase_build_lock = threading.Lock()
+    showcase_cache: dict[str, Any] = {"key": None, "expires_at": 0.0, "payload": None}
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/login", response_class=HTMLResponse)
-    async def login_page(request: Request) -> Any:
+    async def login_page(request: Request, next: str | None = Query(None)) -> Any:
+        safe_next = sanitize_next_url(next, default="/app")
         if not is_auth_enabled():
-            return RedirectResponse(url="/", status_code=303)
+            return RedirectResponse(url=safe_next, status_code=303)
         if verify_session_token(request.cookies.get(SESSION_COOKIE_NAME)):
-            return RedirectResponse(url="/", status_code=303)
+            return RedirectResponse(url=safe_next, status_code=303)
         return HTMLResponse(LOGIN_PAGE_HTML)
 
     @app.post("/api/auth/login")
@@ -514,9 +824,85 @@ def create_dashboard_app(
         ]
 
     @app.get("/", response_class=HTMLResponse)
-    async def index() -> HTMLResponse:
+    def landing_index() -> HTMLResponse:
+        landing_html = resolved_landing_dir / "index.html"
+        if landing_html.is_file():
+            return HTMLResponse(
+                landing_html.read_text(encoding="utf-8"),
+                headers={"Cache-Control": "no-cache"},
+            )
+        return HTMLResponse(_LANDING_FALLBACK_HTML, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/app", response_class=HTMLResponse)
+    def cockpit_app() -> HTMLResponse:
         html_path = STATIC_DIR / "index.html"
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+    @app.get("/dashboard")
+    async def dashboard_redirect() -> RedirectResponse:
+        return RedirectResponse(url="/app", status_code=302)
+
+    @app.get("/landing-assets/{asset_path:path}")
+    def landing_assets(asset_path: str) -> FileResponse:
+        target = _resolve_landing_asset_path(resolved_landing_dir, asset_path)
+        ext = target.suffix.lower()
+        media_type = _LANDING_MIME_TYPES.get(ext) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        cache_control = (
+            "public, max-age=31536000, immutable"
+            if asset_path.startswith("assets/")
+            else ("no-cache" if ext == ".html" else "public, max-age=3600")
+        )
+        return FileResponse(
+            path=target,
+            media_type=media_type,
+            headers={"Cache-Control": cache_control},
+        )
+
+    @app.get("/api/public/showcase")
+    def api_public_showcase() -> JSONResponse:
+        """Fast, read-only, zero-secrets public telemetry & protocol showcase payload for `/`."""
+        def _current_cache_key() -> tuple[int | None, int | None, int | None, int | None]:
+            reg_path = vault_dir / "registry.yaml"
+            reg_st = reg_path.stat() if reg_path.is_file() else None
+            led_st = ledger_path.stat() if ledger_path.is_file() else None
+            return (
+                reg_st.st_mtime_ns if reg_st else None,
+                reg_st.st_size if reg_st else None,
+                led_st.st_mtime_ns if led_st else None,
+                led_st.st_size if led_st else None,
+            )
+
+        def _get_cached_payload(
+            key: tuple[int | None, int | None, int | None, int | None],
+        ) -> dict[str, Any] | None:
+            now_mono = time.monotonic()
+            with showcase_cache_lock:
+                cached_payload = showcase_cache["payload"]
+                if (
+                    cached_payload is not None
+                    and showcase_cache["key"] == key
+                    and now_mono < float(showcase_cache["expires_at"])
+                ):
+                    return cached_payload
+            return None
+
+        cache_key = _current_cache_key()
+        cached = _get_cached_payload(cache_key)
+        if cached is not None:
+            return JSONResponse(cached, headers={"Cache-Control": "public, max-age=15"})
+
+        with showcase_build_lock:
+            cache_key = _current_cache_key()
+            cached = _get_cached_payload(cache_key)
+            if cached is not None:
+                return JSONResponse(cached, headers={"Cache-Control": "public, max-age=15"})
+
+            payload = _build_public_showcase_payload(vault_dir=vault_dir, ledger_path=ledger_path)
+            with showcase_cache_lock:
+                showcase_cache["key"] = cache_key
+                showcase_cache["expires_at"] = time.monotonic() + _SHOWCASE_CACHE_TTL_SEC
+                showcase_cache["payload"] = payload
+        return JSONResponse(payload, headers={"Cache-Control": "public, max-age=15"})
 
     @app.get("/static/vendor/lightweight-charts.standalone.production.js")
     async def static_vendor_lightweight_charts() -> FileResponse:
@@ -1229,10 +1615,13 @@ def create_dashboard_app(
     async def public_readonly_guard(request: Request, call_next: Any) -> Any:
         is_readonly = os.getenv("CRUX_PUBLIC_READONLY", "").strip() == "1"
         path = request.url.path
+        method = request.method.upper()
         if path in {"/api/auth/login", "/api/auth/logout"}:
             return await call_next(request)
+        if path == "/api/public/showcase" and method in {"GET", "HEAD", "OPTIONS"}:
+            return await call_next(request)
         is_private_journal = path == "/api/journal" or path.startswith("/api/journal/")
-        is_mutating = request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        is_mutating = method not in {"GET", "HEAD", "OPTIONS"}
         if is_readonly and (is_mutating or is_private_journal):
             admin_token = os.getenv("CRUX_ADMIN_TOKEN", "").strip()
             auth_header = request.headers.get("authorization", "").strip()
@@ -1254,14 +1643,20 @@ def create_dashboard_app(
         if not is_auth_enabled():
             return await call_next(request)
         path = request.url.path
-        if path in {
-            "/healthz",
-            "/login",
-            "/api/auth/login",
-            "/api/auth/logout",
-            "/favicon.ico",
-            "/static/vendor/lightweight-charts.standalone.production.js",
-        }:
+        method = request.method.upper()
+        if (
+            path in {
+                "/",
+                "/healthz",
+                "/login",
+                "/api/auth/login",
+                "/api/auth/logout",
+                "/favicon.ico",
+                "/static/vendor/lightweight-charts.standalone.production.js",
+            }
+            or (path == "/api/public/showcase" and method in {"GET", "HEAD", "OPTIONS"})
+            or path.startswith("/landing-assets/")
+        ):
             return await call_next(request)
 
         # Allow valid HttpOnly signed session cookie
@@ -1278,7 +1673,10 @@ def create_dashboard_app(
 
         if path.startswith("/api/"):
             return JSONResponse(status_code=401, content={"detail": "Authentication required."})
-        return RedirectResponse(url="/login", status_code=303)
+        target_path = path if not request.url.query else f"{path}?{request.url.query}"
+        safe_next = sanitize_next_url(target_path, default="/app")
+        login_url = f"/login?next={quote(safe_next, safe='/')}"
+        return RedirectResponse(url=login_url, status_code=303)
 
     # --- Opportunities Engine & Alpha Attribution Endpoints (Slices 3 & 4) ---
     def _enrich_setup_invalidation(setup: dict[str, Any]) -> dict[str, Any]:

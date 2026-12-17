@@ -1,0 +1,1850 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-16T18:36:20Z",
+  "telemetry": {
+    "protocol_count": 50,
+    "chain_count": 6,
+    "total_receipt_count": 421,
+    "verified_receipt_count": 381,
+    "unverified_receipt_count": 40,
+    "contagion_edge_count": 65,
+    "ledger_entry_count": 0,
+    "ledger_chain_valid": true,
+    "oracle_template_count": 6,
+    "stripped_secret_count": 24
+  },
+  "chains": [
+    {
+      "chain_id": "eip155:1",
+      "label": "Ethereum",
+      "count": 34
+    },
+    {
+      "chain_id": "solana:mainnet-beta",
+      "label": "Solana",
+      "count": 11
+    },
+    {
+      "chain_id": "eip155:42161",
+      "label": "Arbitrum",
+      "count": 2
+    },
+    {
+      "chain_id": "hyperliquid:l1",
+      "label": "Hyperliquid",
+      "count": 1
+    },
+    {
+      "chain_id": "eip155:10",
+      "label": "Optimism",
+      "count": 1
+    },
+    {
+      "chain_id": "eip155:8453",
+      "label": "Base",
+      "count": 1
+    }
+  ],
+  "categories": [
+    {
+      "category": "dex",
+      "count": 7
+    },
+    {
+      "category": "lending",
+      "count": 5
+    },
+    {
+      "category": "liquid_staking",
+      "count": 5
+    },
+    {
+      "category": "perp_dex",
+      "count": 5
+    },
+    {
+      "category": "yield",
+      "count": 3
+    },
+    {
+      "category": "dex_aggregator",
+      "count": 3
+    },
+    {
+      "category": "l2",
+      "count": 2
+    },
+    {
+      "category": "restaking",
+      "count": 2
+    },
+    {
+      "category": "oracle_infra",
+      "count": 2
+    },
+    {
+      "category": "stablecoin_defi",
+      "count": 2
+    },
+    {
+      "category": "stablecoin_token2022",
+      "count": 1
+    },
+    {
+      "category": "synthetic_dollar",
+      "count": 1
+    },
+    {
+      "category": "rwa_benchmark",
+      "count": 1
+    },
+    {
+      "category": "stablecoin_proxy",
+      "count": 1
+    },
+    {
+      "category": "stablecoin_lending",
+      "count": 1
+    },
+    {
+      "category": "rwa",
+      "count": 1
+    },
+    {
+      "category": "rwa_lending",
+      "count": 1
+    },
+    {
+      "category": "identity_infra",
+      "count": 1
+    },
+    {
+      "category": "bridge_infra",
+      "count": 1
+    },
+    {
+      "category": "depin",
+      "count": 1
+    },
+    {
+      "category": "stablecoin_control",
+      "count": 1
+    },
+    {
+      "category": "wrapped_btc",
+      "count": 1
+    },
+    {
+      "category": "l2_benchmark",
+      "count": 1
+    },
+    {
+      "category": "nft_dex",
+      "count": 1
+    }
+  ],
+  "featured_receipts": [
+    {
+      "slug": "aave",
+      "protocol_name": "Aave",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "receipt_id": "E-d517ac993ce8",
+      "verifier_name": "protocol_economics_audit.py",
+      "source_id": "defillama_free:summary_fees",
+      "status": "VERIFIED",
+      "block_or_bar_ts": "2026-12-10T09:50:44Z",
+      "observed_at_utc": "2026-12-10T09:50:45.436544Z",
+      "raw_payload_sha256": "a842f4df61d667a9986a15b9b78bc5d3b85bc7a7b227fd91132784941912cc13",
+      "extracted_metrics": {
+        "fees_24h_usd": "1003488.00",
+        "fees_30d_usd": "84109066.00",
+        "annualized_fees_usd": "1009308792.00",
+        "revenue_24h_usd": "217772.00",
+        "revenue_30d_usd": "18909968.00",
+        "revenue_to_fees_pct": "22.5"
+      }
+    },
+    {
+      "slug": "hyperliquid",
+      "protocol_name": "Hyperliquid",
+      "chain_id": "hyperliquid:l1",
+      "chain_label": "Hyperliquid",
+      "receipt_id": "E-f847478c796f",
+      "verifier_name": "protocol_economics_audit.py",
+      "source_id": "defillama_free:summary_fees",
+      "status": "VERIFIED",
+      "block_or_bar_ts": "2026-12-09T03:37:17Z",
+      "observed_at_utc": "2026-12-09T03:37:18.472080Z",
+      "raw_payload_sha256": "d5034a4997eb385435e0b08f100efb54f5321d0ac91b9f22f60d75280e03af9e",
+      "extracted_metrics": {
+        "fees_24h_usd": "2853649.00",
+        "fees_30d_usd": "126300433.00",
+        "annualized_fees_usd": "1515605196.00"
+      }
+    },
+    {
+      "slug": "pendle",
+      "protocol_name": "Pendle",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "receipt_id": "E-a5c6b2c2adf6",
+      "verifier_name": "protocol_economics_audit.py",
+      "source_id": "defillama_free:protocol",
+      "status": "VERIFIED",
+      "block_or_bar_ts": "2026-12-10T17:13:15Z",
+      "observed_at_utc": "2026-12-10T17:13:17.214542Z",
+      "raw_payload_sha256": "261df50cfd30010e17ab7666a1fb66cc7779a765928bb6fab79376629e82c2e2",
+      "extracted_metrics": {
+        "gross_tvl_usd": "772036455.00",
+        "net_deduplicated_tvl_usd": "593501721.00",
+        "excluded_double_or_borrowed_tvl_usd": "178534734.00",
+        "excluded_tvl_pct": "23.1",
+        "token_price_usd": "0.9437",
+        "total_supply_normalized": "281527448.46",
+        "fdv_usd": "265677453.11"
+      }
+    },
+    {
+      "slug": "pyusd-solana",
+      "protocol_name": "PayPal USD (Solana Token-2022 Benchmark)",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "receipt_id": "E-464e403ce109",
+      "verifier_name": "solana_mint_authority_audit.py",
+      "source_id": "solana_jsonrpc:mainnet.helius-rpc.com",
+      "status": "VERIFIED",
+      "block_or_bar_ts": "slot:479247225",
+      "observed_at_utc": "2026-12-09T03:37:21.737995Z",
+      "raw_payload_sha256": "4f36c5fe5bcc8bc4e3e8f8ed2968bc26671b3401e648e5a4ca8f74417e4e7544",
+      "extracted_metrics": {
+        "solana_slot": "479247225",
+        "is_token_2022": "true",
+        "mint_authority_active": "true",
+        "freeze_authority_active": "true",
+        "extension_count": "8",
+        "live_decimals": "6"
+      }
+    }
+  ],
+  "contagion": {
+    "edge_count": 65,
+    "dependency_types": {
+      "bridge_custody": 7,
+      "collateral_lst_lrt": 25,
+      "governance_yield": 2,
+      "stablecoin_backing": 14,
+      "oracle": 15,
+      "dex_liquidity": 2
+    },
+    "edges": [
+      {
+        "source_node": "arbitrum",
+        "target_protocol": "aave",
+        "dependency_type": "bridge_custody",
+        "exposure_weight": 0.45,
+        "evidence_note": "Aave V3 Arbitrum deployment"
+      },
+      {
+        "source_node": "arbitrum",
+        "target_protocol": "gmx",
+        "dependency_type": "bridge_custody",
+        "exposure_weight": 0.9,
+        "evidence_note": "GMX primary liquidity & execution chain"
+      },
+      {
+        "source_node": "arbitrum",
+        "target_protocol": "hyperliquid",
+        "dependency_type": "bridge_custody",
+        "exposure_weight": 0.85,
+        "evidence_note": "Hyperliquid Bridge2 settles on Arbitrum One"
+      },
+      {
+        "source_node": "arbitrum",
+        "target_protocol": "pendle",
+        "dependency_type": "bridge_custody",
+        "exposure_weight": 0.5,
+        "evidence_note": "Major Pendle deployment chain"
+      },
+      {
+        "source_node": "cbeth-coinbase",
+        "target_protocol": "aero-base",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.65,
+        "evidence_note": "cbETH/WETH Base liquidity pools"
+      },
+      {
+        "source_node": "cbeth-coinbase",
+        "target_protocol": "compound",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.6,
+        "evidence_note": "cbETH Compound III collateral"
+      },
+      {
+        "source_node": "curve",
+        "target_protocol": "convex",
+        "dependency_type": "governance_yield",
+        "exposure_weight": 0.95,
+        "evidence_note": "Convex locks majority veCRV supply and fee boost"
+      },
+      {
+        "source_node": "curve",
+        "target_protocol": "frax",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.7,
+        "evidence_note": "FRAX/crvUSD/USDC AMO liquidity reliance"
+      },
+      {
+        "source_node": "curve",
+        "target_protocol": "yearn",
+        "dependency_type": "governance_yield",
+        "exposure_weight": 0.65,
+        "evidence_note": "yCRV & Curve LP vault strategy reliance"
+      },
+      {
+        "source_node": "eigenlayer",
+        "target_protocol": "pendle",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.8,
+        "evidence_note": "LRT restaking points & yield markets"
+      },
+      {
+        "source_node": "ethena",
+        "target_protocol": "aave",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.65,
+        "evidence_note": "sUSDe & PT-sUSDe collateral integration"
+      },
+      {
+        "source_node": "ethena",
+        "target_protocol": "curve",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.6,
+        "evidence_note": "USDe liquidity pools"
+      },
+      {
+        "source_node": "ethena",
+        "target_protocol": "morpho",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.75,
+        "evidence_note": "sUSDe / USDe high-utilization Morpho markets"
+      },
+      {
+        "source_node": "ethena",
+        "target_protocol": "pendle",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.85,
+        "evidence_note": "USDe/sUSDe top Pendle TVL contributor"
+      },
+      {
+        "source_node": "etherfi",
+        "target_protocol": "aave",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.8,
+        "evidence_note": "weETH major Aave V3 e-Mode collateral"
+      },
+      {
+        "source_node": "etherfi",
+        "target_protocol": "eigenlayer",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.9,
+        "evidence_note": "ether.fi native restaking delegated to EigenLayer"
+      },
+      {
+        "source_node": "etherfi",
+        "target_protocol": "morpho",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.7,
+        "evidence_note": "weETH/WETH Morpho curated vaults"
+      },
+      {
+        "source_node": "etherfi",
+        "target_protocol": "pendle",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.85,
+        "evidence_note": "weETH flagship Pendle PT/YT liquidity"
+      },
+      {
+        "source_node": "jito",
+        "target_protocol": "drift",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.7,
+        "evidence_note": "JitoSOL cross-margin perp collateral on Drift"
+      },
+      {
+        "source_node": "jito",
+        "target_protocol": "jupiter",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.6,
+        "evidence_note": "JitoSOL in JLP / Solana routing liquidity"
+      },
+      {
+        "source_node": "jito",
+        "target_protocol": "kamino",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.8,
+        "evidence_note": "JitoSOL major Solana lending collateral"
+      },
+      {
+        "source_node": "lido",
+        "target_protocol": "aave",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.85,
+        "evidence_note": "wstETH is Aave V3 top collateral asset"
+      },
+      {
+        "source_node": "lido",
+        "target_protocol": "compound",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.7,
+        "evidence_note": "wstETH Compound III Ethereum collateral"
+      },
+      {
+        "source_node": "lido",
+        "target_protocol": "curve",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.65,
+        "evidence_note": "stETH/ETH primary DEX liquidity pool"
+      },
+      {
+        "source_node": "lido",
+        "target_protocol": "eigenlayer",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.75,
+        "evidence_note": "stETH restaked inside EigenLayer strategies"
+      },
+      {
+        "source_node": "lido",
+        "target_protocol": "fluid-instadapp",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.75,
+        "evidence_note": "wstETH major Fluid smart-collateral vault"
+      },
+      {
+        "source_node": "lido",
+        "target_protocol": "morpho",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.8,
+        "evidence_note": "wstETH core Morpho Blue collateral market"
+      },
+      {
+        "source_node": "lido",
+        "target_protocol": "pendle",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.7,
+        "evidence_note": "stETH & LRT yield-tokenization pools"
+      },
+      {
+        "source_node": "marinade",
+        "target_protocol": "kamino",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.55,
+        "evidence_note": "mSOL Solana lending collateral"
+      },
+      {
+        "source_node": "optimism",
+        "target_protocol": "synthetix",
+        "dependency_type": "bridge_custody",
+        "exposure_weight": 0.75,
+        "evidence_note": "Synthetix core OP Stack deployment"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "aave",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.95,
+        "evidence_note": "Primary Aave V3 price feed oracle"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "compound",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.95,
+        "evidence_note": "Compound III Comet price feeds"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "curve",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.6,
+        "evidence_note": "crvUSD & pool oracle feeds"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "ethena",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.65,
+        "evidence_note": "sUSDe & USDe collateral pricing"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "fluid-instadapp",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.85,
+        "evidence_note": "Fluid lending liquidation oracle feeds"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "gmx",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.9,
+        "evidence_note": "GMX V2 Chainlink Data Streams execution oracle"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "lido",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.7,
+        "evidence_note": "stETH secondary market / DeFi collateral pricing"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "maker-sky",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.8,
+        "evidence_note": "Sky/Maker collateral oracle security module"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "morpho",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.9,
+        "evidence_note": "Morpho Blue curated vault price feeds"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "pendle",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.75,
+        "evidence_note": "PT/YT underlying yield market pricing"
+      },
+      {
+        "source_node": "oracle:chainlink",
+        "target_protocol": "synthetix",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.85,
+        "evidence_note": "Synthetix V3 Pyth/Chainlink price feeds"
+      },
+      {
+        "source_node": "oracle:pyth",
+        "target_protocol": "drift",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.9,
+        "evidence_note": "Drift V2 Solana perpetuals mark/oracle pricing"
+      },
+      {
+        "source_node": "oracle:pyth",
+        "target_protocol": "jupiter",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.8,
+        "evidence_note": "Jupiter Perps oracle pricing"
+      },
+      {
+        "source_node": "oracle:pyth",
+        "target_protocol": "kamino",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.85,
+        "evidence_note": "Solana lending market price feeds"
+      },
+      {
+        "source_node": "oracle:pyth",
+        "target_protocol": "synthetix",
+        "dependency_type": "oracle",
+        "exposure_weight": 0.7,
+        "evidence_note": "Synthetix V3 low-latency perps oracle"
+      },
+      {
+        "source_node": "orca",
+        "target_protocol": "jupiter",
+        "dependency_type": "dex_liquidity",
+        "exposure_weight": 0.65,
+        "evidence_note": "Core CLMM whirlpool liquidity routed by Jupiter"
+      },
+      {
+        "source_node": "pyusd-solana",
+        "target_protocol": "kamino",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.55,
+        "evidence_note": "PYUSD lending/liquidity markets on Solana"
+      },
+      {
+        "source_node": "raydium",
+        "target_protocol": "jupiter",
+        "dependency_type": "dex_liquidity",
+        "exposure_weight": 0.7,
+        "evidence_note": "Primary AMM liquidity routed by Jupiter"
+      },
+      {
+        "source_node": "rocket-pool",
+        "target_protocol": "aave",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.55,
+        "evidence_note": "rETH Aave V3 collateral asset"
+      },
+      {
+        "source_node": "rocket-pool",
+        "target_protocol": "balancer",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.65,
+        "evidence_note": "rETH/WETH primary Balancer composable pool"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "aave",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.8,
+        "evidence_note": "Major lending/borrowing liquidity pool"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "aero-base",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.85,
+        "evidence_note": "Core USDC base liquidity on Base DEX"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "arbitrum",
+        "dependency_type": "bridge_custody",
+        "exposure_weight": 0.65,
+        "evidence_note": "Native & bridged USDC backbone on Arbitrum"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "compound",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.85,
+        "evidence_note": "Primary Compound III cUSDCv3 base asset"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "curve",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.7,
+        "evidence_note": "3pool / crvUSD PegKeeper liquidity"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "hyperliquid",
+        "dependency_type": "bridge_custody",
+        "exposure_weight": 0.95,
+        "evidence_note": "Arbitrum Bridge2 holds USDC backing Hyperliquid margin"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "maker-sky",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.75,
+        "evidence_note": "PSM stablecoin backing buffer"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "morpho",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.8,
+        "evidence_note": "Primary Morpho Blue USDC borrow markets"
+      },
+      {
+        "source_node": "usdc-ethereum",
+        "target_protocol": "uniswap",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.75,
+        "evidence_note": "Top DEX base quote liquidity"
+      },
+      {
+        "source_node": "usdt-ethereum",
+        "target_protocol": "aave",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.8,
+        "evidence_note": "Major USDT borrow/supply liquidity pool"
+      },
+      {
+        "source_node": "usdt-ethereum",
+        "target_protocol": "curve",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.75,
+        "evidence_note": "3pool / crvUSD core stablecoin pair"
+      },
+      {
+        "source_node": "usdt-ethereum",
+        "target_protocol": "ethena",
+        "dependency_type": "stablecoin_backing",
+        "exposure_weight": 0.65,
+        "evidence_note": "USDT CEX margin & mint/redeem liquidity"
+      },
+      {
+        "source_node": "wbtc-ethereum",
+        "target_protocol": "aave",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.75,
+        "evidence_note": "WBTC major Aave V3 collateral asset"
+      },
+      {
+        "source_node": "wbtc-ethereum",
+        "target_protocol": "compound",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.65,
+        "evidence_note": "WBTC Compound III collateral"
+      },
+      {
+        "source_node": "wbtc-ethereum",
+        "target_protocol": "maker-sky",
+        "dependency_type": "collateral_lst_lrt",
+        "exposure_weight": 0.6,
+        "evidence_note": "WBTC collateral vault lineage"
+      }
+    ]
+  },
+  "protocols": [
+    {
+      "slug": "aave",
+      "name": "Aave",
+      "category": "lending",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x7Fc66500c84A76Ad7e9c93437bFc5Ac33E2DDaE9",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 59,
+      "total_receipts": 59,
+      "latest_receipt_id": "E-031b87c7ae68",
+      "latest_observed_utc": "2026-12-11T17:31:54.898613Z",
+      "highlights": {
+        "net_tvl_usd": "13892933858.00",
+        "fees_30d_usd": "84109066.00",
+        "sell_impact_250k_bps": "117.0",
+        "mid_price_usd": "89.1700",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "uniswap",
+      "name": "Uniswap",
+      "category": "dex",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-90d7c0fdd9af",
+      "latest_observed_utc": "2026-12-11T17:32:07.636664Z",
+      "highlights": {
+        "net_tvl_usd": "2906080667.00",
+        "fees_30d_usd": "53451336.28",
+        "sell_impact_250k_bps": "36.2",
+        "mid_price_usd": "3.7575",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "lido",
+      "name": "Lido",
+      "category": "liquid_staking",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x5A98FcBEA516Cf06857215779Fd812CA3beF1B32",
+      "expected_decimals": 18,
+      "is_lst_lrt": true,
+      "verified_receipts": 10,
+      "total_receipts": 10,
+      "latest_receipt_id": "E-83bee481f99d",
+      "latest_observed_utc": "2026-12-09T03:37:15.180890Z",
+      "highlights": {
+        "net_tvl_usd": "13652600502.00",
+        "fees_30d_usd": "38430951.97",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.1901",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "pendle",
+      "name": "Pendle",
+      "category": "yield",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x808507121B80c02388fAd14726482e061B8da827",
+      "expected_decimals": 18,
+      "is_lst_lrt": true,
+      "verified_receipts": 11,
+      "total_receipts": 11,
+      "latest_receipt_id": "E-65065b773aff",
+      "latest_observed_utc": "2026-12-11T17:31:52.035251Z",
+      "highlights": {
+        "net_tvl_usd": "593501721.00",
+        "fees_30d_usd": "447216.00",
+        "sell_impact_250k_bps": "1157.4",
+        "mid_price_usd": "0.9335",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "arbitrum",
+      "name": "Arbitrum",
+      "category": "l2",
+      "tier": "major_evm",
+      "chain_id": "eip155:42161",
+      "chain_label": "Arbitrum",
+      "token_address": "0x912CE59144191C1204E64559FE8253a0e49E6548",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 9,
+      "total_receipts": 11,
+      "latest_receipt_id": "E-41314e0e4f38",
+      "latest_observed_utc": "2026-12-11T17:31:56.222848Z",
+      "highlights": {
+        "net_tvl_usd": null,
+        "fees_30d_usd": "617800.00",
+        "sell_impact_250k_bps": "90.2",
+        "mid_price_usd": "0.0972",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "hyperliquid",
+      "name": "Hyperliquid",
+      "category": "perp_dex",
+      "tier": "major_l1",
+      "chain_id": "hyperliquid:l1",
+      "chain_label": "Hyperliquid",
+      "token_address": "native:HYPE",
+      "expected_decimals": 8,
+      "is_lst_lrt": false,
+      "verified_receipts": 24,
+      "total_receipts": 24,
+      "latest_receipt_id": "E-71cda64d91c9",
+      "latest_observed_utc": "2026-12-10T17:13:23.794916Z",
+      "highlights": {
+        "net_tvl_usd": "7081628323.00",
+        "fees_30d_usd": "126300433.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "61.8055",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "jupiter",
+      "name": "Jupiter",
+      "category": "dex_aggregator",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 9,
+      "total_receipts": 9,
+      "latest_receipt_id": "E-b6ee7c4446c0",
+      "latest_observed_utc": "2026-12-09T03:37:21.332074Z",
+      "highlights": {
+        "net_tvl_usd": "1361339718.60",
+        "fees_30d_usd": "23795989.05",
+        "sell_impact_250k_bps": "807.3",
+        "mid_price_usd": "0.1948",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "jito",
+      "name": "Jito",
+      "category": "liquid_staking",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL",
+      "expected_decimals": 9,
+      "is_lst_lrt": true,
+      "verified_receipts": 9,
+      "total_receipts": 9,
+      "latest_receipt_id": "E-bfde0c4e3ba2",
+      "latest_observed_utc": "2026-12-09T03:37:21.105013Z",
+      "highlights": {
+        "net_tvl_usd": "592325178.26",
+        "fees_30d_usd": "6353482.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.1516",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "kamino",
+      "name": "Kamino Finance",
+      "category": "lending",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "KMNo3nJsBXfcpJTVhZcXLW7RmTwTt4GVFE7suUBo9sS",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 9,
+      "total_receipts": 9,
+      "latest_receipt_id": "E-14af3d6d527e",
+      "latest_observed_utc": "2026-12-09T03:37:22.712348Z",
+      "highlights": {
+        "net_tvl_usd": "1048256706.00",
+        "fees_30d_usd": "3719395.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0188",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "pyusd-solana",
+      "name": "PayPal USD (Solana Token-2022 Benchmark)",
+      "category": "stablecoin_token2022",
+      "tier": "solana_token2022",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 17,
+      "latest_receipt_id": "E-db6ea546c97f",
+      "latest_observed_utc": "2026-12-11T17:32:09.627099Z",
+      "highlights": {
+        "net_tvl_usd": null,
+        "fees_30d_usd": null,
+        "sell_impact_250k_bps": "9.3",
+        "mid_price_usd": "1.0004",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "true"
+      }
+    },
+    {
+      "slug": "ethena",
+      "name": "Ethena",
+      "category": "synthetic_dollar",
+      "tier": "high_complexity",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x57e114B691Db790C35207b2e685D4A43181e6061",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-64e20a5c840f",
+      "latest_observed_utc": "2026-12-11T17:32:11.448652Z",
+      "highlights": {
+        "net_tvl_usd": "5122697006.81",
+        "fees_30d_usd": "24373899.00",
+        "sell_impact_250k_bps": "33.2",
+        "mid_price_usd": "0.0954",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "eigenlayer",
+      "name": "EigenLayer",
+      "category": "restaking",
+      "tier": "high_complexity",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xec53bF9167f50cDEB3Ae105f56099aaaB9061F83",
+      "expected_decimals": 18,
+      "is_lst_lrt": true,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-0d1e43a622d3",
+      "latest_observed_utc": "2026-12-11T17:32:14.452039Z",
+      "highlights": {
+        "net_tvl_usd": "4135559136.19",
+        "fees_30d_usd": "171085.97",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0666",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "curve",
+      "name": "Curve DAO",
+      "category": "dex",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xD533a949740bb3306d119CC777fa900bA034cd52",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 8,
+      "total_receipts": 8,
+      "latest_receipt_id": "E-339e7addf5c7",
+      "latest_observed_utc": "2026-12-11T17:32:23.640321Z",
+      "highlights": {
+        "net_tvl_usd": "984514071.24",
+        "fees_30d_usd": "4136837.00",
+        "sell_impact_250k_bps": "328.8",
+        "mid_price_usd": "0.1292",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "mantra-om",
+      "name": "MANTRA (Distressed Liquidity Benchmark)",
+      "category": "rwa_benchmark",
+      "tier": "distressed_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x3593D125a4f7849a1B059E64F4517A86Dd60c95d",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 2,
+      "total_receipts": 5,
+      "latest_receipt_id": "E-4a293f09c79d",
+      "latest_observed_utc": "2026-12-02T23:53:14.187012Z",
+      "highlights": {
+        "net_tvl_usd": null,
+        "fees_30d_usd": null,
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "usdc-ethereum",
+      "name": "USD Coin (6-Decimal Upgradeable Proxy Benchmark)",
+      "category": "stablecoin_proxy",
+      "tier": "control_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 8,
+      "total_receipts": 12,
+      "latest_receipt_id": "E-fbc394411bc8",
+      "latest_observed_utc": "2026-12-11T17:32:15.593917Z",
+      "highlights": {
+        "net_tvl_usd": null,
+        "fees_30d_usd": null,
+        "sell_impact_250k_bps": "0.0",
+        "mid_price_usd": "1.0007",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "maker-sky",
+      "name": "MakerDAO / Sky (MKR)",
+      "category": "stablecoin_lending",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x9f8F72aA9304c8B593d555F12eF6589cC3A579A2",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 3,
+      "total_receipts": 5,
+      "latest_receipt_id": "E-34fd007d8a15",
+      "latest_observed_utc": "2026-12-09T04:49:36.325776Z",
+      "highlights": {
+        "net_tvl_usd": "3849008043.03",
+        "fees_30d_usd": "26811218.00",
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "compound",
+      "name": "Compound",
+      "category": "lending",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xc00e94Cb662C3520282E6f5717214004A7f26888",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 8,
+      "total_receipts": 8,
+      "latest_receipt_id": "E-6269f94d42b9",
+      "latest_observed_utc": "2026-12-11T17:32:29.415119Z",
+      "highlights": {
+        "net_tvl_usd": "999300824.00",
+        "fees_30d_usd": "1853803.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "11.2500",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "morpho",
+      "name": "Morpho",
+      "category": "lending",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x58D97B57BB95320F9a05dC918Aef65434969c2B2",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-d5c7163e2b63",
+      "latest_observed_utc": "2026-12-10T17:13:54.910250Z",
+      "highlights": {
+        "net_tvl_usd": "8330801607.00",
+        "fees_30d_usd": "52372879.62",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "1.2915",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "etherfi",
+      "name": "ether.fi",
+      "category": "restaking",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xFe0c30065B384F05761f15d0CC899D4F9F9Cc0eB",
+      "expected_decimals": 18,
+      "is_lst_lrt": true,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-b16f01976b6c",
+      "latest_observed_utc": "2026-12-09T04:49:34.465157Z",
+      "highlights": {
+        "net_tvl_usd": "3134629220.31",
+        "fees_30d_usd": "12579626.00",
+        "sell_impact_250k_bps": "1483.1",
+        "mid_price_usd": "0.3606",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "rocket-pool",
+      "name": "Rocket Pool",
+      "category": "liquid_staking",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xD33526068D116cE69F19A9ee46F0bd304F21A51f",
+      "expected_decimals": 18,
+      "is_lst_lrt": true,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-3141da07984f",
+      "latest_observed_utc": "2026-12-09T04:49:33.883211Z",
+      "highlights": {
+        "net_tvl_usd": "674211147.33",
+        "fees_30d_usd": "2448954.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "1.0830",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "chainlink",
+      "name": "Chainlink",
+      "category": "oracle_infra",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x514910771AF9Ca656af840dff83E8264EcF986CA",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-e7a970940b39",
+      "latest_observed_utc": "2026-12-11T17:32:39.704953Z",
+      "highlights": {
+        "net_tvl_usd": "1575193532.00",
+        "fees_30d_usd": "5732984.00",
+        "sell_impact_250k_bps": "24.0",
+        "mid_price_usd": "7.1855",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "gmx",
+      "name": "GMX",
+      "category": "perp_dex",
+      "tier": "major_evm",
+      "chain_id": "eip155:42161",
+      "chain_label": "Arbitrum",
+      "token_address": "0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 8,
+      "total_receipts": 8,
+      "latest_receipt_id": "E-b9a674b9965c",
+      "latest_observed_utc": "2026-12-11T17:32:39.985735Z",
+      "highlights": {
+        "net_tvl_usd": "161322148.00",
+        "fees_30d_usd": "3884700.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "6.9450",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "synthetix",
+      "name": "Synthetix",
+      "category": "perp_dex",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xC011a73ee8576Fb46F5E1c5751cA3B9Fe0af2a6F",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-5b8f633b44cb",
+      "latest_observed_utc": "2026-12-11T17:32:45.726842Z",
+      "highlights": {
+        "net_tvl_usd": "719658.00",
+        "fees_30d_usd": "5266.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.1176",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "yearn",
+      "name": "Yearn Finance",
+      "category": "yield",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x0bc529c00C6401aEF6D220BE8C6Ea1667F6Ad93e",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-3004e5192efb",
+      "latest_observed_utc": "2026-12-09T04:49:43.683320Z",
+      "highlights": {
+        "net_tvl_usd": "123771474.10",
+        "fees_30d_usd": "830364.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "1412.0000",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "balancer",
+      "name": "Balancer",
+      "category": "dex",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xba100000625a3754423978a60c9317c58a424e3D",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-f51c21dfbc3c",
+      "latest_observed_utc": "2026-12-09T04:49:51.004388Z",
+      "highlights": {
+        "net_tvl_usd": "17980274.00",
+        "fees_30d_usd": "51194.10",
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "frax",
+      "name": "Frax Finance (FXS)",
+      "category": "stablecoin_defi",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x3432B6A60D23Ca0dFCa7761B7ab56459D9C964D0",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-c72efc6e797c",
+      "latest_observed_utc": "2026-12-09T04:49:44.127767Z",
+      "highlights": {
+        "net_tvl_usd": "18020863.85",
+        "fees_30d_usd": "25164.23",
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "convex",
+      "name": "Convex Finance",
+      "category": "yield",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x4e3FBD56CD56c3e72c1403e103b45Db9da5B9D2B",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-239f6845d7d5",
+      "latest_observed_utc": "2026-12-11T17:32:56.827122Z",
+      "highlights": {
+        "net_tvl_usd": "320430688.16",
+        "fees_30d_usd": "1035279.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.8675",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "optimism",
+      "name": "Optimism",
+      "category": "l2",
+      "tier": "major_evm",
+      "chain_id": "eip155:10",
+      "chain_label": "Optimism",
+      "token_address": "0x4200000000000000000000000000000000000042",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-10d939505035",
+      "latest_observed_utc": "2026-12-11T17:32:53.043915Z",
+      "highlights": {
+        "net_tvl_usd": null,
+        "fees_30d_usd": null,
+        "sell_impact_250k_bps": "133.2",
+        "mid_price_usd": "0.0624",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "aero-base",
+      "name": "Aerodrome Finance",
+      "category": "dex",
+      "tier": "major_evm",
+      "chain_id": "eip155:8453",
+      "chain_label": "Base",
+      "token_address": "0x940181a94A35A4569E4529A3CDfB74e38FD98631",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-0cd8fbe05985",
+      "latest_observed_utc": "2026-12-11T17:33:06.793060Z",
+      "highlights": {
+        "net_tvl_usd": "234237610.00",
+        "fees_30d_usd": "11321133.29",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.3324",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "ondo",
+      "name": "Ondo Finance",
+      "category": "rwa",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 8,
+      "latest_receipt_id": "E-95a0843df6ec",
+      "latest_observed_utc": "2026-12-11T17:33:04.525568Z",
+      "highlights": {
+        "net_tvl_usd": "0.00",
+        "fees_30d_usd": "8355236.00",
+        "sell_impact_250k_bps": "150.4",
+        "mid_price_usd": "0.2190",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "fluid-instadapp",
+      "name": "Fluid (Instadapp)",
+      "category": "lending",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x6f40d4A6237C257fff2dB00FA0510DeEECd303eb",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-d5c0f14bddbc",
+      "latest_observed_utc": "2026-12-09T04:49:49.469910Z",
+      "highlights": {
+        "net_tvl_usd": "633997442.00",
+        "fees_30d_usd": "3806846.00",
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "maple",
+      "name": "Maple Finance (SYRUP)",
+      "category": "rwa_lending",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x643C4E15d7d62Ad0aBeC4a9BD4b001aA3Ef52d66",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 5,
+      "latest_receipt_id": "E-b25148c42362",
+      "latest_observed_utc": "2026-12-09T04:49:50.186127Z",
+      "highlights": {
+        "net_tvl_usd": "1806677800.07",
+        "fees_30d_usd": "9731670.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0786",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "cow-protocol",
+      "name": "CoW Protocol",
+      "category": "dex_aggregator",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xDEf1CA1fb7FBcDC777520aa7f396b4E015F497aB",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-76c1a8cc02db",
+      "latest_observed_utc": "2026-12-11T17:33:12.240961Z",
+      "highlights": {
+        "net_tvl_usd": "0.00",
+        "fees_30d_usd": "4964339.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0805",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "1inch",
+      "name": "1inch Network",
+      "category": "dex_aggregator",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x111111111117dC0aa78b770fA6A738034120C302",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-21a4bf4e05a8",
+      "latest_observed_utc": "2026-12-09T04:49:59.558254Z",
+      "highlights": {
+        "net_tvl_usd": "1871440.13",
+        "fees_30d_usd": null,
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0476",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "ens",
+      "name": "Ethereum Name Service",
+      "category": "identity_infra",
+      "tier": "major_evm",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xC18360217D8F7Ab5e7c516566761Ea12Ce7F9D72",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-df8ee15ba882",
+      "latest_observed_utc": "2026-12-11T17:33:18.197628Z",
+      "highlights": {
+        "net_tvl_usd": "0.00",
+        "fees_30d_usd": "260633.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "2.7650",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "raydium",
+      "name": "Raydium",
+      "category": "dex",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-8297197cc145",
+      "latest_observed_utc": "2026-12-11T17:33:19.847879Z",
+      "highlights": {
+        "net_tvl_usd": "671488403.00",
+        "fees_30d_usd": "9593236.00",
+        "sell_impact_250k_bps": "610.9",
+        "mid_price_usd": "1.1440",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "drift",
+      "name": "Drift Protocol",
+      "category": "perp_dex",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "DriFtupJYLTosbwoN8koMbEYSx54aFAVLddWsbksjwg7",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 3,
+      "total_receipts": 5,
+      "latest_receipt_id": "E-c3b65a278b40",
+      "latest_observed_utc": "2026-12-09T04:49:56.979188Z",
+      "highlights": {
+        "net_tvl_usd": "126607585.00",
+        "fees_30d_usd": "763197.00",
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "orca",
+      "name": "Orca",
+      "category": "dex",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 7,
+      "latest_receipt_id": "E-c80cfe293895",
+      "latest_observed_utc": "2026-12-11T17:33:25.806008Z",
+      "highlights": {
+        "net_tvl_usd": "200498999.00",
+        "fees_30d_usd": "5266477.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "1.0125",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "true"
+      }
+    },
+    {
+      "slug": "pyth",
+      "name": "Pyth Network",
+      "category": "oracle_infra",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-a09aaf65ed26",
+      "latest_observed_utc": "2026-12-11T17:33:21.214403Z",
+      "highlights": {
+        "net_tvl_usd": "0.00",
+        "fees_30d_usd": null,
+        "sell_impact_250k_bps": "3088.4",
+        "mid_price_usd": "0.0415",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "marinade",
+      "name": "Marinade Finance",
+      "category": "liquid_staking",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "MNDEFzGvMt87ueuHvVU9VcTqsAP5b3fTGPsHuuPA5ey",
+      "expected_decimals": 9,
+      "is_lst_lrt": true,
+      "verified_receipts": 4,
+      "total_receipts": 5,
+      "latest_receipt_id": "E-379d9fa786c7",
+      "latest_observed_utc": "2026-12-09T04:49:58.958301Z",
+      "highlights": {
+        "net_tvl_usd": "338565782.00",
+        "fees_30d_usd": "2172547.00",
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "wormhole",
+      "name": "Wormhole",
+      "category": "bridge_infra",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "85VBFQZC9TZkfaptBWjvUw7YbZjy52A6mjtPGjstQAmQ",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-271dfc59f760",
+      "latest_observed_utc": "2026-12-11T17:33:28.550948Z",
+      "highlights": {
+        "net_tvl_usd": "860814616.07",
+        "fees_30d_usd": "13075.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0071",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "false"
+      }
+    },
+    {
+      "slug": "helium-hnt",
+      "name": "Helium Network",
+      "category": "depin",
+      "tier": "solana",
+      "chain_id": "solana:mainnet-beta",
+      "chain_label": "Solana",
+      "token_address": "hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux",
+      "expected_decimals": 8,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-cf41754492c7",
+      "latest_observed_utc": "2026-12-11T17:33:34.992244Z",
+      "highlights": {
+        "net_tvl_usd": "0.00",
+        "fees_30d_usd": "0.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.1818",
+        "is_upgradeable_proxy": null,
+        "mint_authority_active": "true"
+      }
+    },
+    {
+      "slug": "usdt-ethereum",
+      "name": "Tether USD (Non-Standard 6-Decimal Benchmark)",
+      "category": "stablecoin_control",
+      "tier": "control_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+      "expected_decimals": 6,
+      "is_lst_lrt": false,
+      "verified_receipts": 4,
+      "total_receipts": 4,
+      "latest_receipt_id": "E-0d0f6f76403d",
+      "latest_observed_utc": "2026-12-09T04:50:02.629806Z",
+      "highlights": {
+        "net_tvl_usd": "0.00",
+        "fees_30d_usd": "509151543.00",
+        "sell_impact_250k_bps": "0.0",
+        "mid_price_usd": "1.0007",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "wbtc-ethereum",
+      "name": "Wrapped Bitcoin (8-Decimal Custodial Benchmark)",
+      "category": "wrapped_btc",
+      "tier": "control_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599",
+      "expected_decimals": 8,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-2028adbcb26d",
+      "latest_observed_utc": "2026-12-11T17:33:37.253507Z",
+      "highlights": {
+        "net_tvl_usd": "5556691172.52",
+        "fees_30d_usd": "124594.94",
+        "sell_impact_250k_bps": "202.9",
+        "mid_price_usd": "46833.8900",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "dai-ethereum",
+      "name": "Dai Stablecoin",
+      "category": "stablecoin_defi",
+      "tier": "control_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x6B175474E89094C44Da98b954EedeAC495271d0F",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 3,
+      "total_receipts": 5,
+      "latest_receipt_id": "E-05bb35e23448",
+      "latest_observed_utc": "2026-12-09T04:50:04.886120Z",
+      "highlights": {
+        "net_tvl_usd": "3849008043.03",
+        "fees_30d_usd": "26811218.00",
+        "sell_impact_250k_bps": null,
+        "mid_price_usd": null,
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "cbeth-coinbase",
+      "name": "Coinbase Wrapped Staked ETH (Centralized LST Proxy)",
+      "category": "liquid_staking",
+      "tier": "control_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0xBe9895146f7AF43049ca1c1AE358B0541Ea49704",
+      "expected_decimals": 18,
+      "is_lst_lrt": true,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-e946d380430d",
+      "latest_observed_utc": "2026-12-11T17:33:40.962673Z",
+      "highlights": {
+        "net_tvl_usd": "277043781.56",
+        "fees_30d_usd": "1828587.00",
+        "sell_impact_250k_bps": "2.1",
+        "mid_price_usd": "1441.1950",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "movement-move",
+      "name": "Movement (Post-Listing Governance Benchmark)",
+      "category": "l2_benchmark",
+      "tier": "distressed_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x3073f7aAA4DB83f95e9FFf17424F71D4751a3073",
+      "expected_decimals": 8,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-d04fdb378c43",
+      "latest_observed_utc": "2026-12-11T17:33:42.031021Z",
+      "highlights": {
+        "net_tvl_usd": "0.00",
+        "fees_30d_usd": "1.70",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0037",
+        "is_upgradeable_proxy": "true",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "dydx-eth",
+      "name": "dYdX (Bridge Migration Benchmark)",
+      "category": "perp_dex",
+      "tier": "high_complexity",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x92D6C1e31e14520e676a687F0a93788B716BEff5",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 6,
+      "total_receipts": 6,
+      "latest_receipt_id": "E-1b7fc2395adc",
+      "latest_observed_utc": "2026-12-11T17:33:47.045293Z",
+      "highlights": {
+        "net_tvl_usd": "59343325.00",
+        "fees_30d_usd": "209406.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0537",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "blur",
+      "name": "Blur (Unlock & Incentive Decay Benchmark)",
+      "category": "nft_dex",
+      "tier": "distressed_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x5283D291DBCF85356A21bA090E6db59121208b44",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 5,
+      "total_receipts": 5,
+      "latest_receipt_id": "E-e6a0d56a7fc0",
+      "latest_observed_utc": "2026-12-11T17:33:49.098823Z",
+      "highlights": {
+        "net_tvl_usd": "6976213.00",
+        "fees_30d_usd": "6.19",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.0036",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    },
+    {
+      "slug": "sushi",
+      "name": "SushiSwap (Multi-Cycle Governance Benchmark)",
+      "category": "dex",
+      "tier": "distressed_benchmark",
+      "chain_id": "eip155:1",
+      "chain_label": "Ethereum",
+      "token_address": "0x6B3595068778DD592e39A122f4f5a5cF09C90fE2",
+      "expected_decimals": 18,
+      "is_lst_lrt": false,
+      "verified_receipts": 7,
+      "total_receipts": 8,
+      "latest_receipt_id": "E-cd2f39b48083",
+      "latest_observed_utc": "2026-12-11T17:33:53.157845Z",
+      "highlights": {
+        "net_tvl_usd": "25221439.56",
+        "fees_30d_usd": "52824.00",
+        "sell_impact_250k_bps": "BOOK_EXHAUSTED",
+        "mid_price_usd": "0.1272",
+        "is_upgradeable_proxy": "false",
+        "mint_authority_active": null
+      }
+    }
+  ]
+}

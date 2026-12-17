@@ -51,6 +51,21 @@ def is_auth_enabled() -> bool:
     return os.getenv("CRUX_AUTH_ENABLED", "").strip() == "1"
 
 
+def sanitize_next_url(raw_next: str | None, *, default: str = "/app") -> str:
+    """Return a safe same-origin relative path for post-login redirects (prevents open redirects)."""
+    if not raw_next:
+        return default
+    candidate = raw_next.strip()
+    if not candidate.startswith("/") or candidate.startswith("//") or "\\" in candidate:
+        return default
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return default
+    path_only = candidate.split("?", 1)[0].split("#", 1)[0]
+    if path_only in {"/login", "/api/auth/login", "/api/auth/logout"}:
+        return default
+    return candidate
+
+
 def _signing_secret() -> bytes:
     raw = (
         os.getenv("CRUX_SESSION_SECRET", "").strip()
@@ -147,7 +162,7 @@ class LoginRateLimiter:
         self._fails.pop(key, None)
 
 
-LOGIN_PAGE_HTML: Final[str] = """<!DOCTYPE html>
+LOGIN_PAGE_HTML: Final[str] = r"""<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
@@ -228,6 +243,22 @@ LOGIN_PAGE_HTML: Final[str] = """<!DOCTYPE html>
       color: #fecdd3;
       font-size: 12.5px;
     }
+    .card-footer {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      text-align: center;
+    }
+    .back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #9ca3af;
+      font-size: 12.5px;
+      text-decoration: none;
+      transition: color 140ms ease;
+    }
+    .back-link:hover { color: #f3f4f6; }
   </style>
 </head>
 <body>
@@ -242,8 +273,22 @@ LOGIN_PAGE_HTML: Final[str] = """<!DOCTYPE html>
       <input id="password" name="password" type="password" autocomplete="current-password" required />
       <button id="submit-btn" type="submit">Sign In</button>
     </form>
+    <div class="card-footer">
+      <a class="back-link" href="/">← Back to Overview</a>
+    </div>
   </main>
   <script>
+    function getSafeNextUrl() {
+      const raw = (new URLSearchParams(window.location.search).get('next') || '').trim();
+      if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\') || /[\x00-\x1f\x7f]/.test(raw)) {
+        return '/app';
+      }
+      const pathOnly = raw.split('?')[0].split('#')[0];
+      if (pathOnly === '/login' || pathOnly === '/api/auth/login' || pathOnly === '/api/auth/logout') {
+        return '/app';
+      }
+      return raw;
+    }
     const form = document.getElementById('login-form');
     const err = document.getElementById('err');
     const btn = document.getElementById('submit-btn');
@@ -267,7 +312,7 @@ LOGIN_PAGE_HTML: Final[str] = """<!DOCTYPE html>
           err.style.display = 'block';
           return;
         }
-        window.location.href = '/';
+        window.location.href = getSafeNextUrl();
       } catch (ex) {
         err.textContent = 'Connection error: ' + ex;
         err.style.display = 'block';
