@@ -1,0 +1,215 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Instrument Serif", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-obsidian: #06080d;
+  --color-elevated: #0c1018;
+  --color-surface: #111622;
+  --color-ink-primary: #eef1f6;
+  --color-ink-secondary: #b6c0d2;
+  --color-ink-muted: #8490a6;
+
+  --default-transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  --default-transition-duration: 200ms;
+}
+
+:root {
+  --bg-obsidian: #06080d;
+  --bg-elevated: #0c1018;
+  --bg-surface-2: #111622;
+  --bg-glass: rgba(8, 11, 17, 0.80);
+
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-active: rgba(255, 255, 255, 0.24);
+  --catchlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+  --catchlight-strong: inset 0 1px 0 0 rgba(255, 255, 255, 0.13);
+
+  --ink-primary: #eef1f6;
+  --ink-secondary: #b6c0d2;
+  --ink-muted: #8490a6;
+
+  --status-ok: #10b981;
+  --status-ok-ink: #34d399;
+  --status-ok-bg: rgba(16, 185, 129, 0.10);
+  --status-ok-bd: rgba(16, 185, 129, 0.28);
+
+  --status-info: #38bdf8;
+  --status-info-ink: #38bdf8;
+  --status-info-bg: rgba(56, 189, 248, 0.10);
+  --status-info-bd: rgba(56, 189, 248, 0.28);
+
+  --status-warn: #f59e0b;
+  --status-warn-ink: #fbbf24;
+  --status-warn-bg: rgba(245, 158, 11, 0.10);
+  --status-warn-bd: rgba(245, 158, 11, 0.30);
+
+  --status-crit: #f43f5e;
+  --status-crit-ink: #fb7185;
+  --status-crit-bg: rgba(244, 63, 94, 0.11);
+  --status-crit-bd: rgba(244, 63, 94, 0.30);
+
+  --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+}
+
+html {
+  background-color: var(--bg-obsidian);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  scroll-behavior: smooth;
+  scroll-padding-top: 68px;
+  overflow-x: clip;
+  color-scheme: dark;
+}
+
+body {
+  min-height: 100vh;
+  background-color: var(--bg-obsidian);
+  background-image: radial-gradient(
+    ellipse 75% 28% at 50% 0%,
+    rgba(255, 255, 255, 0.032) 0%,
+    transparent 100%
+  );
+  background-repeat: no-repeat;
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Forensic monospace tabular figures */
+.font-mono,
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Restrained editorial serif emphasis */
+.font-editorial {
+  font-family: var(--font-display);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+/* Luxury Obsidian Focal Stage Surface (§7.2) */
+.stage-surface {
+  background: linear-gradient(
+    180deg,
+    rgba(16, 22, 34, 0.90) 0%,
+    rgba(9, 13, 21, 0.96) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.13),
+    0 28px 70px -24px rgba(0, 0, 0, 0.78);
+}
+
+/* Architectural Stage Spotlights — emerald & cyan only, ZERO purple */
+.spotlight-emerald {
+  background: radial-gradient(
+    ellipse 60% 45% at 50% 0%,
+    rgba(16, 185, 129, 0.10) 0%,
+    transparent 72%
+  );
+}
+
+.spotlight-cyan {
+  background: radial-gradient(
+    ellipse 60% 45% at 50% 0%,
+    rgba(56, 189, 248, 0.09) 0%,
+    transparent 72%
+  );
+}
+
+/* Luminous alabaster primary CTA */
+.btn-primary-luminous {
+  background-color: #eef2f8;
+  color: #06080d;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.65);
+  transition:
+    background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-primary-luminous:hover {
+  background-color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.85),
+    0 0 28px -6px rgba(16, 185, 129, 0.40);
+}
+
+/* Precision obsidian surfaces */
+.surface-obsidian {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--catchlight);
+}
+
+.surface-well {
+  background-color: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--catchlight);
+}
+
+.surface-glass {
+  background-color: var(--bg-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Subliminal <= 6% architectural coordinate grid (Tier 3 Texture) */
+.bg-architectural-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 85% 70% at 50% 20%, #000 32%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 85% 70% at 50% 20%, #000 32%, transparent 100%);
+}
+
+/* Subtle section hairline separator */
+.section-divider {
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* Surgical focus ring */
+:focus-visible {
+  outline: 2px solid var(--status-info);
+  outline-offset: 2px;
+}
+
+/* Custom thin dark scrollbars for code wells */
+.crux-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.crux-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.crux-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+}
+.crux-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* Strictly honor prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

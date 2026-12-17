@@ -21,10 +21,19 @@ def test_dashboard_html_and_core_api_endpoints(tmp_path: Path) -> None:
     )
     client = TestClient(app)
 
-    # 1. Dark-glass UI renders cleanly with all operational controls
-    r_html = client.get("/")
+    # 1. Dark-glass Intelligence Cockpit UI renders cleanly at /app (with /dashboard -> /app redirect and / public landing)
+    r_root = client.get("/")
+    assert r_root.status_code == 200
+    assert "text/html" in r_root.headers.get("content-type", "")
+
+    r_dash_redir = client.get("/dashboard", follow_redirects=False)
+    assert r_dash_redir.status_code == 302
+    assert r_dash_redir.headers["location"] == "/app"
+
+    r_html = client.get("/app")
     assert r_html.status_code == 200
     assert "CRUX — Autonomous Crypto Forensic Console" in r_html.text
+    assert 'data-testid="link-back-overview"' in r_html.text
     assert "contagion-svg" in r_html.text
     assert "add-proto-drawer" in r_html.text
     assert "btn-watchdog-nav" in r_html.text
@@ -268,6 +277,8 @@ def test_dashboard_public_readonly_middleware_blocks_mutations_with_403(
 
     # Read endpoints remain publicly shareable
     assert client.get("/").status_code == 200
+    assert client.get("/app").status_code == 200
+    assert client.get("/api/public/showcase").status_code == 200
     assert client.get("/api/opportunities").status_code == 200
     assert client.get("/api/engine-performance").status_code == 200
 
@@ -334,18 +345,23 @@ def test_dashboard_cookie_session_auth_flow_and_healthz(tmp_path: Path, monkeypa
     )
     client = TestClient(app)
 
-    # 1. /healthz, /login, and vendored Lightweight Charts static JS remain accessible without session
+    # 1. Public landing (/), /healthz, /login, and vendored Lightweight Charts static JS remain accessible without session
+    assert client.get("/").status_code == 200
     assert client.get("/healthz").status_code == 200
-    assert client.get("/login").status_code == 200
-    assert "CRUX INTELLIGENCE" in client.get("/login").text
+    r_login_page = client.get("/login")
+    assert r_login_page.status_code == 200
+    assert "CRUX INTELLIGENCE" in r_login_page.text
+    assert 'href="/"' in r_login_page.text
+    assert "Back to Overview" in r_login_page.text
     r_vendor_auth = client.get("/static/vendor/lightweight-charts.standalone.production.js")
     assert r_vendor_auth.status_code == 200
     assert "javascript" in r_vendor_auth.headers.get("content-type", "")
     assert "LightweightCharts" in r_vendor_auth.text
 
-    # 2. Unauthenticated browser redirects to /login; API returns 401
-    r_redir = client.get("/", follow_redirects=False)
-    assert r_redir.status_code == 303 and r_redir.headers["location"] == "/login"
+    # 2. Unauthenticated browser accessing /app redirects to /login?next=/app; protected API returns 401
+    r_redir = client.get("/app", follow_redirects=False)
+    assert r_redir.status_code == 303 and r_redir.headers["location"] == "/login?next=/app"
+    assert client.get("/api/public/showcase").status_code == 200
     assert client.get("/api/opportunities").status_code == 401
 
     # 3. Bearer admin token works programmatically
@@ -354,11 +370,17 @@ def test_dashboard_cookie_session_auth_flow_and_healthz(tmp_path: Path, monkeypa
     # 4. Wrong password rejected with 401
     assert client.post("/api/auth/login", json={"username": "ali", "password": "wrong"}).status_code == 401
 
-    # 5. Valid credentials set HttpOnly cookie and grant full access (and /api/overview exposes auth_enabled=True)
+    # 5. Valid credentials set HttpOnly cookie and grant full access (and /login redirects authenticated users to /app)
     r_ok = client.post("/api/auth/login", json={"username": "ali", "password": "StrongTestPass!2026"})
     assert r_ok.status_code == 200
     assert "crux_session" in r_ok.cookies
-    assert client.get("/").status_code == 200
+    r_app_ok = client.get("/app")
+    assert r_app_ok.status_code == 200
+    assert "CRUX — Autonomous Crypto Forensic Console" in r_app_ok.text
+    r_login_redir = client.get("/login", follow_redirects=False)
+    assert r_login_redir.status_code == 303 and r_login_redir.headers["location"] == "/app"
+    r_open_redir = client.get("/login?next=https://evil.example/steal", follow_redirects=False)
+    assert r_open_redir.status_code == 303 and r_open_redir.headers["location"] == "/app"
     assert client.get("/api/opportunities").status_code == 200
     assert client.get("/api/overview").json()["auth_enabled"] is True
 

@@ -157,6 +157,30 @@
       border-radius: 5px;
     }
 
+    .brand-overview-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-decoration: none;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: color 140ms var(--ease), border-color 140ms var(--ease), background 140ms var(--ease);
+    }
+    .brand-overview-link:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-card-hover);
+    }
+
     .rail-expand-btn {
       display: none;
       align-items: center;
@@ -1899,6 +1923,7 @@
         <span class="brand-name">CRUX</span>
         <span class="brand-ver">v2</span>
       </a>
+      <a href="/" class="brand-overview-link" id="link-back-overview" data-testid="link-back-overview" title="Return to Crux v2 Overview" aria-label="Return to Crux Overview">← Overview</a>
     </div>
 
     <nav class="nav-tabs" role="tablist" aria-label="Primary Navigation">

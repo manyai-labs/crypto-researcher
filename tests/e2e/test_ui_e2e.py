@@ -382,7 +382,12 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
             else None,
         )
 
-        page.goto(live_dashboard_url, wait_until="networkidle")
+        page.goto(f"{live_dashboard_url}/app", wait_until="networkidle")
+
+        # 0. Cockpit topbar exposes an unobtrusive Overview link back to /
+        overview_link = page.locator("[data-testid='link-back-overview']")
+        assert overview_link.is_visible()
+        assert overview_link.get_attribute("href") == "/"
 
         # 1. Opportunities landing view renders 4-KPI ribbon, Spotlight card, real TradingView <canvas>, and 2x2 Bento grid
         page.wait_for_selector("[data-testid='opportunities-view']", state="visible", timeout=10000)
