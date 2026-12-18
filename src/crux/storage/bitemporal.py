@@ -66,6 +66,16 @@ class BiTemporalStore:
                 self._init_schema()
                 _SCHEMA_INIT_DONE[resolved] = self.path.stat().st_ino if self.path.exists() else 0
 
+    def _connect_immediate(self) -> sqlite3.Connection:
+        """Return an autocommit connection (`isolation_level=None`) for explicit BEGIN IMMEDIATE transactions."""
+        conn = sqlite3.connect(self.path, timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=15.0)
         conn.row_factory = sqlite3.Row
@@ -239,6 +249,7 @@ class BiTemporalStore:
                     directional_short_cnt INTEGER NOT NULL DEFAULT 0,
                     excluded_mm_cnt INTEGER NOT NULL DEFAULT 0,
                     excluded_mm_notional_usd TEXT NOT NULL DEFAULT '0',
+                    traders_polled INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (snapshot_ts_utc, coin)
                 );
                 CREATE INDEX IF NOT EXISTS idx_whale_snap_coin_ts
@@ -274,13 +285,14 @@ class BiTemporalStore:
                 CREATE TABLE IF NOT EXISTS engine_leg_policy (
                     engine TEXT NOT NULL,
                     direction TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'ledger',
                     mode TEXT NOT NULL DEFAULT 'LIVE',
                     resolved_n INTEGER NOT NULL DEFAULT 0,
                     avg_exec_return_pct TEXT,
                     win_rate_pct TEXT,
                     reason TEXT NOT NULL DEFAULT '',
                     updated_at_utc TEXT NOT NULL,
-                    PRIMARY KEY (engine, direction)
+                    PRIMARY KEY (engine, direction, source)
                 );
                 """
             )
@@ -321,6 +333,48 @@ class BiTemporalStore:
                 ):
                     if cname not in journal_cols:
                         conn.execute(f"ALTER TABLE trade_journal ADD COLUMN {cname} {ctype};")
+                # Backfill remaining_size_usd for legacy OPEN trades migrated before TP1 partial support
+                conn.execute(
+                    """
+                    UPDATE trade_journal
+                    SET remaining_size_usd = size_usd
+                    WHERE status = 'OPEN' AND remaining_size_usd IS NULL AND size_usd IS NOT NULL
+                    """
+                )
+                whale_cols = {row["name"] for row in conn.execute("PRAGMA table_info(whale_position_snapshots)").fetchall()}
+                if "traders_polled" not in whale_cols:
+                    conn.execute("ALTER TABLE whale_position_snapshots ADD COLUMN traders_polled INTEGER NOT NULL DEFAULT 0;")
+                pol_cols = {row["name"] for row in conn.execute("PRAGMA table_info(engine_leg_policy)").fetchall()}
+                if "source" not in pol_cols:
+                    conn.execute(
+                        """
+                        CREATE TABLE engine_leg_policy_v2 (
+                            engine TEXT NOT NULL,
+                            direction TEXT NOT NULL,
+                            source TEXT NOT NULL DEFAULT 'ledger',
+                            mode TEXT NOT NULL DEFAULT 'LIVE',
+                            resolved_n INTEGER NOT NULL DEFAULT 0,
+                            avg_exec_return_pct TEXT,
+                            win_rate_pct TEXT,
+                            reason TEXT NOT NULL DEFAULT '',
+                            updated_at_utc TEXT NOT NULL,
+                            PRIMARY KEY (engine, direction, source)
+                        );
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO engine_leg_policy_v2 (
+                            engine, direction, source, mode, resolved_n, avg_exec_return_pct,
+                            win_rate_pct, reason, updated_at_utc
+                        )
+                        SELECT engine, direction, 'ledger', mode, resolved_n, avg_exec_return_pct,
+                               win_rate_pct, reason, updated_at_utc
+                        FROM engine_leg_policy;
+                        """
+                    )
+                    conn.execute("DROP TABLE engine_leg_policy;")
+                    conn.execute("ALTER TABLE engine_leg_policy_v2 RENAME TO engine_leg_policy;")
                 conn.commit()
             except sqlite3.OperationalError as exc:
                 conn.rollback()
@@ -853,7 +907,7 @@ class BiTemporalStore:
                     score = excluded.score,
                     sub_scores_json = excluded.sub_scores_json,
                     why_now = excluded.why_now,
-                    invalidation_json = excluded.invalidation_json,
+                    invalidation_json = CASE WHEN opportunity_setups.locked_in_ledger = 1 THEN opportunity_setups.invalidation_json ELSE excluded.invalidation_json END,
                     bear_risk = CASE WHEN excluded.bear_risk IS NOT NULL THEN excluded.bear_risk ELSE opportunity_setups.bear_risk END,
                     bear_gate_d2_passed = CASE WHEN excluded.bear_risk IS NOT NULL THEN excluded.bear_gate_d2_passed ELSE opportunity_setups.bear_gate_d2_passed END,
                     cex_flow_shadow_note = excluded.cex_flow_shadow_note,
@@ -861,7 +915,7 @@ class BiTemporalStore:
                     unlock_days_away = excluded.unlock_days_away,
                     unlock_pct_supply = excluded.unlock_pct_supply,
                     receipt_ids_json = excluded.receipt_ids_json,
-                    metrics_json = excluded.metrics_json,
+                    metrics_json = CASE WHEN opportunity_setups.locked_in_ledger = 1 THEN opportunity_setups.metrics_json ELSE excluded.metrics_json END,
                     venue_links_json = excluded.venue_links_json,
                     traps_detected_json = excluded.traps_detected_json,
                     locked_in_ledger = MAX(opportunity_setups.locked_in_ledger, excluded.locked_in_ledger),
@@ -975,30 +1029,41 @@ class BiTemporalStore:
         partial_fraction: Decimal = Decimal("0.5"),
         fee_usd: Decimal = Decimal("0.00"),
         hit_at_utc: datetime | None = None,
-    ) -> dict[str, Any]:
-        """Book a partial take-profit at TP1 and move invalidation stop to entry breakeven."""
-        trade = self.get_journal_trade(trade_id)
-        if trade is None:
-            raise KeyError(f"Trade '{trade_id}' not found")
-        if trade["status"] != "OPEN" or trade.get("tp1_hit_at_utc"):
-            return trade
-        entry_px = Decimal(str(trade["entry_price_usd"]))
-        total_size = Decimal(str(trade["size_usd"])) if trade.get("size_usd") else Decimal("0")
-        booked_size = (total_size * partial_fraction).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        rem_size = max(Decimal("0.00"), (total_size - booked_size).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
-        _, partial_pnl_usd = compute_trade_pnl_decimal(
-            direction=str(trade["direction"]),
-            entry_price_usd=entry_px,
-            exit_or_mark_price_usd=tp1_fill_price_usd,
-            size_usd=booked_size if booked_size > Decimal("0") else None,
-        )
-        net_partial = ((partial_pnl_usd or Decimal("0.00")) - fee_usd).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically book a partial take-profit at TP1 and move invalidation stop to entry breakeven.
+
+        Returns `(trade_dict, applied)` where `applied` is True strictly if this call transitioned
+        `tp1_hit_at_utc` from NULL to set on an OPEN trade inside a `BEGIN IMMEDIATE` transaction.
+        """
         ts = (hit_at_utc or datetime.now(timezone.utc)).isoformat()
-        prev_notes = str(trade.get("notes") or "").strip()
-        tp1_note = f"TP1 50% booked @ ${tp1_fill_price_usd} (+${net_partial}); Stop->BE"
-        merged_notes = f"{prev_notes} | {tp1_note}"[:500] if prev_notes else tp1_note
-        with self._connect() as conn:
-            conn.execute(
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (trade_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                raise KeyError(f"Trade '{trade_id}' not found")
+            trade = self._row_to_journal_dict(row)
+            if trade["status"] != "OPEN" or trade.get("tp1_hit_at_utc"):
+                conn.execute("ROLLBACK;")
+                return trade, False
+
+            entry_px = Decimal(str(trade["entry_price_usd"]))
+            base_size_raw = trade.get("remaining_size_usd") or trade.get("size_usd")
+            total_size = Decimal(str(base_size_raw)) if base_size_raw else Decimal("0")
+            booked_size = (total_size * partial_fraction).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            rem_size = max(Decimal("0.00"), (total_size - booked_size).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+            _, partial_pnl_usd = compute_trade_pnl_decimal(
+                direction=str(trade["direction"]),
+                entry_price_usd=entry_px,
+                exit_or_mark_price_usd=tp1_fill_price_usd,
+                size_usd=booked_size if booked_size > Decimal("0") else None,
+            )
+            net_partial = ((partial_pnl_usd or Decimal("0.00")) - fee_usd).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            prev_notes = str(trade.get("notes") or "").strip()
+            tp1_note = f"TP1 50% booked @ ${tp1_fill_price_usd} (+${net_partial}); Stop->BE"
+            merged_notes = f"{prev_notes} | {tp1_note}"[:500] if prev_notes else tp1_note
+            cur = conn.execute(
                 """
                 UPDATE trade_journal
                 SET tp1_hit_at_utc = ?,
@@ -1019,9 +1084,18 @@ class BiTemporalStore:
                     trade_id,
                 ),
             )
-            row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (trade_id,)).fetchone()
-        assert row is not None
-        return self._row_to_journal_dict(row)
+            updated_row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (trade_id,)).fetchone()
+            conn.execute("COMMIT;")
+            assert updated_row is not None
+            return self._row_to_journal_dict(updated_row), (cur.rowcount == 1)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def has_journal_trade_for_setup(self, setup_id: str) -> bool:
         with self._connect() as conn:
@@ -1093,7 +1167,7 @@ class BiTemporalStore:
                 ).fetchall()
         return [self._row_to_journal_dict(r) for r in rows]
 
-    def close_journal_trade(
+    def close_journal_trade_with_status(
         self,
         trade_id: str,
         *,
@@ -1103,57 +1177,64 @@ class BiTemporalStore:
         fee_usd: Decimal | None = None,
         funding_usd: Decimal | None = None,
         exit_reason: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically close an OPEN journal trade inside BEGIN IMMEDIATE, serialized with TP1 partials."""
         if exit_price_usd <= Decimal("0"):
             raise ValueError("exit_price_usd must be > 0")
-        trade = self.get_journal_trade(trade_id)
-        if trade is None:
-            raise KeyError(f"Trade '{trade_id}' not found")
-        if trade["status"] == "CLOSED":
-            return trade
-        entry_px = Decimal(str(trade["entry_price_usd"]))
-        orig_size: Decimal | None = None
-        if trade.get("size_usd"):
-            try:
-                orig_size = Decimal(str(trade["size_usd"]))
-            except InvalidOperation:
-                orig_size = None
-        rem_size = orig_size
-        if trade.get("remaining_size_usd"):
-            try:
-                rem_size = Decimal(str(trade["remaining_size_usd"]))
-            except InvalidOperation:
-                rem_size = orig_size
+        now = closed_at_utc or datetime.now(timezone.utc)
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (trade_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                raise KeyError(f"Trade '{trade_id}' not found")
+            trade = self._row_to_journal_dict(row)
+            if trade["status"] == "CLOSED":
+                conn.execute("ROLLBACK;")
+                return trade, False
 
-        pnl_pct, rem_pnl_usd = compute_trade_pnl_decimal(
-            direction=str(trade["direction"]),
-            entry_price_usd=entry_px,
-            exit_or_mark_price_usd=exit_price_usd,
-            size_usd=rem_size,
-        )
-        prior_tp1_usd = Decimal(str(trade["tp1_realized_usd"])) if trade.get("tp1_realized_usd") else Decimal("0.00")
-        prior_fee_usd = Decimal(str(trade["fee_usd"])) if trade.get("fee_usd") else Decimal("0.00")
-        added_fee_usd = fee_usd if fee_usd is not None else Decimal("0.00")
-        total_fee_usd = (prior_fee_usd + added_fee_usd).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        fund_usd = (funding_usd if funding_usd is not None else Decimal("0.00")).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_EVEN
-        )
+            entry_px = Decimal(str(trade["entry_price_usd"]))
+            orig_size: Decimal | None = None
+            if trade.get("size_usd"):
+                try:
+                    orig_size = Decimal(str(trade["size_usd"]))
+                except InvalidOperation:
+                    orig_size = None
+            rem_size = orig_size
+            if trade.get("remaining_size_usd"):
+                try:
+                    rem_size = Decimal(str(trade["remaining_size_usd"]))
+                except InvalidOperation:
+                    rem_size = orig_size
 
-        pnl_usd: Decimal | None = None
-        if rem_pnl_usd is not None:
-            pnl_usd = (prior_tp1_usd + rem_pnl_usd - added_fee_usd + fund_usd).quantize(
+            pnl_pct, rem_pnl_usd = compute_trade_pnl_decimal(
+                direction=str(trade["direction"]),
+                entry_price_usd=entry_px,
+                exit_or_mark_price_usd=exit_price_usd,
+                size_usd=rem_size,
+            )
+            prior_tp1_usd = Decimal(str(trade["tp1_realized_usd"])) if trade.get("tp1_realized_usd") else Decimal("0.00")
+            prior_fee_usd = Decimal(str(trade["fee_usd"])) if trade.get("fee_usd") else Decimal("0.00")
+            added_fee_usd = fee_usd if fee_usd is not None else Decimal("0.00")
+            total_fee_usd = (prior_fee_usd + added_fee_usd).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            fund_usd = (funding_usd if funding_usd is not None else Decimal("0.00")).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_EVEN
             )
-            if orig_size is not None and orig_size > Decimal("0") and (
-                trade.get("tp1_hit_at_utc") or added_fee_usd != Decimal("0") or fund_usd != Decimal("0")
-            ):
-                pnl_pct = ((pnl_usd / orig_size) * Decimal("100")).quantize(
+
+            pnl_usd: Decimal | None = None
+            if rem_pnl_usd is not None:
+                pnl_usd = (prior_tp1_usd + rem_pnl_usd - added_fee_usd + fund_usd).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_EVEN
                 )
+                if orig_size is not None and orig_size > Decimal("0") and (
+                    trade.get("tp1_hit_at_utc") or added_fee_usd != Decimal("0") or fund_usd != Decimal("0")
+                ):
+                    pnl_pct = ((pnl_usd / orig_size) * Decimal("100")).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                    )
 
-        now = closed_at_utc or datetime.now(timezone.utc)
-        final_notes = notes.strip()[:500] if notes is not None else str(trade.get("notes") or "")
-        with self._connect() as conn:
+            final_notes = notes.strip()[:500] if notes is not None else str(trade.get("notes") or "")
             cur = conn.execute(
                 """
                 UPDATE trade_journal
@@ -1181,11 +1262,41 @@ class BiTemporalStore:
                     trade_id,
                 ),
             )
-            row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (trade_id,)).fetchone()
-        if row is None:
-            raise KeyError(f"Trade '{trade_id}' not found")
-        _ = cur.rowcount
-        return self._row_to_journal_dict(row)
+            closed_row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (trade_id,)).fetchone()
+            conn.execute("COMMIT;")
+            if closed_row is None:
+                raise KeyError(f"Trade '{trade_id}' not found")
+            return self._row_to_journal_dict(closed_row), (cur.rowcount == 1)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def close_journal_trade(
+        self,
+        trade_id: str,
+        *,
+        exit_price_usd: Decimal,
+        notes: str | None = None,
+        closed_at_utc: datetime | None = None,
+        fee_usd: Decimal | None = None,
+        funding_usd: Decimal | None = None,
+        exit_reason: str | None = None,
+    ) -> dict[str, Any]:
+        row, _ = self.close_journal_trade_with_status(
+            trade_id,
+            exit_price_usd=exit_price_usd,
+            notes=notes,
+            closed_at_utc=closed_at_utc,
+            fee_usd=fee_usd,
+            funding_usd=funding_usd,
+            exit_reason=exit_reason,
+        )
+        return row
 
     def delete_journal_trade(self, trade_id: str) -> bool:
         with self._connect() as conn:
@@ -1369,7 +1480,7 @@ class BiTemporalStore:
         day_utc: str | None = None,
         include_dry_run: bool = False,
     ) -> int:
-        """Count instant opportunity alerts sent today (excludes dry-run & failed console_only in live mode)."""
+        """Count instant opportunity alerts sent today (excludes snoozes, dry-run & failed console_only in live mode)."""
         day = day_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         allowed = (
             ("telegram", "discord", "telegram,discord", "dry_run")
@@ -1400,9 +1511,9 @@ class BiTemporalStore:
         ref = now or datetime.now(timezone.utc)
         cutoff = (ref - timedelta(hours=hours)).isoformat()
         allowed = (
-            ("telegram", "discord", "telegram,discord", "dry_run")
+            ("telegram", "discord", "telegram,discord", "snooze", "dry_run")
             if include_dry_run
-            else ("telegram", "discord", "telegram,discord")
+            else ("telegram", "discord", "telegram,discord", "snooze")
         )
         placeholders = ",".join("?" for _ in allowed)
         with self._connect() as conn:
@@ -1491,6 +1602,7 @@ class BiTemporalStore:
         rows: list[dict[str, Any]],
         *,
         snapshot_ts_utc: datetime | None = None,
+        traders_polled: int = 0,
     ) -> int:
         if not rows:
             return 0
@@ -1501,8 +1613,9 @@ class BiTemporalStore:
                 INSERT OR REPLACE INTO whale_position_snapshots (
                     snapshot_ts_utc, coin, directional_long_usd, directional_short_usd,
                     directional_net_usd, directional_gross_usd, directional_skew_pct,
-                    directional_long_cnt, directional_short_cnt, excluded_mm_cnt, excluded_mm_notional_usd
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    directional_long_cnt, directional_short_cnt, excluded_mm_cnt,
+                    excluded_mm_notional_usd, traders_polled
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -1517,6 +1630,7 @@ class BiTemporalStore:
                         int(r.get("directional_short_cnt", 0)),
                         int(r.get("excluded_mm_cnt", 0)),
                         str(r.get("excluded_mm_notional_usd", "0")),
+                        int(r.get("traders_polled", traders_polled)),
                     )
                     for r in rows
                 ],
@@ -1529,9 +1643,15 @@ class BiTemporalStore:
         *,
         current_net_usd: Decimal,
         lookback_hours: int = 4,
+        current_traders_polled: int | None = None,
+        min_coverage_ratio: Decimal = Decimal("0.80"),
         now: datetime | None = None,
     ) -> Decimal | None:
-        """Compute exact Decimal delta in directional whale net USD over `lookback_hours`."""
+        """Compute exact Decimal delta in directional whale net USD over `lookback_hours`.
+
+        Returns None when poll coverage drops sharply (<80%) relative to the baseline snapshot so
+        partial upstream timeouts never look like phantom whale unwinds or inflows.
+        """
         ref = now or datetime.now(timezone.utc)
         target_iso = (ref - timedelta(hours=lookback_hours)).isoformat()
         min_iso = (ref - timedelta(hours=max(lookback_hours * 3, 72))).isoformat()
@@ -1539,7 +1659,7 @@ class BiTemporalStore:
             # Prefer closest snapshot at or before target_iso; else oldest snapshot inside window
             row = conn.execute(
                 """
-                SELECT directional_net_usd FROM whale_position_snapshots
+                SELECT directional_net_usd, traders_polled FROM whale_position_snapshots
                 WHERE coin = ? AND snapshot_ts_utc <= ? AND snapshot_ts_utc >= ?
                 ORDER BY snapshot_ts_utc DESC LIMIT 1
                 """,
@@ -1548,7 +1668,7 @@ class BiTemporalStore:
             if row is None:
                 row = conn.execute(
                     """
-                    SELECT directional_net_usd FROM whale_position_snapshots
+                    SELECT directional_net_usd, traders_polled FROM whale_position_snapshots
                     WHERE coin = ? AND snapshot_ts_utc >= ? AND snapshot_ts_utc < ?
                     ORDER BY snapshot_ts_utc ASC LIMIT 1
                     """,
@@ -1556,6 +1676,12 @@ class BiTemporalStore:
                 ).fetchone()
         if row is None:
             return None
+        prev_polled = int(row["traders_polled"] or 0)
+        if current_traders_polled is not None and current_traders_polled > 0 and prev_polled > 0:
+            cur_d = Decimal(current_traders_polled)
+            prev_d = Decimal(prev_polled)
+            if cur_d < (prev_d * min_coverage_ratio) or prev_d < (cur_d * min_coverage_ratio):
+                return None
         try:
             prev_net = Decimal(str(row["directional_net_usd"]))
             return (current_net_usd - prev_net).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
@@ -1677,22 +1803,25 @@ class BiTemporalStore:
         avg_exec_return_pct: Decimal | None,
         win_rate_pct: Decimal | None,
         reason: str = "",
+        source: str = "ledger",
         updated_at_utc: datetime | None = None,
     ) -> None:
         norm_dir = "SHORT" if "SHORT" in direction.upper() else ("WATCH" if "WATCH" in direction.upper() else "LONG")
         norm_mode = "SHADOW_ONLY" if mode.upper() == "SHADOW_ONLY" else "LIVE"
+        norm_source = "paper" if source.strip().lower() == "paper" else "ledger"
         ts = (updated_at_utc or datetime.now(timezone.utc)).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO engine_leg_policy (
-                    engine, direction, mode, resolved_n, avg_exec_return_pct,
+                    engine, direction, source, mode, resolved_n, avg_exec_return_pct,
                     win_rate_pct, reason, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     engine.strip().lower(),
                     norm_dir,
+                    norm_source,
                     norm_mode,
                     int(resolved_n),
                     str(avg_exec_return_pct) if avg_exec_return_pct is not None else None,
@@ -1705,12 +1834,13 @@ class BiTemporalStore:
     def list_engine_leg_policies(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM engine_leg_policy ORDER BY engine ASC, direction ASC"
+                "SELECT * FROM engine_leg_policy ORDER BY engine ASC, direction ASC, source ASC"
             ).fetchall()
         return [
             {
                 "engine": str(r["engine"]),
                 "direction": str(r["direction"]),
+                "source": str(r["source"]) if "source" in r.keys() else "ledger",
                 "mode": str(r["mode"]),
                 "resolved_n": int(r["resolved_n"]),
                 "avg_exec_return_pct": r["avg_exec_return_pct"],
@@ -1722,13 +1852,18 @@ class BiTemporalStore:
         ]
 
     def is_engine_leg_shadow_only(self, engine: str, direction: str) -> bool:
+        """Fail-closed quarantine check: returns True if EITHER 'ledger' or 'paper' marks SHADOW_ONLY."""
         norm_dir = "SHORT" if "SHORT" in direction.upper() else ("WATCH" if "WATCH" in direction.upper() else "LONG")
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT mode FROM engine_leg_policy WHERE engine = ? AND direction = ?",
+                """
+                SELECT 1 FROM engine_leg_policy
+                WHERE engine = ? AND direction = ? AND UPPER(mode) = 'SHADOW_ONLY'
+                LIMIT 1
+                """,
                 (engine.strip().lower(), norm_dir),
             ).fetchone()
-        return row is not None and str(row["mode"]).upper() == "SHADOW_ONLY"
+        return row is not None
 
     def prune_old_runtime_rows(
         self,
@@ -1737,12 +1872,14 @@ class BiTemporalStore:
         whale_retention_days: int = 90,
         now: datetime | None = None,
     ) -> dict[str, int]:
-        """Prune stale unreferenced evidence_receipts, event_log, and old whale snapshots (CRUX-28)."""
+        """Atomically prune stale unreferenced evidence_receipts, event_log, and old whale snapshots (CRUX-28)."""
         ref_now = now or datetime.now(timezone.utc)
         cutoff_iso = (ref_now - timedelta(days=max(1, retention_days))).isoformat()
         whale_cutoff_iso = (ref_now - timedelta(days=max(7, whale_retention_days))).isoformat()
 
-        with self._connect() as conn:
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
             # Preserve any receipt still referenced by an open opportunity setup or active bi-temporal claim
             referenced_rids: set[str] = set()
             for r in conn.execute("SELECT receipt_ids_json FROM opportunity_setups WHERE status = 'OPEN'").fetchall():
@@ -1768,7 +1905,10 @@ class BiTemporalStore:
             for i in range(0, len(old_rids), 400):
                 batch = old_rids[i : i + 400]
                 ph = ",".join("?" for _ in batch)
-                cur = conn.execute(f"DELETE FROM evidence_receipts WHERE receipt_id IN ({ph})", tuple(batch))
+                cur = conn.execute(
+                    f"DELETE FROM evidence_receipts WHERE observed_at_utc < ? AND receipt_id IN ({ph})",
+                    (cutoff_iso, *batch),
+                )
                 pruned_receipts += int(cur.rowcount or 0)
 
             cur_ev = conn.execute("DELETE FROM event_log WHERE observed_at_utc < ?", (cutoff_iso,))
@@ -1776,6 +1916,15 @@ class BiTemporalStore:
 
             cur_wh = conn.execute("DELETE FROM whale_position_snapshots WHERE snapshot_ts_utc < ?", (whale_cutoff_iso,))
             pruned_whales = int(cur_wh.rowcount or 0)
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
         return {
             "evidence_receipts_pruned": pruned_receipts,

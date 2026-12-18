@@ -251,6 +251,7 @@ def sync_journal_leg_quarantine(
         store.upsert_engine_leg_policy(
             engine=eng,
             direction=d,
+            source="paper",
             mode=mode,
             resolved_n=n,
             avg_exec_return_pct=avg_pct,
@@ -523,15 +524,24 @@ async def evaluate_open_journal_triggers(
     mark_prices: dict[str, Decimal] | None = None,
     notify: bool = True,
     dry_run: bool = False,
+    dry_run_notify: bool | None = None,
+    preview_only: bool = False,
     include_execution_costs: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Check all OPEN journal trades against live prices for stop, TP1 partial, TP2 target, and horizon expiry."""
+    """Check all OPEN journal trades against live prices for stop, TP1 partial, TP2 target, and horizon expiry.
+
+    Contract:
+    - `dry_run_notify` (or legacy `dry_run`) suppresses outbound Telegram/Discord delivery while still
+      persisting paper-trade state transitions.
+    - `preview_only=True` performs read-only trigger detection without writing to SQLite or delivering alerts.
+    """
     ref_now = now or datetime.now(timezone.utc)
     open_trades = store.list_journal_trades(status="OPEN", limit=0)
     if not open_trades:
         return {"checked": 0, "alerts_sent": 0, "auto_closed": 0, "tp1_partials": 0, "events": []}
 
+    effective_dry_notify = dry_run if dry_run_notify is None else dry_run_notify
     apply_costs = is_paper_fee_accounting_enabled() if include_execution_costs is None else include_execution_costs
     marks = mark_prices if mark_prices is not None else await fetch_live_hl_mark_prices(use_cache=False)
     alerts_sent = 0
@@ -563,11 +573,18 @@ async def evaluate_open_journal_triggers(
             tgt_px > Decimal("0")
             and ((side == "LONG" and live_px >= tgt_px) or (side == "SHORT" and live_px <= tgt_px))
         )
+        horizon_expired = False
+        if is_paper and trade.get("setup_id"):
+            setup_row = store.get_opportunity_setup_by_id(str(trade["setup_id"]))
+            resolve_dt = _parse_iso_utc(setup_row.get("resolve_at_utc")) if setup_row else None
+            if resolve_dt is not None and ref_now >= resolve_dt:
+                horizon_expired = True
         tp1_hit = (
             is_paper
             and not trade.get("tp1_hit_at_utc")
             and tp1_px > Decimal("0")
             and not target_hit
+            and not horizon_expired
             and ((side == "LONG" and live_px >= tp1_px) or (side == "SHORT" and live_px <= tp1_px))
         )
 
@@ -579,14 +596,11 @@ async def evaluate_open_journal_triggers(
         elif target_hit and not trade.get("target_alert_sent_at_utc"):
             trigger_kind = "target"
             trigger_level = tgt_px
+        elif horizon_expired:
+            trigger_kind = "horizon"
         elif tp1_hit:
             trigger_kind = "tp1"
             trigger_level = tp1_px
-        elif is_paper and trade.get("setup_id"):
-            setup_row = store.get_opportunity_setup_by_id(str(trade["setup_id"]))
-            resolve_dt = _parse_iso_utc(setup_row.get("resolve_at_utc")) if setup_row else None
-            if resolve_dt is not None and ref_now >= resolve_dt:
-                trigger_kind = "horizon"
 
         if trigger_kind is None:
             continue
@@ -598,6 +612,24 @@ async def evaluate_open_journal_triggers(
             size_usd=rem_size_d if rem_size_d > Decimal("0") else None,
         )
 
+        if preview_only:
+            events.append(
+                {
+                    "trade_id": trade["trade_id"],
+                    "asset_symbol": sym,
+                    "direction": side,
+                    "trigger_kind": trigger_kind,
+                    "live_price_usd": str(live_px),
+                    "pnl_pct": str(pnl_pct),
+                    "pnl_usd": str(pnl_usd) if pnl_usd is not None else None,
+                    "auto_closed": False,
+                    "gate_d2_delivered": False,
+                    "receipt_id": None,
+                    "preview_only": True,
+                }
+            )
+            continue
+
         did_close = False
         if trigger_kind == "tp1":
             booked_sz = (rem_size_d * Decimal("0.5")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
@@ -608,13 +640,22 @@ async def evaluate_open_journal_triggers(
                 if (apply_costs and booked_sz > Decimal("0"))
                 else Decimal("0.00")
             )
-            store.record_journal_tp1_partial(
+            tp1_row, tp1_applied = store.record_journal_tp1_partial(
                 str(trade["trade_id"]),
                 tp1_fill_price_usd=live_px,
                 partial_fraction=Decimal("0.5"),
                 fee_usd=half_fee,
                 hit_at_utc=ref_now,
             )
+            if not tp1_applied:
+                continue
+            if tp1_row.get("tp1_realized_usd") is not None:
+                booked_net_usd = to_decimal(tp1_row.get("tp1_realized_usd"))
+                pnl_usd = booked_net_usd
+                if booked_sz > Decimal("0"):
+                    pnl_pct = ((booked_net_usd / booked_sz) * Decimal("100")).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                    )
             tp1_partials += 1
         elif is_paper:
             prev_notes = str(trade.get("notes") or "").strip()
@@ -642,7 +683,7 @@ async def evaluate_open_journal_triggers(
                 fee_usd = ((rem_size_d * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_EVEN
                 )
-            closed_row = store.close_journal_trade(
+            closed_row, close_applied = store.close_journal_trade_with_status(
                 str(trade["trade_id"]),
                 exit_price_usd=live_px,
                 notes=merged_notes,
@@ -650,6 +691,8 @@ async def evaluate_open_journal_triggers(
                 fee_usd=fee_usd,
                 exit_reason=reason_code,
             )
+            if not close_applied:
+                continue
             pnl_pct = to_decimal(closed_row.get("realized_pnl_pct"), default=pnl_pct)
             if closed_row.get("realized_pnl_usd") is not None:
                 pnl_usd = to_decimal(closed_row.get("realized_pnl_usd"))
@@ -689,9 +732,9 @@ async def evaluate_open_journal_triggers(
                     brief_text=brief,
                     receipt_ids=[rcpt.receipt_id],
                     store=store,
-                    dry_run=dry_run,
+                    dry_run=effective_dry_notify,
                 )
-                delivered = dry_run or bool(res.channels_sent)
+                delivered = effective_dry_notify or bool(res.channels_sent)
                 if delivered:
                     alerts_sent += 1
 

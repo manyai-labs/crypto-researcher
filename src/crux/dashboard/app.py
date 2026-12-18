@@ -27,7 +27,7 @@ from ..cli import _run_audit_async
 from ..daemon.briefing import analyze_portfolio, run_daily_autopilot
 from ..daemon.filter_pipeline import MaterialityFilterPipeline
 from ..daemon.notifier import MAX_DAILY_OPPORTUNITY_ALERTS
-from ..daemon.telegram_bot import handle_telegram_update
+from ..daemon.telegram_bot import handle_telegram_update, poll_telegram_updates_once
 from ..daemon.watchers import execute_watch_sweep_with_actions
 from ..gates.citation_linter import lint_markdown_output
 from ..ledger.resolver import resolve_open_opportunities, resolve_open_predictions
@@ -643,13 +643,32 @@ class WatchdogLoopController:
                     await evaluate_open_journal_triggers(
                         store=journal_store,
                         notify=self.notify,
-                        dry_run=not self.notify,
+                        dry_run_notify=not self.notify,
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     self.last_error = f"journal_triggers: {exc}"
-                await asyncio.sleep(self.interval_sec)
+
+                # Interactive Telegram Co-Pilot polling when webhook secret is not configured (CRUX-30)
+                should_poll_tg = bool(
+                    os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+                    and os.getenv("TELEGRAM_CHAT_ID", "").strip()
+                    and not os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+                )
+                remaining_sleep = max(1, int(self.interval_sec))
+                while self.running and remaining_sleep > 0:
+                    if should_poll_tg:
+                        try:
+                            tg_store = BiTemporalStore(self.db_path)
+                            await poll_telegram_updates_once(store=tg_store, dry_run=not self.notify)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            self.last_error = f"telegram_poll: {exc}"
+                    step = min(remaining_sleep, 15 if should_poll_tg else remaining_sleep)
+                    await asyncio.sleep(step)
+                    remaining_sleep -= step
         except asyncio.CancelledError:
             return
 

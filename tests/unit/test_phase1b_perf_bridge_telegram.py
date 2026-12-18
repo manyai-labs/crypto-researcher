@@ -13,7 +13,10 @@ from crux.daemon.notifier import build_opportunity_inline_keyboard
 from crux.daemon.telegram_bot import handle_telegram_update
 from crux.dashboard.app import create_dashboard_app
 from crux.ledger.store import HashChainLedger, LedgerTamperError
-from crux.opportunities.universe import parse_defillama_protocol_catalog
+from crux.opportunities.universe import (
+    make_canonical_asset_for_signal,
+    parse_defillama_protocol_catalog,
+)
 from crux.opportunities.unlocks import resolve_emissions_slug_candidates
 from crux.schemas.claims import BiTemporalClaim
 from crux.schemas.identity import CanonicalAsset
@@ -117,28 +120,91 @@ def test_runtime_retention_pruning_preserves_referenced_receipts(tmp_path: Path)
 
 
 def test_dynamic_protocol_catalog_fail_closed_bridging() -> None:
-    """CRUX-29: Auto-bridge resolves unique & 10x-dominant symbols while rejecting ambiguous copycat collisions."""
+    """CRUX-29: Auto-bridge unifies parent versions, rejects ALL multi-protocol ticker collisions, and skips malformed rows."""
     catalog = parse_defillama_protocol_catalog(
         [
             {"symbol": "TAO", "slug": "bittensor", "name": "Bittensor", "category": "AI", "tvl": 450_000_000, "chains": ["Bittensor"], "gecko_id": "bittensor"},
-            # Dominant protocol ($120M) vs micro copycat ($2M) -> 60x ratio -> resolves cleanly to dominant!
+            # Sibling versions sharing exact same parentProtocol -> unified with both parent + child slug candidates (#14)
+            {"symbol": "MKRX", "slug": "mkrx-v2", "parentProtocol": "parent#mkrx", "name": "MKRX v2", "category": "Lending", "tvl": 80_000_000, "chains": ["Ethereum"]},
+            {"symbol": "MKRX", "slug": "mkrx-v3", "parentProtocol": "parent#mkrx", "name": "MKRX v3", "category": "Lending", "tvl": 120_000_000, "chains": ["Arbitrum"]},
+            # Distinct protocols sharing ticker SUI -> MUST fail closed regardless of TVL ratio (#19)!
             {"symbol": "SUI", "slug": "sui-protocol", "name": "Sui Main", "category": "DeFi", "tvl": 120_000_000, "chains": ["Sui"]},
             {"symbol": "SUI", "slug": "sui-copycat", "name": "Sui Copy", "category": "DeFi", "tvl": 2_000_000, "chains": ["BSC"]},
-            # Genuine ambiguous collision ($25M vs $20M -> < 10x) -> MUST fail closed!
+            # Malformed row (chains is string, non-numeric tvl) -> skipped safely without aborting catalog (#21)
+            {"symbol": "BADROW", "slug": "bad-row", "name": "Bad", "tvl": "not-a-num", "chains": "Ethereum", "gecko_id": "bad"},
+            # Genuine ambiguous collision -> MUST fail closed!
             {"symbol": "COLLIDE", "slug": "collide-a", "name": "Collide A", "category": "Dexs", "tvl": 25_000_000, "chains": ["Ethereum"]},
             {"symbol": "COLLIDE", "slug": "collide-b", "name": "Collide B", "category": "Dexs", "tvl": 20_000_000, "chains": ["Solana"]},
         ]
     )
     tao = catalog.match_symbol("TAO")
     assert tao is not None and tao.defillama_slug == "bittensor"
-    sui = catalog.match_symbol("SUI")
-    assert sui is not None and sui.defillama_slug == "sui-protocol"
-    assert catalog.match_symbol("COLLIDE") is None
-    assert "COLLIDE" in catalog.ambiguous_symbols
+    mkrx = catalog.match_symbol("MKRX")
+    assert mkrx is not None and mkrx.defillama_slug == "mkrx"
+    assert mkrx.slug_candidates == ("mkrx", "mkrx-v2", "mkrx-v3")
+    assert catalog.match_symbol("SUI") is None and "SUI" in catalog.ambiguous_symbols
+    assert catalog.match_symbol("COLLIDE") is None and "COLLIDE" in catalog.ambiguous_symbols
     assert catalog.match_symbol("BTC") is None  # base symbols excluded
 
-    cands = resolve_emissions_slug_candidates(asset_symbol="TAO", dynamic_slug=tao.defillama_slug)
-    assert cands == ["bittensor"]
+    cands = resolve_emissions_slug_candidates(asset_symbol="MKRX", dynamic_slugs=mkrx.slug_candidates)
+    assert cands == ["mkrx", "mkrx-v2", "mkrx-v3"]
+
+
+def test_ledger_cache_deepcopy_same_mtime_digest_and_exec_outcome_validation(tmp_path: Path) -> None:
+    """CRUX-28 / CodeRabbit #16, #23, #25, #27: Digest verification defeats same-mtime tamper & callers cannot mutate cache."""
+    import os
+
+    lp = tmp_path / "ledger.jsonl"
+    ledger = HashChainLedger(lp)
+    with pytest.raises(ValueError):
+        ledger.commit_opportunity_resolution(
+            setup_id="OPP-BAD-BOOL",
+            primary_engine="hl_whales",
+            asset_symbol="TAO",
+            direction="LONG SETUP",
+            horizon="3d",
+            entry_price_usd="100",
+            exit_price_usd="110",
+            btc_entry_price_usd="100000",
+            btc_exit_price_usd="100000",
+            raw_return_pct="10.00",
+            excess_vs_btc_pct="10.00",
+            outcome=1,
+            evidence_receipt_id="E-111111111111",
+            exec_outcome=True,  # bool MUST be rejected!
+        )
+
+    ledger.commit_opportunity_resolution(
+        setup_id="OPP-ISO-001",
+        primary_engine="hl_whales",
+        asset_symbol="TAO",
+        direction="LONG SETUP",
+        horizon="3d",
+        entry_price_usd="100",
+        exit_price_usd="112",
+        btc_entry_price_usd="100000",
+        btc_exit_price_usd="101000",
+        raw_return_pct="12.00",
+        excess_vs_btc_pct="11.00",
+        outcome=1,
+        evidence_receipt_id="E-111111111111",
+        exec_return_pct="11.50",
+        exec_outcome=1,
+    )
+    # Caller mutating returned list/dict must NOT corrupt internal cache (#25)
+    _, res1 = ledger.list_opportunity_commits_and_resolutions()
+    res1[0]["raw_return_pct"] = "999.99"
+    _, res2 = ledger.list_opportunity_commits_and_resolutions()
+    assert res2[0]["raw_return_pct"] == "12.00"
+    assert ledger.verify_chain(full=False) == 1
+
+    # Same-length tamper with restored atime/mtime MUST STILL raise LedgerTamperError via SHA-256 content check (#23)
+    st_before = lp.stat()
+    raw = lp.read_text(encoding="utf-8")
+    lp.write_text(raw.replace('"12.00"', '"92.00"', 1), encoding="utf-8")
+    os.utime(lp, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    with pytest.raises(LedgerTamperError):
+        ledger.verify_chain(full=False)
 
 
 @pytest.mark.asyncio
@@ -194,14 +260,39 @@ async def test_telegram_copilot_callbacks_commands_and_webhook_secret(
     )
     assert unauth["status"] == "forbidden"
 
-    # Authorized Bear Deep-Dive + Snooze + /pnl
+    # Authorized Bear Deep-Dive MUST fail closed under Gate D2 when backing receipt E-0123456789ab is missing (#02)
+    bear_blocked = await handle_telegram_update(
+        {"callback_query": {"id": "2a", "data": "cb:bear:OPP-TG-CO-001", "message": {"chat": {"id": 999000111}}}},
+        store=store,
+        dry_run=True,
+        now=now,
+    )
+    assert bear_blocked["status"] == "blocked_gate_d2"
+
+    # Once backing receipt is persisted, Bear Deep-Dive passes Universal Gate D2 cleanly!
+    store.upsert_receipt(
+        EvidenceReceipt(
+            receipt_id="E-0123456789ab",
+            canonical_asset=make_canonical_asset_for_signal(entry=None, fallback_slug="tao", chain_id="perp:hyperliquid"),
+            verifier_name="hl_whales.py",
+            script_sha256="0" * 64,
+            source_id="hyperliquid_whales:TAO",
+            block_or_bar_ts=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            observed_at_utc=now,
+            status=EvidenceStatus.VERIFIED,
+            raw_payload_sha256="a" * 64,
+            extracted_metrics={"reference_price_usd": "150.00", "invalidation_stop_price_usd": "138"},
+        )
+    )
     bear_res = await handle_telegram_update(
         {"callback_query": {"id": "2", "data": "cb:bear:OPP-TG-CO-001", "message": {"chat": {"id": 999000111}}}},
         store=store,
         dry_run=True,
+        now=now,
     )
     assert bear_res["status"] == "ok" and "Intraday whale flip risk" in bear_res["reply"]
 
+    # Snooze activates 24h suppression WITHOUT burning the 3/day opportunity alert allowance (#03)!
     snz_res = await handle_telegram_update(
         {"callback_query": {"id": "3", "data": "cb:snooze:TAO", "message": {"chat": {"id": 999000111}}}},
         store=store,
@@ -210,6 +301,16 @@ async def test_telegram_copilot_callbacks_commands_and_webhook_secret(
     )
     assert snz_res["status"] == "ok"
     assert store.has_recent_token_opportunity_alert("TAO", hours=24, now=now) is True
+    assert store.count_opportunity_alerts_today(day_utc=now.strftime("%Y-%m-%d")) == 0
+
+    # /pnl command passes Gate D2 with backing EvidenceReceipt tag
+    pnl_res = await handle_telegram_update(
+        {"message": {"chat": {"id": 999000111}, "text": "/pnl"}},
+        store=store,
+        dry_run=True,
+        now=now,
+    )
+    assert pnl_res["status"] == "ok" and "[E-" in pnl_res["reply"]
 
     # Webhook route: rejects missing/wrong secret with 403, accepts valid secret even under AUTH_ENABLED + PUBLIC_READONLY!
     app = create_dashboard_app(

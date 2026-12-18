@@ -41,7 +41,8 @@ from .universe import (
 )
 
 _SCRIPT_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).exists() else "0" * 64
-_WHALE_CACHE_KEY = "hl_whale_positions_snapshot_v1"
+_WHALE_CACHE_KEY = "hl_whale_positions_snapshot_v2"
+_WHALE_CACHE_SCHEMA_VERSION = 2
 _WHALE_CACHE_TTL_SEC = 900  # 15 minutes
 
 
@@ -173,10 +174,15 @@ def aggregate_whale_positions_with_profiles(
     profiles: list[WhaleWalletProfile] = []
 
     for idx, st in enumerate(states):
+        attached_user = str(st.get("user") or "").strip()
         addr = (
-            addresses[idx]
-            if (addresses is not None and idx < len(addresses))
-            else str(st.get("user") or f"wallet-{idx}")
+            attached_user
+            if attached_user
+            else (
+                addresses[idx]
+                if (addresses is not None and idx < len(addresses))
+                else f"wallet-{idx}"
+            )
         )
         prof = classify_whale_wallet(st, wallet_address=addr)
         profiles.append(prof)
@@ -288,12 +294,14 @@ async def _fetch_whale_clearinghouse_states(
     for addr, r in zip(addresses, results, strict=False):
         if isinstance(r, dict):
             item = dict(r)
-            item.setdefault("user", addr)
+            item["user"] = addr
             out_states.append(item)
     return out_states
 
 
-def _load_cached_whale_aggregates(store: BiTemporalStore | None, *, now: datetime) -> tuple[dict[str, WhaleCohortAggregate], int] | None:
+def _load_cached_whale_aggregates(
+    store: BiTemporalStore | None, *, now: datetime
+) -> tuple[dict[str, WhaleCohortAggregate], int, int] | None:
     if store is None:
         return None
     raw = store.get_state(_WHALE_CACHE_KEY)
@@ -301,6 +309,8 @@ def _load_cached_whale_aggregates(store: BiTemporalStore | None, *, now: datetim
         return None
     try:
         doc = json.loads(raw)
+        if int(doc.get("schema_version", 0)) != _WHALE_CACHE_SCHEMA_VERSION:
+            return None
         ts = datetime.fromisoformat(str(doc["cached_at_utc"]))
         if now - ts > timedelta(seconds=_WHALE_CACHE_TTL_SEC):
             return None
@@ -319,7 +329,7 @@ def _load_cached_whale_aggregates(store: BiTemporalStore | None, *, now: datetim
                 excluded_mm_count=int(item.get("excluded_mm_count", 0)),
                 excluded_mm_notional_usd=to_decimal(item.get("excluded_mm_notional_usd")),
             )
-        return aggs, int(doc.get("traders_polled", 0))
+        return aggs, int(doc.get("traders_polled", 0)), int(doc.get("mm_excluded_wallets", 0))
     except Exception:
         return None
 
@@ -329,13 +339,16 @@ def _save_cached_whale_aggregates(
     aggs: dict[str, WhaleCohortAggregate],
     traders_polled: int,
     *,
+    mm_excluded_wallets: int = 0,
     now: datetime,
 ) -> None:
     if store is None:
         return
     payload = {
+        "schema_version": _WHALE_CACHE_SCHEMA_VERSION,
         "cached_at_utc": now.isoformat(),
         "traders_polled": traders_polled,
+        "mm_excluded_wallets": mm_excluded_wallets,
         "coins": {
             coin: {
                 "long_notional_usd": str(a.long_notional_usd),
@@ -391,6 +404,8 @@ def compute_atr_pct_from_candles(candles: list[dict[str, Any]], *, period: int =
     prev_close: Decimal | None = None
     last_close = Decimal("0")
     for bar in candles:
+        if not isinstance(bar, dict):
+            continue
         hi = to_decimal(bar.get("h"))
         lo = to_decimal(bar.get("l"))
         cl = to_decimal(bar.get("c"))
@@ -741,7 +756,7 @@ async def scan_hyperliquid_whales(
     cache_hit = cached is not None
     mm_excluded_wallets = 0
     if cached is not None:
-        whale_aggs, traders_polled = cached
+        whale_aggs, traders_polled, mm_excluded_wallets = cached
     else:
         lb_resp = await proxy_aware_get(
             "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard",
@@ -755,10 +770,16 @@ async def scan_hyperliquid_whales(
             addrs = select_top_active_profitable_traders(lb_resp.data, limit=top_n_traders)
             states = await _fetch_whale_clearinghouse_states(addrs, max_concurrency=6)
             traders_polled = len(states)
-            whale_aggs, profiles = aggregate_whale_positions_with_profiles(states, addresses=addrs)
+            whale_aggs, profiles = aggregate_whale_positions_with_profiles(states)
             mm_excluded_wallets = sum(1 for p in profiles if p.archetype != "DIRECTIONAL")
             if whale_aggs:
-                _save_cached_whale_aggregates(store, whale_aggs, traders_polled, now=now)
+                _save_cached_whale_aggregates(
+                    store,
+                    whale_aggs,
+                    traders_polled,
+                    mm_excluded_wallets=mm_excluded_wallets,
+                    now=now,
+                )
             if store is not None:
                 if profiles:
                     store.upsert_whale_wallet_profiles(
@@ -789,18 +810,32 @@ async def scan_hyperliquid_whales(
                                 "directional_short_cnt": a.short_whales,
                                 "excluded_mm_cnt": a.excluded_mm_count,
                                 "excluded_mm_notional_usd": str(a.excluded_mm_notional_usd),
+                                "traders_polled": traders_polled,
                             }
                             for coin, a in whale_aggs.items()
                         ],
                         snapshot_ts_utc=now,
+                        traders_polled=traders_polled,
                     )
 
-    # Compute 4h & 24h directional whale flow deltas from persisted SQLite snapshots
+    # Compute 4h & 24h directional whale flow deltas (coverage-guarded so partial polls never fabricate unwinds)
     delta_by_coin: dict[str, tuple[Decimal | None, Decimal | None]] = {}
     if store is not None and whale_aggs:
         for coin, agg in whale_aggs.items():
-            d4 = store.get_whale_position_delta(coin, current_net_usd=agg.net_notional_usd, lookback_hours=4, now=now)
-            d24 = store.get_whale_position_delta(coin, current_net_usd=agg.net_notional_usd, lookback_hours=24, now=now)
+            d4 = store.get_whale_position_delta(
+                coin,
+                current_net_usd=agg.net_notional_usd,
+                lookback_hours=4,
+                current_traders_polled=traders_polled,
+                now=now,
+            )
+            d24 = store.get_whale_position_delta(
+                coin,
+                current_net_usd=agg.net_notional_usd,
+                lookback_hours=24,
+                current_traders_polled=traders_polled,
+                now=now,
+            )
             if d4 is not None or d24 is not None:
                 delta_by_coin[coin] = (d4, d24)
 
@@ -809,13 +844,16 @@ async def scan_hyperliquid_whales(
     btc_candles_4h: list[dict[str, Any]] = []
     try:
         btc_chart = await fetch_asset_mini_chart(symbol="BTC", interval="4h", hours=240, use_cache=True)
-        btc_candles_4h = list(btc_chart.get("candles") or [])
+        btc_candles_4h = list(btc_chart.get("candles") or []) if isinstance(btc_chart, dict) else []
     except Exception:
         btc_candles_4h = []
-    btc_regime = classify_btc_macro_regime(
-        btc_candles_4h=btc_candles_4h,
-        btc_change_24h_pct=btc_mkt.change_24h_pct if btc_mkt is not None else None,
-    )
+    try:
+        btc_regime = classify_btc_macro_regime(
+            btc_candles_4h=btc_candles_4h,
+            btc_change_24h_pct=btc_mkt.change_24h_pct if btc_mkt is not None else None,
+        )
+    except Exception:
+        btc_regime = "CHOP_NEUTRAL"
 
     # First pass without L2 depth/ATR to identify top candidate coins, then probe L2 + 1h ATR on candidates
     prelim = evaluate_hl_whale_and_squeeze_signals(
@@ -843,11 +881,14 @@ async def scan_hyperliquid_whales(
                     return_exceptions=True,
                 )
                 depth_v = depth_res if isinstance(depth_res, Decimal) else None
-                atr_v = (
-                    compute_atr_pct_from_candles(list(chart_res.get("candles") or []))
-                    if isinstance(chart_res, dict)
-                    else None
-                )
+                atr_v: Decimal | None = None
+                if isinstance(chart_res, dict):
+                    try:
+                        raw_candles = chart_res.get("candles")
+                        if isinstance(raw_candles, list):
+                            atr_v = compute_atr_pct_from_candles(raw_candles)
+                    except Exception:
+                        atr_v = None
                 return c, depth_v, atr_v
 
         probed = await asyncio.gather(*(_probe(c) for c in candidate_coins), return_exceptions=True)

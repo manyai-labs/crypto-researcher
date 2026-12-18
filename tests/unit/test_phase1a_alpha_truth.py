@@ -110,8 +110,9 @@ def test_candle_path_execution_stop_tiebreak_tp1_breakeven_and_fees() -> None:
     )
     assert tp2_res.exit_reason == "TP2_HIT"
     assert tp2_res.gross_return_pct == Decimal("14.00")  # 0.5*8 + 0.5*20
-    assert tp2_res.funding_pnl_pct == Decimal("0.08")
-    assert tp2_res.net_exec_return_pct == Decimal("13.96")  # 14.00 - 0.12 + 0.08
+    # Bar 1 held 100% notional (1h), bars 2-8 held 50% notional (7*0.5 = 3.5h) -> 4.5/8 * 0.08 = 0.045 -> 0.04%
+    assert tp2_res.funding_pnl_pct == Decimal("0.04")
+    assert tp2_res.net_exec_return_pct == Decimal("13.92")  # 14.00 - 0.12 + 0.04
     assert tp2_res.exec_outcome == 1
 
 
@@ -409,3 +410,203 @@ async def test_resolver_records_candle_execution_path_and_syncs_leg_policy(tmp_p
     assert len(legs) == 1
     assert legs[0].direction == "SHORT"
     assert legs[0].avg_exec_return_pct == Decimal("-8.12")
+
+
+@pytest.mark.asyncio
+async def test_coderabbit_phase1a_execution_and_policy_hardening(tmp_path: Path) -> None:
+    """Regression suite for CodeRabbit Phase 1A audit findings (#04,#07,#09,#12,#13,#15,#18,#20,#22,#33,#34,#35,#36)."""
+    # 1. NaN candles skipped (#18), misordered TP1 >= TP2 cleared (#35), boundary filtering (#12)
+    t0 = 1_700_000_000_000
+    res = evaluate_candle_path_execution(
+        direction="LONG SETUP",
+        entry_price_usd=Decimal("100"),
+        stop_price_usd=Decimal("92"),
+        tp1_price_usd=Decimal("125"),  # misordered: beyond TP2=115 -> must be cleared!
+        tp2_price_usd=Decimal("115"),
+        candles=[
+            {"t": t0 - 3_600_000, "T": t0 - 1, "h": "101", "l": "80", "c": "99"},  # pre-entry -> excluded!
+            {"t": t0, "T": t0 + 3_600_000, "h": "NaN", "l": "98", "c": "102"},  # NaN -> skipped safely!
+            {"t": t0 + 3_600_000, "T": t0 + 7_200_000, "h": "116", "l": "100", "c": "115"},  # hits TP2 directly!
+            {"t": t0 + 10_800_000, "T": t0 + 14_400_000, "h": "115", "l": "80", "c": "81"},  # post-end -> excluded!
+        ],
+        start_ms=t0,
+        end_ms=t0 + 10_000_000,
+    )
+    assert res.exit_reason == "TP2_HIT"
+    assert res.tp1_hit is False
+    assert res.gross_return_pct == Decimal("15.00")
+
+    # 2. Legacy spot-only rows (exec_return_pct is None) NEVER trigger execution SHADOW_ONLY quarantine (#09)
+    legacy_resolutions = [
+        {
+            "setup_id": f"OPP-LEG-{i}",
+            "primary_engine": "hl_whales",
+            "direction": "SHORT / FADE",
+            "raw_return_pct": "-5.00",
+            "excess_vs_btc_pct": "-6.00",
+            "outcome": 0,
+        }
+        for i in range(10)
+    ]
+    legs_legacy = compute_engine_leg_attribution([], legacy_resolutions)
+    assert len(legs_legacy) == 1
+    assert legs_legacy[0].quarantined is False
+    assert legs_legacy[0].avg_exec_return_pct is None
+
+    # 3. Missing candles in resolver leaves exec_return_pct=None / UNVERIFIED_NO_CANDLES (#04) + lock immutability (#15)
+    db_path = tmp_path / "crux.db"
+    ledger_path = tmp_path / "ledger.jsonl"
+    store = BiTemporalStore(db_path)
+    ledger = HashChainLedger(ledger_path)
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    locked = OpportunitySetup(
+        setup_id="OPP-NOCANDLE-1",
+        asset_symbol="SOL",
+        protocol_slug=None,
+        display_name="SOL Perp",
+        linkage_status=LinkageStatus.PERP_ONLY_UNLINKED,
+        direction=SetupDirection.LONG,
+        primary_engine=SignalEngine.HL_WHALES,
+        engines_fired=[SignalEngine.HL_WHALES],
+        score=Decimal("80.0"),
+        sub_scores=OpportunitySubScores(whale_skew_pts=Decimal("50")),
+        horizon=HorizonBucket.SQUEEZE_3D,
+        reference_price_usd=Decimal("100"),
+        btc_benchmark_price_usd=Decimal("100000"),
+        why_now="Test [E-0123456789ab].",
+        invalidation=InvalidationRule(condition="Closes below $92 (8% stop)", metric="price", threshold_value="< $92", horizon_days=3),
+        bear_risk="Test [E-0123456789ab].",
+        bear_gate_d2_passed=True,
+        receipt_ids=["E-0123456789ab"],
+        metrics={"tp1_price_usd": "108", "target_price_usd": "120"},
+        venue_links={},
+        locked_in_ledger=True,
+        created_at_utc=now - timedelta(days=3, hours=1),
+        resolve_at_utc=now - timedelta(hours=1),
+    )
+    ledger.commit_opportunity_setup(locked)
+    store.upsert_opportunity_setup(locked)
+    # Rescan attempting to mutate invalidation/metrics on locked setup MUST NOT overwrite locked levels (#15)
+    mutated = locked.model_copy(
+        update={
+            "invalidation": InvalidationRule(condition="Closes below $50 (50% stop)", metric="price", threshold_value="< $50", horizon_days=3),
+            "metrics": {"tp1_price_usd": "150", "target_price_usd": "200"},
+        }
+    )
+    store.upsert_opportunity_setup(mutated)
+    stored_locked = store.get_opportunity_setup_by_id("OPP-NOCANDLE-1")
+    assert stored_locked is not None
+    assert stored_locked["invalidation"]["condition"] == "Closes below $92 (8% stop)"
+    assert stored_locked["metrics"]["tp1_price_usd"] == "108"
+
+    graded_nc = await resolve_open_opportunities(
+        ledger_path=ledger_path,
+        db_path=db_path,
+        now=now,
+        price_overrides={"SOL": Decimal("110"), "BTC": Decimal("100000")},
+        candles_overrides={"SOL": []},
+    )
+    assert len(graded_nc) == 1
+    assert graded_nc[0]["exit_reason"] == "UNVERIFIED_NO_CANDLES"
+    assert graded_nc[0]["exec_return_pct"] is None
+    assert graded_nc[0]["exec_outcome"] is None
+
+    # 4. Ledger SHADOW_ONLY policy cannot be cleared by healthy paper policy sync (#33)
+    store.upsert_engine_leg_policy(
+        engine="hl_whales",
+        direction="SHORT",
+        source="ledger",
+        mode="SHADOW_ONLY",
+        resolved_n=10,
+        avg_exec_return_pct=Decimal("-4.20"),
+        win_rate_pct=Decimal("30.0"),
+        reason="Ledger quarantine",
+        updated_at_utc=now,
+    )
+    store.upsert_engine_leg_policy(
+        engine="hl_whales",
+        direction="SHORT",
+        source="paper",
+        mode="LIVE",
+        resolved_n=10,
+        avg_exec_return_pct=Decimal("2.50"),
+        win_rate_pct=Decimal("60.0"),
+        reason="Paper healthy",
+        updated_at_utc=now,
+    )
+    assert store.is_engine_leg_shadow_only("hl_whales", "SHORT") is True
+
+    # 5. Attached `user` preferred over mismatched positional `addresses` (#13) & poll coverage guard (#34)
+    _, profs = aggregate_whale_positions_with_profiles(
+        [{"user": "0x" + "b" * 40, "assetPositions": [{"position": {"coin": "TAO", "szi": "100", "positionValue": "500000"}}]}],
+        addresses=["0x" + "a" * 40, "0x" + "b" * 40],
+    )
+    assert profs[0].wallet_address == "0x" + "b" * 40
+
+    store.save_whale_position_snapshots(
+        [{"coin": "TAO", "directional_long_usd": "10000000", "directional_short_usd": "0", "directional_net_usd": "10000000", "directional_gross_usd": "10000000", "directional_skew_pct": "100.0"}],
+        snapshot_ts_utc=now - timedelta(hours=4),
+        traders_polled=50,
+    )
+    # Coverage dropped to 20/50 (40% < 80%) -> must suppress phantom unwind delta!
+    assert store.get_whale_position_delta("TAO", current_net_usd=Decimal("4000000"), lookback_hours=4, current_traders_polled=20, now=now) is None
+    assert store.get_whale_position_delta("TAO", current_net_usd=Decimal("12000000"), lookback_hours=4, current_traders_polled=48, now=now) == Decimal("2000000.00")
+
+    # 6. Expired paper trade closes at horizon instead of booking late TP1 (#22), and duplicate TP1 returns applied=False (#07, #20)
+    exp_setup = locked.model_copy(
+        update={
+            "setup_id": "OPP-EXP-TP1",
+            "asset_symbol": "ARB",
+            "created_at_utc": now - timedelta(days=3),
+            "resolve_at_utc": now - timedelta(minutes=5),
+        }
+    )
+    store.upsert_opportunity_setup(exp_setup)
+    exp_tr = store.open_journal_trade(
+        asset_symbol="ARB",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        setup_id="OPP-EXP-TP1",
+        invalidation_price_usd=Decimal("92"),
+        tp1_price_usd=Decimal("108"),
+        target_price_usd=Decimal("120"),
+        size_usd=Decimal("1000"),
+        trade_mode="paper_auto",
+        opened_at_utc=now - timedelta(days=3),
+    )
+    res_exp = await evaluate_open_journal_triggers(
+        store=store,
+        mark_prices={"ARB": Decimal("110.00")},  # above TP1=108, below TP2=120, BUT horizon already expired!
+        notify=True,
+        dry_run_notify=True,
+        include_execution_costs=True,
+        now=now,
+    )
+    assert res_exp["auto_closed"] == 1 and res_exp["tp1_partials"] == 0
+    arb_after = store.get_journal_trade(exp_tr["trade_id"])
+    assert arb_after is not None and arb_after["status"] == "CLOSED" and arb_after["exit_reason"] == "HORIZON_EXPIRED"
+
+    # Non-expired trade TP1 partial returns applied=True once, applied=False on retry, and reports booked partial PnL (#07,#20)
+    live_tr = store.open_journal_trade(
+        asset_symbol="OP",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        invalidation_price_usd=Decimal("92"),
+        tp1_price_usd=Decimal("108"),
+        target_price_usd=Decimal("120"),
+        size_usd=Decimal("1000"),
+        trade_mode="paper_auto",
+        opened_at_utc=now,
+    )
+    res_op = await evaluate_open_journal_triggers(
+        store=store,
+        mark_prices={"OP": Decimal("108.00")},
+        notify=True,
+        dry_run_notify=True,
+        include_execution_costs=True,
+        now=now + timedelta(hours=1),
+    )
+    assert res_op["tp1_partials"] == 1
+    assert res_op["events"][0]["pnl_usd"] == "39.40"  # Booked 50% partial net PnL ($40 - $0.60 fee), NOT $80!
+    _, second_applied = store.record_journal_tp1_partial(live_tr["trade_id"], tp1_fill_price_usd=Decimal("108.00"))
+    assert second_applied is False

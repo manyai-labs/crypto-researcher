@@ -102,6 +102,7 @@ def resolve_emissions_slug_candidates(
     asset_symbol: str,
     entry: ProtocolEntry | None = None,
     dynamic_slug: str | None = None,
+    dynamic_slugs: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     """Return ordered exact DefiLlama emissions slug candidates (fail-closed)."""
     candidates: list[str] = []
@@ -114,6 +115,10 @@ def resolve_emissions_slug_candidates(
         candidates.append(entry.slug.strip().lower())
     if dynamic_slug and dynamic_slug.strip():
         candidates.append(dynamic_slug.strip().lower())
+    if dynamic_slugs:
+        for ds in dynamic_slugs:
+            if isinstance(ds, str) and ds.strip():
+                candidates.append(ds.strip().lower())
     return list(dict.fromkeys(c for c in candidates if c))
 
 
@@ -295,6 +300,7 @@ async def fetch_unlock_cliff_for_asset(
     asset_symbol: str,
     entry: ProtocolEntry | None = None,
     dynamic_slug: str | None = None,
+    dynamic_slugs: list[str] | tuple[str, ...] | None = None,
     reference_price_usd: Decimal | None = None,
     window_days: int = 30,
     now: datetime | None = None,
@@ -304,6 +310,7 @@ async def fetch_unlock_cliff_for_asset(
         asset_symbol=asset_symbol,
         entry=entry,
         dynamic_slug=dynamic_slug,
+        dynamic_slugs=dynamic_slugs,
     )
     if not candidates:
         return None, None

@@ -335,7 +335,7 @@ async def fetch_defillama_fee_universe(
 
 
 # --- CRUX-29: Dynamic 235-Perp Universe Auto-Bridge (Fail-Closed DefiLlama Protocol Catalog) ---
-_DYNAMIC_CATALOG_CACHE_KEY = "defillama_protocol_catalog_v1"
+_DYNAMIC_CATALOG_CACHE_KEY = "defillama_protocol_catalog_v2"
 _DYNAMIC_CATALOG_TTL_SEC = 86400  # 24 hours
 _NON_PROTOCOL_BASE_SYMBOLS = frozenset({"BTC", "ETH", "SOL", "USDT", "USDC", "DAI", "FDUSD", "USDE"})
 
@@ -349,6 +349,12 @@ class DynamicProtocolMeta:
     tvl_usd: Decimal
     chains: tuple[str, ...]
     gecko_id: str | None = None
+    child_slugs: tuple[str, ...] = ()
+
+    @property
+    def slug_candidates(self) -> tuple[str, ...]:
+        """Ordered unique DefiLlama slug candidates (canonical parent slug first, then original child slugs)."""
+        return tuple(dict.fromkeys([self.defillama_slug, *self.child_slugs]))
 
 
 @dataclass(frozen=True)
@@ -366,7 +372,7 @@ class DynamicProtocolCatalog:
 
 
 def parse_defillama_protocol_catalog(payload: Any) -> DynamicProtocolCatalog:
-    """Build a fail-closed symbol -> DefiLlama slug map (resolves dominant protocol >=10x TVL over copycats)."""
+    """Build a strictly fail-closed symbol -> DefiLlama slug map (rejects any multi-protocol ticker collision)."""
     if not isinstance(payload, list):
         return DynamicProtocolCatalog(by_symbol={}, ambiguous_symbols=frozenset())
 
@@ -374,50 +380,70 @@ def parse_defillama_protocol_catalog(payload: Any) -> DynamicProtocolCatalog:
     for item in payload:
         if not isinstance(item, dict):
             continue
-        raw_sym = str(item.get("symbol") or "").strip().upper()
-        slug = str(item.get("slug") or "").strip().lower()
-        if not raw_sym or raw_sym in {"-", "NONE", "N/A"} or not slug:
+        try:
+            raw_sym = str(item.get("symbol") or "").strip().upper()
+            slug = str(item.get("slug") or "").strip().lower()
+            if not raw_sym or raw_sym in {"-", "NONE", "N/A"} or not slug:
+                continue
+            if len(raw_sym) > 16 or not all(ch.isalnum() or ch in {"_", "-"} for ch in raw_sym):
+                continue
+            parent_raw = str(item.get("parentProtocol") or "").strip().lower()
+            canonical_slug = parent_raw.removeprefix("parent#") if parent_raw.startswith("parent#") else slug
+            tvl = max(Decimal("0"), to_decimal(item.get("tvl")))
+            raw_chains = item.get("chains")
+            chains = (
+                tuple(sorted({str(c) for c in raw_chains if isinstance(c, str) and c.strip()}))
+                if isinstance(raw_chains, list)
+                else ()
+            )
+            gecko = str(item.get("gecko_id") or "").strip().lower() or None
+            child_slugs = (slug,) if slug != canonical_slug else ()
+            meta = DynamicProtocolMeta(
+                symbol=raw_sym,
+                defillama_slug=canonical_slug,
+                name=str(item.get("name") or canonical_slug),
+                category=str(item.get("category") or "DeFi"),
+                tvl_usd=tvl.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN),
+                chains=chains,
+                gecko_id=gecko,
+                child_slugs=child_slugs,
+            )
+            buckets.setdefault(raw_sym, []).append(meta)
+        except Exception:
             continue
-        if len(raw_sym) > 16 or not all(ch.isalnum() or ch in {"_", "-"} for ch in raw_sym):
-            continue
-        parent_raw = str(item.get("parentProtocol") or "").strip().lower()
-        canonical_slug = parent_raw.removeprefix("parent#") if parent_raw.startswith("parent#") else slug
-        tvl = max(Decimal("0"), to_decimal(item.get("tvl")))
-        chains = tuple(sorted({str(c) for c in (item.get("chains") or []) if c}))
-        gecko = str(item.get("gecko_id") or "").strip().lower() or None
-        meta = DynamicProtocolMeta(
-            symbol=raw_sym,
-            defillama_slug=canonical_slug,
-            name=str(item.get("name") or canonical_slug),
-            category=str(item.get("category") or "DeFi"),
-            tvl_usd=tvl.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN),
-            chains=chains,
-            gecko_id=gecko,
-        )
-        buckets.setdefault(raw_sym, []).append(meta)
 
     by_symbol: dict[str, DynamicProtocolMeta] = {}
     ambiguous: set[str] = set()
     for sym, items in buckets.items():
-        # Deduplicate entries sharing the exact same canonical parent slug (e.g. aave-v2 & aave-v3 -> aave)
+        # Unify sibling protocol versions sharing the exact same canonical parent slug (e.g. aave-v2 & aave-v3 -> aave)
         dedup: dict[str, DynamicProtocolMeta] = {}
+        child_slugs_by_canonical: dict[str, list[str]] = {}
         for m in items:
+            c_list = child_slugs_by_canonical.setdefault(m.defillama_slug, [])
+            for cs in m.child_slugs:
+                if cs and cs not in c_list:
+                    c_list.append(cs)
             prev = dedup.get(m.defillama_slug)
             if prev is None or m.tvl_usd > prev.tvl_usd:
                 dedup[m.defillama_slug] = m
         uniq = sorted(dedup.values(), key=lambda x: x.tvl_usd, reverse=True)
         if len(uniq) == 1:
-            if uniq[0].tvl_usd >= Decimal("1000000") or uniq[0].gecko_id:
-                by_symbol[sym] = uniq[0]
+            winner = uniq[0]
+            if winner.tvl_usd >= Decimal("1000000") or winner.gecko_id:
+                merged_children = tuple(child_slugs_by_canonical.get(winner.defillama_slug, []))
+                by_symbol[sym] = DynamicProtocolMeta(
+                    symbol=winner.symbol,
+                    defillama_slug=winner.defillama_slug,
+                    name=winner.name,
+                    category=winner.category,
+                    tvl_usd=winner.tvl_usd,
+                    chains=winner.chains,
+                    gecko_id=winner.gecko_id,
+                    child_slugs=merged_children,
+                )
         elif len(uniq) >= 2:
-            # Dominant protocol rule: top protocol has >= $10M TVL AND >= 10x the runner-up -> safe canonical match!
-            top, second = uniq[0], uniq[1]
-            if top.tvl_usd >= Decimal("10000000") and (
-                second.tvl_usd <= Decimal("0") or (top.tvl_usd / second.tvl_usd) >= Decimal("10")
-            ):
-                by_symbol[sym] = top
-            else:
-                ambiguous.add(sym)
+            # Strict fail-closed policy: never guess identity by TVL dominance across distinct protocols
+            ambiguous.add(sym)
 
     return DynamicProtocolCatalog(by_symbol=by_symbol, ambiguous_symbols=frozenset(ambiguous))
 
@@ -449,6 +475,7 @@ async def fetch_defillama_protocol_catalog(
                             tvl_usd=to_decimal(v["tvl_usd"]),
                             chains=tuple(v.get("chains") or ()),
                             gecko_id=v.get("gecko_id"),
+                            child_slugs=tuple(v.get("child_slugs") or ()),
                         )
                     return DynamicProtocolCatalog(
                         by_symbol=by_sym,
@@ -476,6 +503,7 @@ async def fetch_defillama_protocol_catalog(
                             "tvl_usd": str(m.tvl_usd),
                             "chains": list(m.chains),
                             "gecko_id": m.gecko_id,
+                            "child_slugs": list(m.child_slugs),
                         }
                         for sym, m in cat.by_symbol.items()
                     },

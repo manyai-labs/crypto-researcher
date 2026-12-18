@@ -28,6 +28,7 @@ from ..ledger.store import HashChainLedger
 from ..registry import load_registry
 from ..schemas.opportunity import (
     HorizonBucket,
+    InvalidationRule,
     LinkageStatus,
     OpportunitySetup,
     OpportunitySignal,
@@ -420,6 +421,7 @@ async def run_opportunity_scan(
 
     # 4. Blind Bear check (Gate D2) + Optional Shadow CEX Flow Confirmation + Auto-Lock Score >= 70
     final_setups: list[OpportunitySetup] = []
+    observed_prices_for_features: dict[str, Decimal | None] = {}
     locked_new_count = 0
     alerts_sent_count = 0
     alerts_suppressed: list[str] = []
@@ -449,7 +451,7 @@ async def run_opportunity_scan(
             unlock_pct = updated.unlock_pct_supply
             entry_obj = reg.get(updated.protocol_slug) if updated.protocol_slug else None
             dyn_meta = dynamic_catalog.match_symbol(updated.asset_symbol) if entry_obj is None else None
-            dyn_slug = dyn_meta.defillama_slug if dyn_meta is not None else None
+            dyn_slugs = dyn_meta.slug_candidates if dyn_meta is not None else ()
             if dyn_meta is not None:
                 enriched_metrics = dict(updated.metrics)
                 enriched_metrics.setdefault("dynamic_defillama_slug", dyn_meta.defillama_slug)
@@ -471,11 +473,11 @@ async def run_opportunity_scan(
                     vault_dir=vault_dir,
                 )
 
-            async def _run_unlock(ent: Any = entry_obj, dslug: str | None = dyn_slug, cur: OpportunitySetup = updated) -> Any:
+            async def _run_unlock(ent: Any = entry_obj, dslugs: tuple[str, ...] = dyn_slugs, cur: OpportunitySetup = updated) -> Any:
                 return await fetch_unlock_cliff_for_asset(
                     asset_symbol=cur.asset_symbol,
                     entry=ent,
-                    dynamic_slug=dslug,
+                    dynamic_slugs=dslugs,
                     reference_price_usd=cur.reference_price_usd,
                     now=now,
                 )
@@ -555,6 +557,9 @@ async def run_opportunity_scan(
                     update={"bear_risk": bear_txt, "bear_gate_d2_passed": bear_ok}
                 )
 
+        # Capture live observed price BEFORE any 24h lock restoration so feature snapshots stay point-in-time accurate
+        live_observed_price = updated.reference_price_usd
+
         # Auto-lock EVERY Score >= 70 setup into SHA-256 HashChainLedger (forward-only deduplicated 24h)
         if updated.score >= AUTO_LOCK_MIN_SCORE:
             existing_lock = store.get_recent_locked_setup(
@@ -565,7 +570,26 @@ async def run_opportunity_scan(
                 now=now,
             )
             if existing_lock is not None:
-                # Preserve original forward-only entry price, created_at, resolve_at, setup_id, and ledger hash!
+                # Preserve original forward-only entry price, invalidation, execution levels, timestamps & ledger hash!
+                locked_inv_raw = existing_lock.get("invalidation")
+                locked_inv = (
+                    InvalidationRule.model_validate(locked_inv_raw)
+                    if isinstance(locked_inv_raw, dict)
+                    else updated.invalidation
+                )
+                locked_metrics = dict(updated.metrics)
+                existing_metrics = existing_lock.get("metrics")
+                if isinstance(existing_metrics, dict):
+                    for k in (
+                        "invalidation_stop_price_usd",
+                        "invalidation_buffer_pct",
+                        "tp1_price_usd",
+                        "target_price_usd",
+                        "hl_funding_8h_bps",
+                        "reference_price_usd",
+                    ):
+                        if k in existing_metrics:
+                            locked_metrics[k] = str(existing_metrics[k])
                 updated = updated.model_copy(
                     update={
                         "setup_id": str(existing_lock["setup_id"]),
@@ -581,6 +605,8 @@ async def run_opportunity_scan(
                             if existing_lock.get("btc_benchmark_price_usd")
                             else updated.btc_benchmark_price_usd
                         ),
+                        "invalidation": locked_inv,
+                        "metrics": locked_metrics,
                         "locked_in_ledger": True,
                         "ledger_commit_hash": existing_lock.get("ledger_commit_hash"),
                     }
@@ -595,6 +621,7 @@ async def run_opportunity_scan(
                 )
                 locked_new_count += 1
 
+        observed_prices_for_features[updated.setup_id] = live_observed_price
         store.upsert_opportunity_setup(updated)
         final_setups.append(updated)
 
@@ -622,7 +649,10 @@ async def run_opportunity_scan(
         btc_regime_tag = str((engine_meta.get("hl_whales") or {}).get("btc_regime") or "CHOP_NEUTRAL")
         feature_rows: list[dict[str, Any]] = []
         for s in final_setups:
-            sid_hash = hashlib.sha256(f"{ts_key}:{s.asset_symbol}:{s.direction.value}:{s.primary_engine.value}".encode()).hexdigest()[:12]
+            sid_hash = hashlib.sha256(
+                f"{ts_key}:{s.setup_id}:{s.asset_symbol}:{s.protocol_slug or ''}:{s.direction.value}:{s.primary_engine.value}".encode()
+            ).hexdigest()[:12]
+            obs_px = observed_prices_for_features.get(s.setup_id, s.reference_price_usd)
             feature_rows.append(
                 {
                     "snapshot_id": f"FEAT-{ts_key}-{sid_hash}",
@@ -632,7 +662,7 @@ async def run_opportunity_scan(
                     "primary_engine": s.primary_engine.value,
                     "score": str(s.score),
                     "btc_regime": str(s.metrics.get("btc_regime") or btc_regime_tag),
-                    "reference_price_usd": str(s.reference_price_usd) if s.reference_price_usd is not None else None,
+                    "reference_price_usd": str(obs_px) if obs_px is not None else None,
                     "features": {
                         "sub_scores": json.loads(s.sub_scores.model_dump_json()),
                         "metrics": s.metrics,
@@ -641,8 +671,12 @@ async def run_opportunity_scan(
                     },
                 }
             )
-        store.save_market_feature_snapshots(feature_rows, captured_at_utc=now)
-        engine_meta["feature_snapshots_saved"] = len(feature_rows)
+        try:
+            store.save_market_feature_snapshots(feature_rows, captured_at_utc=now)
+            engine_meta["feature_snapshots_saved"] = len(feature_rows)
+        except Exception as exc:
+            engine_meta["feature_snapshots_saved"] = 0
+            engine_meta["feature_snapshots_error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
     should_paper = is_auto_paper_enabled() if auto_paper_trade is None else auto_paper_trade
     if should_paper:

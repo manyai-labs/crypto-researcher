@@ -634,7 +634,23 @@ async def _fetch_hl_window_candles(
             timeout_s=10.0,
         )
         if resp.status_code == 200 and isinstance(resp.data, list):
-            return [row for row in resp.data if isinstance(row, dict)]
+            interval_ms = 3_600_000 if interval == "1h" else (900_000 if interval == "15m" else 14_400_000)
+            contained: list[dict[str, Any]] = []
+            for row in resp.data:
+                if not isinstance(row, dict):
+                    continue
+                raw_t = row.get("t")
+                raw_T = row.get("T")
+                if raw_t is not None:
+                    try:
+                        open_ms = int(raw_t)
+                        close_ms = int(raw_T) if raw_T is not None else (open_ms + interval_ms)
+                    except (ValueError, TypeError):
+                        continue
+                    if open_ms < start_ms or close_ms > end_ms:
+                        continue
+                contained.append(row)
+            return contained
     except Exception:
         pass
     return []
@@ -663,10 +679,38 @@ async def resolve_open_opportunities(
     # Fetch ALL due locked setups oldest-due first (never truncated by a 200-row cap)
     due_rows = store.list_due_locked_opportunities(now=ref_now)
     if not due_rows:
+        if not dry_run:
+            import warnings
+
+            try:
+                all_commits, all_resolutions = ledger.list_opportunity_commits_and_resolutions()
+                for leg in compute_engine_leg_attribution(all_commits, all_resolutions):
+                    if leg.direction is None:
+                        continue
+                    store.upsert_engine_leg_policy(
+                        engine=leg.engine,
+                        direction=leg.direction,
+                        source="ledger",
+                        mode="SHADOW_ONLY" if leg.quarantined else "LIVE",
+                        resolved_n=leg.resolved_calls,
+                        avg_exec_return_pct=leg.avg_exec_return_pct,
+                        win_rate_pct=leg.exec_win_rate_pct,
+                        reason=(
+                            f"Auto-quarantined (ledger): avg_exec={leg.avg_exec_return_pct}% across n={leg.resolved_calls}"
+                            if leg.quarantined
+                            else f"Active (ledger): avg_exec={leg.avg_exec_return_pct}% across n={leg.resolved_calls}"
+                        ),
+                        updated_at_utc=ref_now,
+                    )
+            except Exception as exc:
+                warnings.warn(f"Engine-leg ledger policy sync failed: {type(exc).__name__}: {exc}", stacklevel=2)
         return []
 
-    # Load existing ledger resolutions upfront so commits are strictly idempotent across retries/crashes
+    # Load existing ledger commits & resolutions upfront (commits anchor immutable locked levels; resolutions enforce idempotency)
     existing_commits, existing_resolutions = ledger.list_opportunity_commits_and_resolutions()
+    existing_commit_by_id: dict[str, dict[str, Any]] = {
+        str(c["setup_id"]): c for c in existing_commits if "setup_id" in c
+    }
     existing_res_by_id: dict[str, dict[str, Any]] = {
         str(r["setup_id"]): r for r in existing_resolutions if "setup_id" in r
     }
@@ -755,11 +799,12 @@ async def resolve_open_opportunities(
         except (ValueError, InvalidOperation):
             continue
 
-        # 3. Path-dependent candle execution grading (stop/TP1/TP2 + taker fee + slippage + funding)
+        # 3. Path-dependent candle execution grading (prefer immutable OPPORTUNITY_COMMIT ledger levels!)
         sym = str(row["asset_symbol"]).strip().upper()
-        raw_metrics = row.get("metrics")
+        locked_commit = existing_commit_by_id.get(sid)
+        raw_metrics = (locked_commit.get("metrics") if isinstance(locked_commit, dict) else None) or row.get("metrics")
         metrics_map: dict[str, Any] = raw_metrics if isinstance(raw_metrics, dict) else {}
-        raw_inv = row.get("invalidation")
+        raw_inv = (locked_commit.get("invalidation") if isinstance(locked_commit, dict) else None) or row.get("invalidation")
         inv_obj: dict[str, Any] = raw_inv if isinstance(raw_inv, dict) else {}
         inv_cond = str(inv_obj.get("condition") or "")
         stop_str = parse_invalidation_price_decimal(inv_cond, reference_price_usd=entry_px)
@@ -771,47 +816,82 @@ async def resolve_open_opportunities(
         tp2_px = to_decimal(metrics_map.get("target_price_usd"), default=Decimal("0"))
         tp2_opt = tp2_px if tp2_px > Decimal("0") else None
         funding_8h = to_decimal(metrics_map.get("hl_funding_8h_bps"), default=Decimal("0"))
+        window_end_dt = min(ref_now, res_dt)
         horizon_hours = max(1, int((res_dt - created_dt).total_seconds() // 3600))
+        start_ms = int(created_dt.timestamp() * 1000)
+        end_ms = int(window_end_dt.timestamp() * 1000)
 
         candles: list[dict[str, Any]] = []
         if candles_overrides is not None and sym in candles_overrides:
             candles = candles_overrides[sym]
         elif price_overrides is None:
-            candles = await _fetch_hl_window_candles(sym, start_dt=created_dt, end_dt=min(ref_now, res_dt))
+            candles = await _fetch_hl_window_candles(sym, start_dt=created_dt, end_dt=window_end_dt)
 
-        exec_res = evaluate_candle_path_execution(
-            direction=str(row["direction"]),
-            entry_price_usd=entry_px,
-            candles=candles,
-            stop_price_usd=stop_px,
-            tp1_price_usd=tp1_opt,
-            tp2_price_usd=tp2_opt,
-            fallback_exit_price_usd=exit_px,
-            funding_8h_bps=funding_8h,
-            horizon_hours=horizon_hours,
-        )
-        total_fee_bps = DEFAULT_ROUNDTRIP_TAKER_FEE_BPS + DEFAULT_ROUNDTRIP_SLIPPAGE_BPS
+        exec_return_val: Decimal | None = None
+        exec_outcome_val: int | None = None
+        exit_reason_val: str = "UNVERIFIED_NO_CANDLES"
+        total_fee_bps_val: Decimal | None = None
+        funding_pct_val: Decimal | None = None
+        if candles:
+            try:
+                exec_res = evaluate_candle_path_execution(
+                    direction=str(row["direction"]),
+                    entry_price_usd=entry_px,
+                    candles=candles,
+                    stop_price_usd=stop_px,
+                    tp1_price_usd=tp1_opt,
+                    tp2_price_usd=tp2_opt,
+                    fallback_exit_price_usd=exit_px,
+                    funding_8h_bps=funding_8h,
+                    horizon_hours=horizon_hours,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                )
+                exec_return_val = exec_res.net_exec_return_pct
+                exec_outcome_val = exec_res.exec_outcome
+                exit_reason_val = exec_res.exit_reason
+                total_fee_bps_val = DEFAULT_ROUNDTRIP_TAKER_FEE_BPS + DEFAULT_ROUNDTRIP_SLIPPAGE_BPS
+                funding_pct_val = exec_res.funding_pnl_pct
+            except (ValueError, InvalidOperation):
+                exit_reason_val = "UNVERIFIED_EXEC_ERROR"
 
-        payload = json.dumps(
-            {
-                "setup_id": sid,
-                "asset_symbol": row["asset_symbol"],
-                "entry_price_usd": str(entry_px),
-                "exit_price_usd": str(exit_px),
-                "btc_entry_price_usd": str(btc_entry),
-                "btc_exit_price_usd": str(btc_exit),
-                "raw_return_pct": str(raw_ret),
-                "excess_vs_btc_pct": str(excess_ret),
-                "outcome": outcome,
-                "exec_return_pct": str(exec_res.net_exec_return_pct),
-                "exec_outcome": exec_res.exec_outcome,
-                "exit_reason": exec_res.exit_reason,
-                "fee_bps": str(total_fee_bps),
-                "funding_pct": str(exec_res.funding_pnl_pct),
-            },
-            sort_keys=True,
-        ).encode("utf-8")
+        payload_doc: dict[str, Any] = {
+            "setup_id": sid,
+            "asset_symbol": row["asset_symbol"],
+            "entry_price_usd": str(entry_px),
+            "exit_price_usd": str(exit_px),
+            "btc_entry_price_usd": str(btc_entry),
+            "btc_exit_price_usd": str(btc_exit),
+            "raw_return_pct": str(raw_ret),
+            "excess_vs_btc_pct": str(excess_ret),
+            "outcome": outcome,
+            "exit_reason": exit_reason_val,
+        }
+        if exec_return_val is not None:
+            payload_doc["exec_return_pct"] = str(exec_return_val)
+        if exec_outcome_val is not None:
+            payload_doc["exec_outcome"] = exec_outcome_val
+        if total_fee_bps_val is not None:
+            payload_doc["fee_bps"] = str(total_fee_bps_val)
+        if funding_pct_val is not None:
+            payload_doc["funding_pct"] = str(funding_pct_val)
+        payload = json.dumps(payload_doc, sort_keys=True).encode("utf-8")
         rid, psha = EvidenceReceipt.make_receipt_id(payload, "resolver.py:opportunity", now_iso)
+        rcpt_metrics: dict[str, str] = {
+            "entry_price_usd": str(entry_px),
+            "exit_price_usd": str(exit_px),
+            "btc_entry_price_usd": str(btc_entry),
+            "btc_exit_price_usd": str(btc_exit),
+            "raw_return_pct": str(raw_ret),
+            "excess_vs_btc_pct": str(excess_ret),
+            "exit_reason": exit_reason_val,
+        }
+        if exec_return_val is not None:
+            rcpt_metrics["exec_return_pct"] = str(exec_return_val)
+        if total_fee_bps_val is not None:
+            rcpt_metrics["fee_bps"] = str(total_fee_bps_val)
+        if funding_pct_val is not None:
+            rcpt_metrics["funding_pct"] = str(funding_pct_val)
         rcpt = EvidenceReceipt(
             receipt_id=rid,
             canonical_asset=_fallback_asset(str(row.get("protocol_slug") or row["asset_symbol"]).lower(), chain_id="perp:hyperliquid"),
@@ -821,18 +901,7 @@ async def resolve_open_opportunities(
             block_or_bar_ts=now_iso,
             status=EvidenceStatus.VERIFIED,
             raw_payload_sha256=psha,
-            extracted_metrics={
-                "entry_price_usd": str(entry_px),
-                "exit_price_usd": str(exit_px),
-                "btc_entry_price_usd": str(btc_entry),
-                "btc_exit_price_usd": str(btc_exit),
-                "raw_return_pct": str(raw_ret),
-                "excess_vs_btc_pct": str(excess_ret),
-                "exec_return_pct": str(exec_res.net_exec_return_pct),
-                "exit_reason": exec_res.exit_reason,
-                "fee_bps": str(total_fee_bps),
-                "funding_pct": str(exec_res.funding_pnl_pct),
-            },
+            extracted_metrics=rcpt_metrics,
         )
         if not dry_run:
             store.upsert_receipt(rcpt)
@@ -850,11 +919,11 @@ async def resolve_open_opportunities(
                 excess_vs_btc_pct=str(excess_ret),
                 outcome=outcome,
                 evidence_receipt_id=rid,
-                exec_return_pct=str(exec_res.net_exec_return_pct),
-                exec_outcome=exec_res.exec_outcome,
-                exit_reason=exec_res.exit_reason,
-                fee_bps=str(total_fee_bps),
-                funding_pct=str(exec_res.funding_pnl_pct),
+                exec_return_pct=str(exec_return_val) if exec_return_val is not None else None,
+                exec_outcome=exec_outcome_val,
+                exit_reason=exit_reason_val,
+                fee_bps=str(total_fee_bps_val) if total_fee_bps_val is not None else None,
+                funding_pct=str(funding_pct_val) if funding_pct_val is not None else None,
             )
             store.mark_opportunity_resolved(
                 setup_id=sid,
@@ -865,11 +934,11 @@ async def resolve_open_opportunities(
                 excess_vs_btc_pct=excess_ret,
                 outcome=outcome,
                 resolution_receipt_id=rid,
-                exec_return_pct=exec_res.net_exec_return_pct,
-                exec_outcome=exec_res.exec_outcome,
-                exit_reason=exec_res.exit_reason,
-                fee_bps=total_fee_bps,
-                funding_pct=exec_res.funding_pnl_pct,
+                exec_return_pct=exec_return_val,
+                exec_outcome=exec_outcome_val,
+                exit_reason=exit_reason_val,
+                fee_bps=total_fee_bps_val,
+                funding_pct=funding_pct_val,
             )
         graded.append(
             {
@@ -880,15 +949,17 @@ async def resolve_open_opportunities(
                 "raw_return_pct": str(raw_ret),
                 "excess_vs_btc_pct": str(excess_ret),
                 "outcome": outcome,
-                "exec_return_pct": str(exec_res.net_exec_return_pct),
-                "exec_outcome": exec_res.exec_outcome,
-                "exit_reason": exec_res.exit_reason,
+                "exec_return_pct": str(exec_return_val) if exec_return_val is not None else None,
+                "exec_outcome": exec_outcome_val,
+                "exit_reason": exit_reason_val,
                 "receipt_id": rid,
             }
         )
 
-    # 4. Sync empirical engine-leg quarantine policies after grading so bleeding legs flip SHADOW_ONLY
-    if graded and not dry_run:
+    # 4. Always reconcile empirical ledger engine-leg quarantine policies on non-dry runs (survives retries/recoveries)
+    if not dry_run:
+        import warnings
+
         try:
             all_commits, all_resolutions = ledger.list_opportunity_commits_and_resolutions()
             for leg in compute_engine_leg_attribution(all_commits, all_resolutions):
@@ -897,17 +968,18 @@ async def resolve_open_opportunities(
                 store.upsert_engine_leg_policy(
                     engine=leg.engine,
                     direction=leg.direction,
+                    source="ledger",
                     mode="SHADOW_ONLY" if leg.quarantined else "LIVE",
                     resolved_n=leg.resolved_calls,
                     avg_exec_return_pct=leg.avg_exec_return_pct,
                     win_rate_pct=leg.exec_win_rate_pct,
                     reason=(
-                        f"Auto-quarantined: avg_exec={leg.avg_exec_return_pct}% across n={leg.resolved_calls}"
+                        f"Auto-quarantined (ledger): avg_exec={leg.avg_exec_return_pct}% across n={leg.resolved_calls}"
                         if leg.quarantined
-                        else f"Active: avg_exec={leg.avg_exec_return_pct}% across n={leg.resolved_calls}"
+                        else f"Active (ledger): avg_exec={leg.avg_exec_return_pct}% across n={leg.resolved_calls}"
                     ),
                     updated_at_utc=ref_now,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(f"Engine-leg ledger policy sync failed: {type(exc).__name__}: {exc}", stacklevel=2)
     return graded

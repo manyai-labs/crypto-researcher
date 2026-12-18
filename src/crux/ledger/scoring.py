@@ -139,6 +139,8 @@ def evaluate_candle_path_execution(
     fee_bps_roundtrip: Decimal = DEFAULT_ROUNDTRIP_TAKER_FEE_BPS,
     slippage_bps_roundtrip: Decimal = DEFAULT_ROUNDTRIP_SLIPPAGE_BPS,
     horizon_hours: int = 72,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
 ) -> ExecutionPathResult:
     """Walk chronological OHLCV bars conservatively to compute execution-realistic net return.
 
@@ -195,22 +197,49 @@ def evaluate_candle_path_execution(
             )
             tp2 = _valid_tp(cand_tp2)
 
+    # Enforce TP1 strictly closer to entry than TP2 (discard misordered/equal TP1 so partial never sits beyond TP2)
+    if tp1 is not None and tp2 is not None:
+        if (not is_short and tp1 >= tp2) or (is_short and tp1 <= tp2):
+            tp1 = None
+
     tp1_hit = False
     locked_half_ret = Decimal("0")
     exit_px = fallback_exit_price_usd if (fallback_exit_price_usd and fallback_exit_price_usd > Decimal("0")) else entry_price_usd
     exit_reason = "HORIZON_EXPIRED"
-    bars_held = 0
+    full_bars = 0
+    half_bars = 0
 
     for bar in candles:
+        if not isinstance(bar, dict):
+            continue
+        # Enforce wholly contained setup window [start_ms, end_ms] whenever bars carry timestamps
+        if start_ms is not None or end_ms is not None:
+            raw_t = bar.get("t")
+            raw_T = bar.get("T")
+            if raw_t is not None:
+                try:
+                    bar_open_ms = int(raw_t)
+                    bar_close_ms = int(raw_T) if raw_T is not None else bar_open_ms
+                except (ValueError, TypeError):
+                    continue
+                if start_ms is not None and bar_open_ms < start_ms:
+                    continue
+                if end_ms is not None and bar_close_ms > end_ms:
+                    continue
         try:
             hi = Decimal(str(bar.get("h")))
             lo = Decimal(str(bar.get("l")))
             cl = Decimal(str(bar.get("c")))
         except Exception:
             continue
+        if not (hi.is_finite() and lo.is_finite() and cl.is_finite()):
+            continue
         if hi <= Decimal("0") or lo <= Decimal("0") or cl <= Decimal("0"):
             continue
-        bars_held += 1
+        if tp1_hit:
+            half_bars += 1
+        else:
+            full_bars += 1
         exit_px = cl
 
         # 1. Check stop FIRST (conservative intra-bar tie-breaker)
@@ -259,9 +288,13 @@ def evaluate_candle_path_execution(
         Decimal("0.01"), rounding=ROUND_HALF_EVEN
     )
 
-    # Funding PnL across holding duration: positive funding_8h_bps means LONGS pay SHORTS
-    held_hours = Decimal(bars_held) if bars_held > 0 else Decimal(max(1, horizon_hours))
-    funding_intervals = held_hours / Decimal("8")
+    # Funding PnL across holding duration weighted by open notional (100% before TP1, 50% after TP1)
+    effective_hours = (
+        (Decimal(full_bars) + (Decimal(half_bars) * Decimal("0.5")))
+        if (full_bars + half_bars) > 0
+        else Decimal(max(1, horizon_hours))
+    )
+    funding_intervals = effective_hours / Decimal("8")
     raw_funding_pct = (funding_8h_bps / Decimal("100")) * funding_intervals
     funding_pnl_pct = (raw_funding_pct if is_short else (-raw_funding_pct)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_EVEN
@@ -309,6 +342,47 @@ def compute_opportunity_return_metrics(
     excess_q = excess_pct.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
     outcome = 1 if (raw_q > Decimal("0") and excess_q > Decimal("0")) else 0
     return raw_q, excess_q, outcome
+
+
+def _compute_execution_summary(
+    resolved_list: list[dict[str, Any]],
+) -> tuple[int, Decimal | None, Decimal | None, Decimal | None]:
+    """Compute execution-graded `(exec_n, exec_win_rate_pct, avg_exec_return_pct, profit_factor)` strictly over path-graded rows.
+
+    Legacy spot-only resolutions (`exec_return_pct is None`) are excluded from `exec_n` so they never
+    trigger execution-based `SHADOW_ONLY` quarantine.
+    """
+    exec_rets: list[Decimal] = []
+    exec_wins = 0
+    gross_wins = Decimal("0")
+    gross_losses = Decimal("0")
+    for r in resolved_list:
+        if r.get("exec_return_pct") is None:
+            continue
+        er = Decimal(str(r["exec_return_pct"]))
+        eo = int(r["exec_outcome"]) if r.get("exec_outcome") is not None else (1 if er > Decimal("0") else 0)
+        exec_rets.append(er)
+        if eo == 1:
+            exec_wins += 1
+        if er > Decimal("0"):
+            gross_wins += er
+        elif er < Decimal("0"):
+            gross_losses += abs(er)
+    exec_n = len(exec_rets)
+    if exec_n == 0:
+        return 0, None, None, None
+    exec_wr = ((Decimal(exec_wins) / Decimal(exec_n)) * Decimal("100")).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_EVEN
+    )
+    avg_exec = (sum(exec_rets, Decimal("0")) / Decimal(exec_n)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_EVEN
+    )
+    pf: Decimal | None = None
+    if gross_losses > Decimal("0"):
+        pf = (gross_wins / gross_losses).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    elif gross_wins > Decimal("0"):
+        pf = Decimal("9.99")
+    return exec_n, exec_wr, avg_exec, pf
 
 
 def compute_engine_attribution(
@@ -381,36 +455,14 @@ def compute_engine_attribution(
             sum((Decimal(str(r["raw_return_pct"])) for r in resolved_list), Decimal("0")) / Decimal(n_res)
         ).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
 
-        # Execution-realistic metrics (uses exec_return_pct/exec_outcome when present, falling back cleanly to raw)
-        exec_rets: list[Decimal] = []
-        exec_wins = 0
-        gross_wins = Decimal("0")
-        gross_losses = Decimal("0")
-        for r in resolved_list:
-            er = Decimal(str(r["exec_return_pct"])) if r.get("exec_return_pct") is not None else Decimal(str(r["raw_return_pct"]))
-            eo = int(r["exec_outcome"]) if r.get("exec_outcome") is not None else (1 if er > Decimal("0") else 0)
-            exec_rets.append(er)
-            if eo == 1:
-                exec_wins += 1
-            if er > Decimal("0"):
-                gross_wins += er
-            elif er < Decimal("0"):
-                gross_losses += abs(er)
-        exec_wr = ((Decimal(exec_wins) / Decimal(n_res)) * Decimal("100")).quantize(
-            Decimal("0.1"), rounding=ROUND_HALF_EVEN
-        )
-        avg_exec = (sum(exec_rets, Decimal("0")) / Decimal(n_res)).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_EVEN
-        )
-        pf: Decimal | None = None
-        if gross_losses > Decimal("0"):
-            pf = (gross_wins / gross_losses).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        elif gross_wins > Decimal("0"):
-            pf = Decimal("9.99")
-
-        quarantined = (n_res >= 8 and avg_exec < Decimal("0") and exec_wr < Decimal("45.0")) or (
-            n_res >= prune_min_resolved and avg_excess < Decimal("0")
-        )
+        exec_n, exec_wr, avg_exec, pf = _compute_execution_summary(resolved_list)
+        quarantined = (
+            exec_n >= 8
+            and avg_exec is not None
+            and avg_exec < Decimal("0")
+            and exec_wr is not None
+            and exec_wr < Decimal("45.0")
+        ) or (n_res >= prune_min_resolved and avg_excess < Decimal("0"))
         if n_res >= prune_min_resolved and avg_excess < Decimal("0"):
             status = "PROBATION / PRUNE"
         elif quarantined:
@@ -502,28 +554,8 @@ def compute_engine_leg_attribution(
         avg_raw = (
             sum((Decimal(str(r["raw_return_pct"])) for r in resolved_list), Decimal("0")) / Decimal(n_res)
         ).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        exec_rets: list[Decimal] = []
-        exec_wins = 0
-        gross_wins = Decimal("0")
-        gross_losses = Decimal("0")
-        for r in resolved_list:
-            er = Decimal(str(r["exec_return_pct"])) if r.get("exec_return_pct") is not None else Decimal(str(r["raw_return_pct"]))
-            eo = int(r["exec_outcome"]) if r.get("exec_outcome") is not None else (1 if er > Decimal("0") else 0)
-            exec_rets.append(er)
-            if eo == 1:
-                exec_wins += 1
-            if er > Decimal("0"):
-                gross_wins += er
-            elif er < Decimal("0"):
-                gross_losses += abs(er)
-        exec_wr = ((Decimal(exec_wins) / Decimal(n_res)) * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
-        avg_exec = (sum(exec_rets, Decimal("0")) / Decimal(n_res)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        pf: Decimal | None = None
-        if gross_losses > Decimal("0"):
-            pf = (gross_wins / gross_losses).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        elif gross_wins > Decimal("0"):
-            pf = Decimal("9.99")
-        quarantined = n_res >= quarantine_min_resolved and avg_exec < Decimal("0")
+        exec_n, exec_wr, avg_exec, pf = _compute_execution_summary(resolved_list)
+        quarantined = exec_n >= quarantine_min_resolved and avg_exec is not None and avg_exec < Decimal("0")
         status = "SHADOW_ONLY" if quarantined else ("ACTIVE" if n_res >= 5 else "CALIBRATING")
         rows.append(
             EngineAttributionRow(
