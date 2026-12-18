@@ -40,6 +40,7 @@ TABLES_AND_PKS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("market_feature_snapshots", ("snapshot_id",)),
     ("engine_leg_policy", ("engine", "direction", "source")),
     ("live_mark_prices", ("symbol",)),
+    ("wallet_links", ("wallet_id",)),
 )
 
 

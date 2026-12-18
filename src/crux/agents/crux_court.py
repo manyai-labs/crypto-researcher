@@ -21,6 +21,11 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from ..gates.citation_linter import LintResult, lint_markdown_output
+from ..gates.structured_citations import (
+    build_receipt_metric_catalog,
+    parse_and_render_structured_bench,
+    parse_and_render_structured_judge,
+)
 from ..ledger.forecast_builder import build_forecast_contract
 from ..llm import chat_completion, estimate_llm_cost_usd, load_local_env
 from ..ratchet.simulator import StressScenarioResult, run_mechanism_stress_simulation
@@ -37,30 +42,31 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 _BLUE_SYSTEM = """You are the BLIND BLUE BENCH (Upside Mechanism Analyst) in Crux's adversarial research court.
 You have ZERO visibility into the Red Bench. Build the strongest objective, receipt-backed case for why this protocol's fundamentals, demand, or mechanism design can succeed.
-STRICT GATE D1 RULES:
-1. Neutral, impersonal analytical tone — ZERO buy/long/position-sizing directives.
-2. EVERY line with any dollar amount ($...), percentage (...%), or bps (... bps) MUST carry the exact `[E-xxxxxxxxxxxx]` citation and copy the receipt's exact stored number verbatim.
-3. Any reference to an UNVERIFIED receipt MUST include `[UNVERIFIED]`.
-4. Under 180 words. No preamble, no code fences. Use heading: `### Blue Bench (Receipt-Backed Upside Case)`."""
+STRICT STRUCTURED-CITATION GATE D1 RULES:
+1. Return ONLY valid JSON matching:
+{"claims": [{"claim": "<analytical mechanism WITHOUT raw $, %, or bps numbers>", "citations": [{"receipt_id": "E-xxxxxxxxxxxx", "metric_key": "<exact key from receipt>", "label": "<short label>"}]}]}
+2. Emit 2 to 4 concise claims in neutral, impersonal analytical tone — ZERO buy/long/position-sizing directives.
+3. NEVER invent receipt_ids or metric_keys; cite ONLY exact `receipt_id` and `metric_key` pairs present in FROZEN EVIDENCE RECEIPTS so deterministic code injects exact verified numbers with 0% drift."""
 
 _RED_SYSTEM = """You are the BLIND RED BENCH (Forensic Skeptic / Short-Seller Analyst) in Crux's adversarial research court.
 You have ZERO visibility into the Blue Bench. Build the sharpest objective, receipt-backed case exposing structural risks: proxy/admin/mint control planes, TVL double-counting, thin exit liquidity, governance/code weaknesses, or unverified claims.
-STRICT GATE D1 RULES:
-1. Neutral, impersonal analytical tone — ZERO sell/short/position-sizing directives.
-2. EVERY line with any dollar amount ($...), percentage (...%), or bps (... bps) MUST carry the exact `[E-xxxxxxxxxxxx]` citation and copy the receipt's exact stored number verbatim.
-3. Any reference to an UNVERIFIED receipt MUST include `[UNVERIFIED]`.
-4. Under 180 words. No preamble, no code fences. Use heading: `### Red Bench (Receipt-Backed Forensic Skeptic Case)`."""
+STRICT STRUCTURED-CITATION GATE D1 RULES:
+1. Return ONLY valid JSON matching:
+{"claims": [{"claim": "<forensic risk mechanism WITHOUT raw $, %, or bps numbers>", "citations": [{"receipt_id": "E-xxxxxxxxxxxx", "metric_key": "<exact key from receipt>", "label": "<short label>"}]}]}
+2. Emit 2 to 4 concise claims in neutral, impersonal analytical tone — ZERO sell/short/position-sizing directives.
+3. NEVER invent receipt_ids or metric_keys; cite ONLY exact `receipt_id` and `metric_key` pairs present in FROZEN EVIDENCE RECEIPTS so deterministic code injects exact verified numbers with 0% drift."""
 
 _JUDGE_SYSTEM = """You are the CROSS-MODEL EVIDENCE-GATED JUDGE adjudicating Crux's Blind Blue vs. Red Court under FinCom Disagree-or-Commit rules.
-RULES (ENFORCED BY NON-LLM GATE D2):
-1. Do NOT force polite false consensus. Explicitly separate Consensus Verified Facts from Unresolved Empirical Cruxes where Blue and Red materially disagree.
-2. Neutral, impersonal research ONLY — ZERO buy/sell/long/short/sizing advice.
-3. EVERY line containing ANY dollar figure ($...), percentage (...%), or bps (... bps) MUST include the exact `[E-xxxxxxxxxxxx]` tag and match the stored receipt number verbatim (do NOT compute new rounded percentages in prose).
-4. Any mention of an UNVERIFIED receipt MUST include `[UNVERIFIED]`.
-5. Output ONLY clean Markdown (under 240 words, no preamble, no code fences) with these exact three headings:
-### Consensus Verified Facts
-### Unresolved Empirical Cruxes (Disagree-or-Commit)
-### Falsifiable 30-Day Resolution Watch"""
+STRICT STRUCTURED-CITATION GATE D2 RULES:
+1. Return ONLY valid JSON matching:
+{
+  "consensus_facts": [{"claim": "<verified fact WITHOUT raw $, %, or bps numbers>", "citations": [{"receipt_id": "E-xxxxxxxxxxxx", "metric_key": "<exact key>", "label": "<label>"}]}],
+  "unresolved_cruxes": [{"claim": "<material Blue vs Red disagreement>", "citations": []}],
+  "falsifiable_watch": [{"claim": "<observable 30-day trigger>", "citations": []}]
+}
+2. Do NOT force polite false consensus. Explicitly separate Consensus Verified Facts from Unresolved Empirical Cruxes where Blue and Red materially disagree.
+3. Neutral, impersonal research ONLY — ZERO buy/sell/long/short/sizing advice.
+4. NEVER invent receipt_ids or metric_keys; cite ONLY exact `(receipt_id, metric_key)` pairs from FROZEN EVIDENCE RECEIPTS."""
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,7 @@ def _format_frozen_bundle(
     return (
         f"Mandate: {masked.neutral_research_question}\n"
         f"Protocol: {entry.name} ({entry.slug}, {entry.chain_id} / {entry.token_address})\n\n"
+        f"AVAILABLE RECEIPT METRIC CATALOG (use exact receipt_id + metric_key):\n{build_receipt_metric_catalog(receipts)}\n\n"
         f"FROZEN EVIDENCE RECEIPTS:\n{json.dumps(rcpts, indent=2)}\n\n"
         f"DETERMINISTIC DISCREPANCIES:\n{json.dumps(discs, indent=2)}\n\n"
         f"QUARANTINED NARRATIVE CLAIMS (UNTRUSTED):\n{json.dumps(narrs, indent=2)}\n"
@@ -195,6 +202,12 @@ async def _run_blind_bench(
     cleaned = ""
     lint = LintResult(passed=False)
 
+    bench_heading = (
+        "Blue Bench (Receipt-Backed Upside Case)"
+        if role == "blue"
+        else "Red Bench (Receipt-Backed Forensic Skeptic Case)"
+    )
+
     for _attempt in (1, 2):
         resp = await chat_completion(
             system_prompt=system_prompt,
@@ -208,9 +221,28 @@ async def _run_blind_bench(
         total_in += resp.prompt_tokens
         total_out += resp.completion_tokens
         used_model = resp.model
+
+        # 1. Preferred structured-citation JSON path (zero numeric drift)
+        structured_md, structured_lint = parse_and_render_structured_bench(
+            resp.content,
+            heading=bench_heading,
+            receipt_store=receipt_map,
+        )
+        if structured_md and structured_lint.passed:
+            return BenchOutput(
+                role=role,
+                model=used_model,
+                admitted_markdown=structured_md,
+                passed_gate_d1=True,
+                dropped_lines=0,
+                prompt_tokens=total_in,
+                completion_tokens=total_out,
+            )
+
+        # 2. Backward-compatible markdown fallback (still strictly gated by Gate D1)
         cleaned = _strip_think(resp.content)
         lint = lint_markdown_output(cleaned, receipt_map)
-        if lint.passed and cleaned:
+        if lint.passed and cleaned and not cleaned.lstrip().startswith("{"):
             return BenchOutput(
                 role=role,
                 model=used_model,
@@ -220,16 +252,19 @@ async def _run_blind_bench(
                 prompt_tokens=total_in,
                 completion_tokens=total_out,
             )
-        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in lint.violations)
+        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in (structured_lint.violations or lint.violations))
         prompt = (
             f"{evidence_prompt}\n\n"
-            f"YOUR BRIEF FAILED GATE D1 LINTER:\n{errs}\n"
-            "Rewrite fixing EVERY violation above by copying exact receipt numbers with `[E-xxxxxxxxxxxx]` on the same line."
+            f"YOUR BRIEF FAILED STRUCTURED GATE D1 LINTER:\n{errs or '- Invalid JSON or unknown receipt_id/metric_key'}\n"
+            "Return valid JSON referencing ONLY exact `receipt_id` and `metric_key` pairs from AVAILABLE RECEIPT METRIC CATALOG, with NO raw $, %, or bps numbers in `claim`."
         )
 
-    admitted, dropped = _hard_drop_violating_lines(cleaned, lint)
+    if cleaned.lstrip().startswith("{"):
+        admitted, dropped = "", len(cleaned.splitlines())
+    else:
+        admitted, dropped = _hard_drop_violating_lines(cleaned, lint)
     if not admitted:
-        admitted = f"### {role.title()} Bench\n- [UNVERIFIED] All lines dropped by Gate D1 due to citation/numeric drift."
+        admitted = f"### {bench_heading}\n- [UNVERIFIED] All lines dropped by Gate D1 due to citation/numeric drift or malformed structured JSON."
     return BenchOutput(
         role=role,
         model=used_model,
@@ -328,18 +363,28 @@ async def run_crux_court(
         j_in += j_resp.prompt_tokens
         j_out += j_resp.completion_tokens
         j_used = j_resp.model
+
+        structured_verdict, structured_lint = parse_and_render_structured_judge(
+            j_resp.content,
+            receipt_store=receipt_map,
+        )
+        if structured_verdict and structured_lint.passed:
+            verdict_md = structured_verdict
+            j_lint = structured_lint
+            break
+
         verdict_md = _strip_think(j_resp.content)
         j_lint = lint_markdown_output(verdict_md, receipt_map)
-        if j_lint.passed and verdict_md:
+        if j_lint.passed and verdict_md and not verdict_md.lstrip().startswith("{"):
             break
-        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in j_lint.violations)
+        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in (structured_lint.violations or j_lint.violations))
         j_prompt = (
             f"{base_judge_prompt}\n\n"
-            f"YOUR VERDICT FAILED GATE D2:\n{errs}\n"
-            "Rewrite fixing every citation/number violation above using exact receipt values and `[E-xxxxxxxxxxxx]` tags."
+            f"YOUR VERDICT FAILED STRUCTURED GATE D2:\n{errs or '- Invalid JSON or unknown receipt_id/metric_key'}\n"
+            "Return valid JSON referencing ONLY exact `receipt_id` and `metric_key` pairs from AVAILABLE RECEIPT METRIC CATALOG, with NO raw $, %, or bps numbers in `claim`."
         )
 
-    passed_d2 = bool(j_lint.passed and verdict_md)
+    passed_d2 = bool(j_lint.passed and verdict_md and not verdict_md.lstrip().startswith("{"))
     if not passed_d2:
         fallback_ids = ", ".join(f"[{r.receipt_id}]" for r in receipts[:3])
         verdict_md = (

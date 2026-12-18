@@ -10,6 +10,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import threading
@@ -280,6 +281,19 @@ POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
         PRIMARY KEY (ts_utc, symbol)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS wallet_links (
+        wallet_id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        chain_type TEXT NOT NULL,
+        address TEXT NOT NULL,
+        created_at_utc TEXT NOT NULL,
+        last_synced_utc TEXT,
+        last_snapshot_json TEXT,
+        UNIQUE(chain_type, address)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wallet_links_chain ON wallet_links(chain_type, created_at_utc DESC)",
     "CREATE INDEX IF NOT EXISTS idx_live_ticks_sym_ts ON live_price_ticks(symbol, ts_utc DESC)",
 )
 
@@ -1978,6 +1992,99 @@ class PostgresStore:
             "fee_bps": row.get("fee_bps"),
             "funding_pct": row.get("funding_pct"),
             "btc_regime": row.get("btc_regime"),
+        }
+
+    # --- Read-Only Multi-Chain Wallet Links (CRUX-36) ---
+    def upsert_wallet_link(
+        self,
+        *,
+        label: str,
+        chain_type: str,
+        address: str,
+        created_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        norm_chain = chain_type.strip().lower()
+        if norm_chain not in {"hyperliquid", "evm", "solana"}:
+            raise ValueError(f"Unsupported chain_type: {chain_type!r}")
+        clean_addr = address.strip()
+        clean_label = (label.strip() or f"{norm_chain.title()} Wallet")[:80]
+        wid = "WLT-" + hashlib.sha256(f"{norm_chain}:{clean_addr}".encode("utf-8")).hexdigest()[:12]
+        ts = (created_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        with self._pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO wallet_links (wallet_id, label, chain_type, address, created_at_utc)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT(chain_type, address) DO UPDATE SET
+                    label = EXCLUDED.label
+                """,
+                (wid, clean_label, norm_chain, clean_addr, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM wallet_links WHERE chain_type = %s AND address = %s",
+                (norm_chain, clean_addr),
+            ).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._row_to_wallet_dict(row)
+
+    def list_wallet_links(self) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM wallet_links ORDER BY created_at_utc ASC, wallet_id ASC"
+            ).fetchall()
+        return [self._row_to_wallet_dict(r) for r in rows]
+
+    def get_wallet_link(self, wallet_id: str) -> dict[str, Any] | None:
+        with self._pool.connection() as conn:
+            row = conn.execute("SELECT * FROM wallet_links WHERE wallet_id = %s", (wallet_id,)).fetchone()
+        return self._row_to_wallet_dict(row) if row is not None else None
+
+    def update_wallet_snapshot(
+        self,
+        wallet_id: str,
+        snapshot: dict[str, Any],
+        *,
+        synced_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = (synced_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        payload = json.dumps(snapshot, sort_keys=True)
+        with self._pool.connection() as conn:
+            cur = conn.execute(
+                "UPDATE wallet_links SET last_synced_utc = %s, last_snapshot_json = %s WHERE wallet_id = %s",
+                (ts, payload, wallet_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise KeyError(f"Wallet '{wallet_id}' not found")
+            row = conn.execute("SELECT * FROM wallet_links WHERE wallet_id = %s", (wallet_id,)).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._row_to_wallet_dict(row)
+
+    def delete_wallet_link(self, wallet_id: str) -> bool:
+        with self._pool.connection() as conn:
+            cur = conn.execute("DELETE FROM wallet_links WHERE wallet_id = %s", (wallet_id,))
+            conn.commit()
+        return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_wallet_dict(row: dict[str, Any]) -> dict[str, Any]:
+        snap: dict[str, Any] | None = None
+        if row.get("last_snapshot_json"):
+            try:
+                parsed = json.loads(row["last_snapshot_json"])
+                snap = parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                snap = None
+        return {
+            "wallet_id": str(row["wallet_id"]),
+            "label": str(row["label"]),
+            "chain_type": str(row["chain_type"]),
+            "address": str(row["address"]),
+            "created_at_utc": str(row["created_at_utc"]),
+            "last_synced_utc": row.get("last_synced_utc"),
+            "snapshot": snap,
         }
 
     @staticmethod

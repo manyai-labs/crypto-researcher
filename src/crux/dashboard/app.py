@@ -39,6 +39,7 @@ from .context import (
 )
 from .routes import (
     build_auth_router,
+    build_backtest_router,
     build_journal_router,
     build_opportunities_router,
     build_portfolio_router,
@@ -124,6 +125,7 @@ def create_dashboard_app(
     app.include_router(build_portfolio_router(ctx))
     app.include_router(build_opportunities_router(ctx))
     app.include_router(build_journal_router(ctx))
+    app.include_router(build_backtest_router(ctx))
     app.include_router(build_system_router(ctx))
     app.include_router(build_ws_router(ctx))
 
@@ -137,9 +139,14 @@ def create_dashboard_app(
             return await call_next(request)
         if path == "/api/public/showcase" and method in {"GET", "HEAD", "OPTIONS"}:
             return await call_next(request)
-        is_private_journal = path == "/api/journal" or path.startswith("/api/journal/")
+        is_private_data = (
+            path == "/api/journal"
+            or path.startswith("/api/journal/")
+            or path == "/api/wallets"
+            or path.startswith("/api/wallets/")
+        )
         is_mutating = method not in {"GET", "HEAD", "OPTIONS"}
-        if is_readonly and (is_mutating or is_private_journal):
+        if is_readonly and (is_mutating or is_private_data):
             admin_token = os.getenv("CRUX_ADMIN_TOKEN", "").strip()
             auth_header = request.headers.get("authorization", "").strip()
             expected = f"Bearer {admin_token}"

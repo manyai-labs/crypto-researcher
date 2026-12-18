@@ -1,9 +1,10 @@
-"""Fast 1-Pass Blind Bear Adversarial Counter-Thesis (Gate D2 Enforced, ~$0.002/card).
+"""Fast 1-Pass Blind Bear Adversarial Counter-Thesis (Structured-Citation Gate D2, CRUX-34).
 
 Runs on `Score >= 70` setups to answer one question sharply:
 "How do you lose money on this exact setup?"
-Explicitly bans lazy macro boilerplate ("crypto is volatile", "DYOR", "market conditions")
-and runs Universal Gate D2 (`lint_markdown_output`) fail-closed before accepting LLM output.
+Uses Structured-Citation JSON (`StructuredBearOutput`) so the LLM selects `(receipt_id, metric_key)`
+references and Python injects exact verified Decimal metrics with 0.000% drift under Gate D2,
+banning lazy macro boilerplate ("crypto is volatile", "DYOR", "market conditions").
 """
 
 from __future__ import annotations
@@ -13,6 +14,11 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from ..gates.citation_linter import lint_markdown_output
+from ..gates.structured_citations import (
+    build_receipt_metric_catalog,
+    parse_and_render_structured_bear,
+    strip_llm_wrappers,
+)
 from ..llm import BudgetExceededError, chat_completion
 from ..schemas.opportunity import LinkageStatus, OpportunitySetup, SetupDirection
 from ..schemas.receipts import EvidenceReceipt
@@ -69,25 +75,28 @@ async def run_blind_bear_check(
     receipt_store: dict[str, EvidenceReceipt],
     use_llm: bool = True,
 ) -> tuple[str, bool]:
-    """Run 1-pass Blind Bear counter-thesis under Universal Gate D2 with deterministic fallback.
+    """Run 1-pass Structured-Citation Blind Bear counter-thesis under Universal Gate D2.
 
     Returns `(bear_risk_text, passed_gate_d2)`.
     """
     deterministic = build_deterministic_bear_risk(setup)
+    now = datetime.now(timezone.utc)
     if not use_llm:
-        lint = lint_markdown_output(deterministic, receipt_store, now=datetime.now(timezone.utc))
+        lint = lint_markdown_output(deterministic, receipt_store, now=now)
         return deterministic, lint.passed
 
-    rid_list = ", ".join(f"[{r}]" for r in setup.receipt_ids)
-    metrics_lines = "\n".join(f"- {k}: {v}" for k, v in sorted(setup.metrics.items())[:12])
+    linked_receipts = [receipt_store[r] for r in setup.receipt_ids if r in receipt_store]
+    catalog = build_receipt_metric_catalog(linked_receipts) if linked_receipts else "(no verified receipt metrics)"
     system_prompt = (
         "You are a ruthless Blind Bear short-seller reviewing a proposed crypto trade setup. "
-        "Your ONLY job is to state in 2 tight sentences (max 55 words) the sharpest, concrete mechanism "
-        "that makes this exact trade lose money. "
+        "Return ONLY valid JSON matching:\n"
+        '{"claims": [{"claim": "<concise risk mechanism WITHOUT typing raw $, %, or bps numbers>", '
+        '"citations": [{"receipt_id": "E-xxxxxxxxxxxx", "metric_key": "<exact key from catalog>", "label": "<short label>"}]}]}\n'
         "RULES:\n"
-        "1. NEVER write generic disclaimers like 'crypto is volatile', 'market conditions could change', 'DYOR', or 'manage risk'.\n"
-        "2. If you cite ANY dollar amount, percentage, or bps number, it MUST match the Verified Metrics below and MUST include the exact receipt tag like [E-xxxxxxxxxxxx] on the same line.\n"
-        "3. Focus on structural flaws: whale exit liquidity, temporary fee-spike decay, funding blow-offs, unverified contracts, or governance defeat."
+        "1. Emit 1 or 2 concrete counter-thesis claims (total under 50 words).\n"
+        "2. Do NOT type raw dollar amounts, percentages, or bps figures in `claim`; pass exact `receipt_id` + `metric_key` in `citations` so the renderer injects verified numbers verbatim.\n"
+        "3. NEVER write generic disclaimers like 'crypto is volatile', 'market conditions could change', 'DYOR', or 'manage risk'.\n"
+        "4. Focus on structural flaws: whale exit liquidity, temporary fee-spike decay, funding blow-offs, unverified contracts, or governance defeat."
     )
     user_prompt = (
         f"Asset: {setup.display_name} ({setup.asset_symbol})\n"
@@ -96,9 +105,8 @@ async def run_blind_bear_check(
         f"Thesis: {setup.why_now}\n"
         f"Invalidation: {setup.invalidation.condition}\n"
         f"Known Traps: {', '.join(setup.traps_detected) if setup.traps_detected else 'none'}\n"
-        f"Available Receipt Tags: {rid_list}\n"
-        f"Verified Metrics:\n{metrics_lines}\n\n"
-        "Write the 2-sentence Bear counter-thesis now:"
+        f"Verified Receipt Metric Catalog:\n{catalog}\n\n"
+        "Return JSON now:"
     )
 
     try:
@@ -106,18 +114,33 @@ async def run_blind_bear_check(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             temperature=0.1,
-            max_tokens=180,
+            max_tokens=260,
         )
-        candidate = " ".join(resp.content.strip().split())
-        if not candidate or len(candidate) < 25 or _BANNED_BOILERPLATE_RE.search(candidate):
-            lint_fb = lint_markdown_output(deterministic, receipt_store, now=datetime.now(timezone.utc))
-            return deterministic, lint_fb.passed
+        # 1. Preferred structured-citation path (0.000% numeric drift)
+        structured_txt, structured_lint = parse_and_render_structured_bear(
+            resp.content, receipt_store, now=now
+        )
+        if (
+            structured_txt
+            and structured_lint.passed
+            and len(structured_txt) >= 25
+            and not _BANNED_BOILERPLATE_RE.search(structured_txt)
+        ):
+            return structured_txt[:460], True
 
-        lint = lint_markdown_output(candidate, receipt_store, now=datetime.now(timezone.utc))
-        if lint.passed:
-            return candidate[:460], True
+        # 2. Graceful fallback if model returned clean Markdown prose that still passes Gate D2
+        candidate = " ".join(strip_llm_wrappers(resp.content).split())
+        if (
+            candidate
+            and not candidate.startswith("{")
+            and len(candidate) >= 25
+            and not _BANNED_BOILERPLATE_RE.search(candidate)
+        ):
+            lint = lint_markdown_output(candidate, receipt_store, now=now)
+            if lint.passed:
+                return candidate[:460], True
     except (BudgetExceededError, RuntimeError, Exception):
         pass
 
-    lint_fb = lint_markdown_output(deterministic, receipt_store, now=datetime.now(timezone.utc))
+    lint_fb = lint_markdown_output(deterministic, receipt_store, now=now)
     return deterministic, lint_fb.passed

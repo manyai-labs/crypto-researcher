@@ -1,14 +1,29 @@
-"""Portfolio holdings & daily morning brief autopilot routes (CRUX-32)."""
+"""Portfolio holdings, read-only multi-chain wallet sync & daily morning brief routes (CRUX-32, CRUX-36)."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...daemon.briefing import analyze_portfolio, run_daily_autopilot
+from ...portfolio.wallet_sync import (
+    compute_portfolio_risk_summary,
+    sync_all_wallets,
+    validate_wallet_address,
+)
 from ...registry import load_registry
 from ..context import DashboardContext, PortfolioItemRequest
+
+
+class WalletCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(..., min_length=1, max_length=80)
+    chain_type: Literal["hyperliquid", "evm", "solana"]
+    address: str = Field(..., min_length=20, max_length=120)
+    sync_now: bool = True
 
 
 def build_portfolio_router(ctx: DashboardContext) -> APIRouter:
@@ -32,6 +47,105 @@ def build_portfolio_router(ctx: DashboardContext) -> APIRouter:
         store = ctx.get_store()
         removed = store.remove_portfolio_item(slug)
         return {"status": "ok", "removed": removed}
+
+    # --- Read-Only Multi-Chain Wallet Sync & Portfolio Risk OS (CRUX-36) ---
+    @router.get("/api/wallets")
+    def api_wallets_list() -> dict[str, Any]:
+        store = ctx.get_store()
+        wallets = store.list_wallet_links()
+        setups = store.list_opportunity_setups(status="OPEN", limit=100)
+        pinned = [str(p["protocol_slug"]) for p in store.list_portfolio()]
+        risk = compute_portfolio_risk_summary(
+            wallets=wallets,
+            vault_dir=ctx.vault_dir,
+            active_setups=setups,
+            pinned_slugs=pinned,
+        )
+        return {
+            "read_only_only": True,
+            "wallets": wallets,
+            "risk_summary": risk,
+        }
+
+    @router.post("/api/wallets")
+    async def api_wallets_create(req: WalletCreateRequest) -> dict[str, Any]:
+        try:
+            canonical_addr = validate_wallet_address(req.chain_type, req.address)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        store = ctx.get_store()
+        wallet = store.upsert_wallet_link(
+            label=req.label,
+            chain_type=req.chain_type,
+            address=canonical_addr,
+        )
+        sync_errors: list[str] = []
+        if req.sync_now:
+            wallets, sync_errors = await sync_all_wallets(
+                store=store,
+                vault_dir=ctx.vault_dir,
+                wallet_id=wallet["wallet_id"],
+            )
+            wallet = next((w for w in wallets if w["wallet_id"] == wallet["wallet_id"]), wallet)
+        else:
+            wallets = store.list_wallet_links()
+
+        setups = store.list_opportunity_setups(status="OPEN", limit=100)
+        pinned = [str(p["protocol_slug"]) for p in store.list_portfolio()]
+        risk = compute_portfolio_risk_summary(
+            wallets=wallets,
+            vault_dir=ctx.vault_dir,
+            active_setups=setups,
+            pinned_slugs=pinned,
+        )
+        return {
+            "status": "ok",
+            "wallet": wallet,
+            "sync_errors": sync_errors,
+            "wallets": wallets,
+            "risk_summary": risk,
+        }
+
+    @router.delete("/api/wallets/{wallet_id}")
+    async def api_wallets_delete(wallet_id: str) -> dict[str, Any]:
+        store = ctx.get_store()
+        removed = store.delete_wallet_link(wallet_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Wallet '{wallet_id}' not found")
+        wallets = store.list_wallet_links()
+        setups = store.list_opportunity_setups(status="OPEN", limit=100)
+        pinned = [str(p["protocol_slug"]) for p in store.list_portfolio()]
+        risk = compute_portfolio_risk_summary(
+            wallets=wallets,
+            vault_dir=ctx.vault_dir,
+            active_setups=setups,
+            pinned_slugs=pinned,
+        )
+        return {"status": "ok", "removed": True, "wallets": wallets, "risk_summary": risk}
+
+    @router.post("/api/wallets/sync")
+    async def api_wallets_sync(wallet_id: str | None = Query(None)) -> dict[str, Any]:
+        store = ctx.get_store()
+        wallets, sync_errors = await sync_all_wallets(
+            store=store,
+            vault_dir=ctx.vault_dir,
+            wallet_id=wallet_id,
+        )
+        setups = store.list_opportunity_setups(status="OPEN", limit=100)
+        pinned = [str(p["protocol_slug"]) for p in store.list_portfolio()]
+        risk = compute_portfolio_risk_summary(
+            wallets=wallets,
+            vault_dir=ctx.vault_dir,
+            active_setups=setups,
+            pinned_slugs=pinned,
+        )
+        return {
+            "status": "ok",
+            "sync_errors": sync_errors,
+            "wallets": wallets,
+            "risk_summary": risk,
+        }
 
     @router.post("/api/actions/daily-brief")
     async def api_daily_brief(send_telegram: bool = Query(False)) -> dict[str, Any]:
