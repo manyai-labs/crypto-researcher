@@ -66,6 +66,8 @@ class OpportunitySubScores(BaseModel):
     trap_penalty_pts: Decimal = Decimal("0")
     cex_flow_confirm_pts: Decimal = Decimal("0")
     unlock_penalty_pts: Decimal = Decimal("0")
+    whale_flow_delta_pts: Decimal = Decimal("0")
+    regime_adj_pts: Decimal = Decimal("0")
 
 
 class OpportunitySignal(BaseModel):
@@ -142,15 +144,20 @@ class OpportunitySetup(BaseModel):
 
 
 class EngineAttributionRow(BaseModel):
-    """Per-engine live performance stats (BTC-relative excess return + raw return + prune gate)."""
+    """Per-engine live performance stats (execution-realistic net return + BTC-relative excess + quarantine gate)."""
 
     model_config = ConfigDict(extra="forbid")
 
     engine: str
+    direction: str | None = None
     total_calls: int
     resolved_calls: int
     open_calls: int
     win_rate_pct: Decimal | None = None
     avg_excess_vs_btc_pct: Decimal | None = None
     avg_raw_return_pct: Decimal | None = None
-    status: str = Field(..., description="ACTIVE | CALIBRATING | PROBATION / PRUNE")
+    exec_win_rate_pct: Decimal | None = None
+    avg_exec_return_pct: Decimal | None = None
+    profit_factor: Decimal | None = None
+    quarantined: bool = False
+    status: str = Field(..., description="ACTIVE | CALIBRATING | PROBATION / PRUNE | SHADOW_ONLY")

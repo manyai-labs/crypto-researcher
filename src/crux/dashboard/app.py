@@ -27,6 +27,7 @@ from ..cli import _run_audit_async
 from ..daemon.briefing import analyze_portfolio, run_daily_autopilot
 from ..daemon.filter_pipeline import MaterialityFilterPipeline
 from ..daemon.notifier import MAX_DAILY_OPPORTUNITY_ALERTS
+from ..daemon.telegram_bot import handle_telegram_update, poll_telegram_updates_once
 from ..daemon.watchers import execute_watch_sweep_with_actions
 from ..gates.citation_linter import lint_markdown_output
 from ..ledger.resolver import resolve_open_opportunities, resolve_open_predictions
@@ -34,6 +35,7 @@ from ..ledger.scoring import (
     ResolvedForecast,
     compute_calibration_report,
     compute_engine_attribution,
+    compute_engine_leg_attribution,
 )
 from ..ledger.store import HashChainLedger, LedgerTamperError
 from ..llm import load_local_env
@@ -641,13 +643,32 @@ class WatchdogLoopController:
                     await evaluate_open_journal_triggers(
                         store=journal_store,
                         notify=self.notify,
-                        dry_run=not self.notify,
+                        dry_run_notify=not self.notify,
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     self.last_error = f"journal_triggers: {exc}"
-                await asyncio.sleep(self.interval_sec)
+
+                # Interactive Telegram Co-Pilot polling when webhook secret is not configured (CRUX-30)
+                should_poll_tg = bool(
+                    os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+                    and os.getenv("TELEGRAM_CHAT_ID", "").strip()
+                    and not os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+                )
+                remaining_sleep = max(1, int(self.interval_sec))
+                while self.running and remaining_sleep > 0:
+                    if should_poll_tg:
+                        try:
+                            tg_store = BiTemporalStore(self.db_path)
+                            await poll_telegram_updates_once(store=tg_store, dry_run=not self.notify)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            self.last_error = f"telegram_poll: {exc}"
+                    step = min(remaining_sleep, 15 if should_poll_tg else remaining_sleep)
+                    await asyncio.sleep(step)
+                    remaining_sleep -= step
         except asyncio.CancelledError:
             return
 
@@ -749,6 +770,8 @@ def create_dashboard_app(
     showcase_cache_lock = threading.Lock()
     showcase_build_lock = threading.Lock()
     showcase_cache: dict[str, Any] = {"key": None, "expires_at": 0.0, "payload": None}
+    vault_overview_cache: dict[str, Any] = {"expires_at": 0.0, "stats": None}
+    contagion_cache: dict[str, Any] = {"expires_at": 0.0, "edges": None, "chokepoints": None}
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -917,24 +940,38 @@ def create_dashboard_app(
 
     @app.get("/api/overview")
     async def api_overview() -> dict[str, Any]:
-        reg = load_registry(vault_dir)
-        dossiers_passed = 0
-        total_receipts = 0
-        verified_receipts = 0
-        court_verdicts = 0
+        now_mono = time.monotonic()
+        cached_stats = vault_overview_cache.get("stats")
+        if cached_stats is not None and now_mono < float(vault_overview_cache["expires_at"]):
+            protocols_total, dossiers_passed, total_receipts, verified_receipts, court_verdicts = cached_stats
+        else:
+            reg = load_registry(vault_dir)
+            dossiers_passed = 0
+            total_receipts = 0
+            verified_receipts = 0
+            court_verdicts = 0
 
-        for slug in reg:
-            rcpts = load_protocol_receipts(vault_dir, slug)
-            total_receipts += len(rcpts)
-            verified_receipts += sum(1 for r in rcpts if r.status == EvidenceStatus.VERIFIED)
-            dossier = vault_dir / "protocols" / slug / "dossier.md"
-            if dossier.exists():
-                md_text = dossier.read_text(encoding="utf-8")
-                rmap = {r.receipt_id: r for r in rcpts}
-                if lint_markdown_output(md_text, rmap, now=_dossier_eval_timestamp(md_text)).passed:
-                    dossiers_passed += 1
-            if (vault_dir / "protocols" / slug / "court_verdict.md").exists():
-                court_verdicts += 1
+            for slug in reg:
+                rcpts = load_protocol_receipts(vault_dir, slug)
+                total_receipts += len(rcpts)
+                verified_receipts += sum(1 for r in rcpts if r.status == EvidenceStatus.VERIFIED)
+                dossier = vault_dir / "protocols" / slug / "dossier.md"
+                if dossier.exists():
+                    md_text = dossier.read_text(encoding="utf-8")
+                    rmap = {r.receipt_id: r for r in rcpts}
+                    if lint_markdown_output(md_text, rmap, now=_dossier_eval_timestamp(md_text)).passed:
+                        dossiers_passed += 1
+                if (vault_dir / "protocols" / slug / "court_verdict.md").exists():
+                    court_verdicts += 1
+            protocols_total = len(reg)
+            vault_overview_cache["stats"] = (
+                protocols_total,
+                dossiers_passed,
+                total_receipts,
+                verified_receipts,
+                court_verdicts,
+            )
+            vault_overview_cache["expires_at"] = now_mono + 30.0
 
         ledger = HashChainLedger(ledger_path)
         ledger_intact = True
@@ -966,7 +1003,7 @@ def create_dashboard_app(
 
         return {
             "auth_enabled": is_auth_enabled(),
-            "protocols_total": len(reg),
+            "protocols_total": protocols_total,
             "gate_d2_passed": dossiers_passed,
             "court_verdicts_count": court_verdicts,
             "total_receipts": total_receipts,
@@ -1189,15 +1226,38 @@ def create_dashboard_app(
 
     @app.get("/api/contagion")
     async def api_contagion(origin: str = Query("oracle:chainlink")) -> dict[str, Any]:
-        g = ContagionGraph()
-        g.ingest_vault_shared_admins(vault_dir)
-        g.ingest_registry_dependencies(vault_dir)
-        hits, elapsed_ms = g.query_blast_radius(origin)
-        chokepoints = g.top_systemic_chokepoints(limit=10)
-        all_edges = [
-            {"source": r[0], "target": r[1], "type": r[2], "weight": float(r[3]), "note": r[4]}
-            for r in g.conn.execute("SELECT source_node, target_protocol, dependency_type, exposure_weight, evidence_note FROM contagion_edges").fetchall()
-        ]
+        now_mono = time.monotonic()
+        if contagion_cache["edges"] is None or now_mono >= float(contagion_cache["expires_at"]):
+            g_build = ContagionGraph()
+            try:
+                g_build.ingest_vault_shared_admins(vault_dir)
+                g_build.ingest_registry_dependencies(vault_dir)
+                contagion_cache["chokepoints"] = g_build.top_systemic_chokepoints(limit=10)
+                contagion_cache["edges"] = [
+                    {"source": r[0], "target": r[1], "type": r[2], "weight": float(r[3]), "note": r[4]}
+                    for r in g_build.conn.execute(
+                        "SELECT source_node, target_protocol, dependency_type, exposure_weight, evidence_note FROM contagion_edges"
+                    ).fetchall()
+                ]
+                contagion_cache["expires_at"] = now_mono + 30.0
+            finally:
+                g_build.conn.close()
+
+        from ..ratchet.contagion_graph import ContagionEdge
+
+        g = ContagionGraph(seed_defaults=False)
+        try:
+            g.add_edges(
+                [
+                    ContagionEdge(e["source"], e["target"], e["type"], float(e["weight"]), e["note"])
+                    for e in contagion_cache["edges"]
+                ]
+            )
+            hits, elapsed_ms = g.query_blast_radius(origin)
+        finally:
+            g.conn.close()
+        chokepoints = contagion_cache["chokepoints"]
+        all_edges = contagion_cache["edges"]
         return {
             "origin": origin,
             "elapsed_ms": elapsed_ms,
@@ -1616,7 +1676,7 @@ def create_dashboard_app(
         is_readonly = os.getenv("CRUX_PUBLIC_READONLY", "").strip() == "1"
         path = request.url.path
         method = request.method.upper()
-        if path in {"/api/auth/login", "/api/auth/logout"}:
+        if path in {"/api/auth/login", "/api/auth/logout", "/api/telegram/webhook"}:
             return await call_next(request)
         if path == "/api/public/showcase" and method in {"GET", "HEAD", "OPTIONS"}:
             return await call_next(request)
@@ -1651,6 +1711,7 @@ def create_dashboard_app(
                 "/login",
                 "/api/auth/login",
                 "/api/auth/logout",
+                "/api/telegram/webhook",
                 "/favicon.ico",
                 "/static/vendor/lightweight-charts.standalone.production.js",
             }
@@ -1777,6 +1838,7 @@ def create_dashboard_app(
     @app.get("/api/engine-performance")
     async def api_engine_performance() -> dict[str, Any]:
         ledger = HashChainLedger(ledger_path)
+        store = BiTemporalStore(db_path)
         intact = True
         commits: list[dict[str, Any]] = []
         resolutions: list[dict[str, Any]] = []
@@ -1785,11 +1847,14 @@ def create_dashboard_app(
         except LedgerTamperError:
             intact = False
         rows = compute_engine_attribution(commits, resolutions)
+        leg_rows = compute_engine_leg_attribution(commits, resolutions)
         return {
             "ledger_intact": intact,
             "total_locked_setups": len(commits),
             "total_resolved_setups": len(resolutions),
             "engines": [json.loads(r.model_dump_json()) for r in rows],
+            "engine_legs": [json.loads(r.model_dump_json()) for r in leg_rows],
+            "leg_policies": store.list_engine_leg_policies(),
             "recent_resolutions": list(reversed(resolutions[-20:])),
         }
 
@@ -1905,9 +1970,12 @@ def create_dashboard_app(
                 open_count += 1
                 sym = str(item["asset_symbol"]).upper()
                 live_px = mark_map.get(sym)
+                if item.get("tp1_realized_usd") is not None:
+                    total_realized_usd += to_decimal(item.get("tp1_realized_usd"))
+                    has_realized_usd = True
                 if live_px is not None:
                     entry_px = to_decimal(item["entry_price_usd"])
-                    sz = to_decimal(item.get("size_usd"))
+                    sz = to_decimal(item.get("remaining_size_usd") or item.get("size_usd"))
                     u_pct, u_usd = compute_trade_pnl_decimal(
                         direction=str(item["direction"]),
                         entry_price_usd=entry_px,
@@ -2092,6 +2160,26 @@ def create_dashboard_app(
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Trade '{trade_id}' not found")
         return {"status": "ok", "trade_id": trade_id}
+
+    @app.post("/api/telegram/webhook")
+    async def api_telegram_webhook(request: Request) -> JSONResponse:
+        """Fail-closed Telegram Co-Pilot webhook verified by X-Telegram-Bot-Api-Secret-Token (CRUX-30)."""
+        expected_secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+        provided_secret = request.headers.get("x-telegram-bot-api-secret-token", "").strip()
+        if not expected_secret or not hmac.compare_digest(
+            provided_secret.encode("utf-8"), expected_secret.encode("utf-8")
+        ):
+            return JSONResponse(status_code=403, content={"detail": "Invalid or unconfigured Telegram webhook secret."})
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object update")
+        store = BiTemporalStore(db_path)
+        dry_run = os.getenv("CRUX_TELEGRAM_WEBHOOK_DRY_RUN", "0").strip() == "1"
+        result = await handle_telegram_update(payload, store=store, dry_run=dry_run)
+        return JSONResponse(result)
 
     @app.get("/api/receipts/{receipt_id}")
     def api_get_receipt(receipt_id: str) -> dict[str, Any]:

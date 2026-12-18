@@ -24,7 +24,6 @@ from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import yaml
 
 from ..llm import load_local_env
@@ -110,26 +109,13 @@ def aggregate_cex_flows_duckdb(
     decimals: int,
     cex_addresses: set[str],
 ) -> CexFlowSummary:
-    """Aggregate ERC-20 transfer logs in DuckDB, strictly excluding internal CEX-to-CEX sweeps."""
+    """Aggregate ERC-20 transfer logs in pure exact Decimal, strictly excluding internal CEX-to-CEX sweeps."""
     norm_cex = {a.lower() for a in cex_addresses}
-    conn = duckdb.connect(":memory:")
-    conn.execute(
-        """
-        CREATE TABLE cex_transfer_events (
-            block_number BIGINT,
-            sender VARCHAR,
-            recipient VARCHAR,
-            flow_kind VARCHAR
-        );
-        """
-    )
-
     inflow = Decimal("0")
     outflow = Decimal("0")
     sweep_tokens = Decimal("0")
     sweep_count = 0
     ext_count = 0
-    rows: list[tuple[int, str, str, str]] = []
 
     for log in logs:
         topics = log.get("topics") or []
@@ -148,26 +134,17 @@ def aggregate_cex_flows_duckdb(
 
         s_is_cex = sender in norm_cex
         r_is_cex = recipient in norm_cex
-        blk = int(log.get("block_number") or 0)
 
         if s_is_cex and r_is_cex:
             # Exclude internal exchange-to-exchange / cold-to-hot sweeps (Verification Gap #4)
             sweep_count += 1
             sweep_tokens += amt
-            rows.append((blk, sender, recipient, "INTERNAL_SWEEP_EXCLUDED"))
         elif r_is_cex:
             inflow += amt
             ext_count += 1
-            rows.append((blk, sender, recipient, "CEX_INFLOW"))
         elif s_is_cex:
             outflow += amt
             ext_count += 1
-            rows.append((blk, sender, recipient, "CEX_OUTFLOW"))
-
-    if rows:
-        conn.executemany("INSERT INTO cex_transfer_events VALUES (?, ?, ?, ?)", rows)
-    _ = conn.execute("SELECT COUNT(*) FROM cex_transfer_events").fetchone()
-    conn.close()
 
     inflow_q = inflow.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
     outflow_q = outflow.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)

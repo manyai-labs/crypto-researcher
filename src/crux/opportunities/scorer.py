@@ -28,6 +28,7 @@ from ..ledger.store import HashChainLedger
 from ..registry import load_registry
 from ..schemas.opportunity import (
     HorizonBucket,
+    InvalidationRule,
     LinkageStatus,
     OpportunitySetup,
     OpportunitySignal,
@@ -46,8 +47,10 @@ from .universe import (
     DEFAULT_MIN_FEES_7D_USD,
     DEFAULT_MIN_HL_DAY_VOL_USD,
     DEFAULT_MIN_HL_DEPTH_2PCT_USD,
+    DynamicProtocolCatalog,
     RegistryBridge,
     fetch_defillama_fee_universe,
+    fetch_defillama_protocol_catalog,
     fetch_hyperliquid_perp_universe,
     to_decimal,
 )
@@ -155,6 +158,8 @@ def score_and_merge_signals(
         squeeze_pts = Decimal("0")
         fee_pts = Decimal("0")
         gov_pts = Decimal("0")
+        flow_delta_pts = Decimal("0")
+        regime_adj_pts = Decimal("0")
         for s in sigs_sorted:
             if s.direction != direction and s.direction != SetupDirection.WATCH:
                 continue
@@ -172,6 +177,10 @@ def score_and_merge_signals(
                 squeeze_pts = max(squeeze_pts, min(Decimal("32"), fund_abs * Decimal("7")))
                 if whale_pts + squeeze_pts < s.raw_strength * Decimal("0.72"):
                     whale_pts = (s.raw_strength * Decimal("0.72")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+                if "whale_flow_delta_pts" in s.metrics:
+                    flow_delta_pts = to_decimal(s.metrics.get("whale_flow_delta_pts"))
+                if "regime_adj_pts" in s.metrics:
+                    regime_adj_pts = to_decimal(s.metrics.get("regime_adj_pts"))
             elif s.engine == SignalEngine.FEE_BREAKOUTS:
                 fee_pts = max(fee_pts, (s.raw_strength * Decimal("0.76")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN))
             elif s.engine == SignalEngine.GOV_CATALYSTS:
@@ -221,9 +230,17 @@ def score_and_merge_signals(
 
         # Base engine strength anchored on best single engine + capped secondary contributions
         primary_component = max(whale_pts + squeeze_pts, fee_pts, gov_pts)
-        # Cap single-engine contribution at 76 so reaching 80+ requires strong liquidity OR multi-engine confluence
+        # Cap single-engine contribution at 76 so reaching 80+ requires strong liquidity, flow velocity, OR confluence
         capped_primary = min(Decimal("76"), primary_component)
-        total_raw = capped_primary + liq_pts + confluence_pts + unlinked_adj - applied_penalty
+        total_raw = (
+            capped_primary
+            + liq_pts
+            + confluence_pts
+            + flow_delta_pts
+            + regime_adj_pts
+            + unlinked_adj
+            - applied_penalty
+        )
         final_score = max(Decimal("0"), min(Decimal("100"), total_raw)).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
 
         sub_scores = OpportunitySubScores(
@@ -235,6 +252,8 @@ def score_and_merge_signals(
             confluence_pts=confluence_pts.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN),
             trap_penalty_pts=applied_penalty.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN),
             cex_flow_confirm_pts=Decimal("0.0"),
+            whale_flow_delta_pts=flow_delta_pts.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN),
+            regime_adj_pts=regime_adj_pts.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN),
         )
 
         # Merge metrics, receipt IDs, and venue links across contributing signals
@@ -319,10 +338,17 @@ async def run_opportunity_scan(
     store = BiTemporalStore(db_path)
     ledger = HashChainLedger(ledger_path)
 
-    # 1. Fetch both bulk universes in parallel (2 keyless HTTP requests cover 235 perps + 3,450 DeFi protocols)
+    # 1. Fetch universes + 24h-cached DefiLlama protocol catalog in parallel (235 perps + 3,450+ protocols)
     hl_task = fetch_hyperliquid_perp_universe(min_day_vol_usd=DEFAULT_MIN_HL_DAY_VOL_USD)
     llama_task = fetch_defillama_fee_universe(min_7d_fees_usd=DEFAULT_MIN_FEES_7D_USD)
-    hl_res, llama_res = await asyncio.gather(hl_task, llama_task, return_exceptions=True)
+    cat_task = fetch_defillama_protocol_catalog(store=store, use_cache=True)
+    hl_res, llama_res, cat_res = await asyncio.gather(hl_task, llama_task, cat_task, return_exceptions=True)
+
+    dynamic_catalog = (
+        cat_res
+        if isinstance(cat_res, DynamicProtocolCatalog)
+        else DynamicProtocolCatalog(by_symbol={}, ambiguous_symbols=frozenset())
+    )
 
     all_hl_markets = {}
     liquid_hl_markets = []
@@ -395,6 +421,7 @@ async def run_opportunity_scan(
 
     # 4. Blind Bear check (Gate D2) + Optional Shadow CEX Flow Confirmation + Auto-Lock Score >= 70
     final_setups: list[OpportunitySetup] = []
+    observed_prices_for_features: dict[str, Decimal | None] = {}
     locked_new_count = 0
     alerts_sent_count = 0
     alerts_suppressed: list[str] = []
@@ -423,6 +450,18 @@ async def run_opportunity_scan(
             unlock_days = updated.unlock_days_away
             unlock_pct = updated.unlock_pct_supply
             entry_obj = reg.get(updated.protocol_slug) if updated.protocol_slug else None
+            dyn_meta = dynamic_catalog.match_symbol(updated.asset_symbol) if entry_obj is None else None
+            dyn_slugs = dyn_meta.slug_candidates if dyn_meta is not None else ()
+            if dyn_meta is not None:
+                enriched_metrics = dict(updated.metrics)
+                enriched_metrics.setdefault("dynamic_defillama_slug", dyn_meta.defillama_slug)
+                enriched_metrics.setdefault("dynamic_tvl_usd", str(dyn_meta.tvl_usd))
+                enriched_metrics.setdefault("dynamic_category", dyn_meta.category)
+                enriched_links = dict(updated.venue_links)
+                enriched_links.setdefault("defillama", f"https://defillama.com/protocol/{dyn_meta.defillama_slug}")
+                updated = updated.model_copy(
+                    update={"metrics": enriched_metrics, "venue_links": enriched_links}
+                )
 
             async def _run_cex(ent: Any = entry_obj, cur: OpportunitySetup = updated) -> Any:
                 if cex_eval_fn is None or ent is None:
@@ -434,10 +473,11 @@ async def run_opportunity_scan(
                     vault_dir=vault_dir,
                 )
 
-            async def _run_unlock(ent: Any = entry_obj, cur: OpportunitySetup = updated) -> Any:
+            async def _run_unlock(ent: Any = entry_obj, dslugs: tuple[str, ...] = dyn_slugs, cur: OpportunitySetup = updated) -> Any:
                 return await fetch_unlock_cliff_for_asset(
                     asset_symbol=cur.asset_symbol,
                     entry=ent,
+                    dynamic_slugs=dslugs,
                     reference_price_usd=cur.reference_price_usd,
                     now=now,
                 )
@@ -517,6 +557,9 @@ async def run_opportunity_scan(
                     update={"bear_risk": bear_txt, "bear_gate_d2_passed": bear_ok}
                 )
 
+        # Capture live observed price BEFORE any 24h lock restoration so feature snapshots stay point-in-time accurate
+        live_observed_price = updated.reference_price_usd
+
         # Auto-lock EVERY Score >= 70 setup into SHA-256 HashChainLedger (forward-only deduplicated 24h)
         if updated.score >= AUTO_LOCK_MIN_SCORE:
             existing_lock = store.get_recent_locked_setup(
@@ -527,7 +570,26 @@ async def run_opportunity_scan(
                 now=now,
             )
             if existing_lock is not None:
-                # Preserve original forward-only entry price, created_at, resolve_at, setup_id, and ledger hash!
+                # Preserve original forward-only entry price, invalidation, execution levels, timestamps & ledger hash!
+                locked_inv_raw = existing_lock.get("invalidation")
+                locked_inv = (
+                    InvalidationRule.model_validate(locked_inv_raw)
+                    if isinstance(locked_inv_raw, dict)
+                    else updated.invalidation
+                )
+                locked_metrics = dict(updated.metrics)
+                existing_metrics = existing_lock.get("metrics")
+                if isinstance(existing_metrics, dict):
+                    for k in (
+                        "invalidation_stop_price_usd",
+                        "invalidation_buffer_pct",
+                        "tp1_price_usd",
+                        "target_price_usd",
+                        "hl_funding_8h_bps",
+                        "reference_price_usd",
+                    ):
+                        if k in existing_metrics:
+                            locked_metrics[k] = str(existing_metrics[k])
                 updated = updated.model_copy(
                     update={
                         "setup_id": str(existing_lock["setup_id"]),
@@ -543,6 +605,8 @@ async def run_opportunity_scan(
                             if existing_lock.get("btc_benchmark_price_usd")
                             else updated.btc_benchmark_price_usd
                         ),
+                        "invalidation": locked_inv,
+                        "metrics": locked_metrics,
                         "locked_in_ledger": True,
                         "ledger_commit_hash": existing_lock.get("ledger_commit_hash"),
                     }
@@ -557,6 +621,7 @@ async def run_opportunity_scan(
                 )
                 locked_new_count += 1
 
+        observed_prices_for_features[updated.setup_id] = live_observed_price
         store.upsert_opportunity_setup(updated)
         final_setups.append(updated)
 
@@ -578,6 +643,41 @@ async def run_opportunity_scan(
         key=lambda x: (x.score, len(x.engines_fired), x.day_volume_usd or Decimal("0")),
         reverse=True,
     )
+    # Persist structured 15-min numerical feature vectors for Phase 2 walk-forward backtester (zero LLM replay)
+    if final_setups:
+        ts_key = now.strftime("%Y%m%dT%H%M")
+        btc_regime_tag = str((engine_meta.get("hl_whales") or {}).get("btc_regime") or "CHOP_NEUTRAL")
+        feature_rows: list[dict[str, Any]] = []
+        for s in final_setups:
+            sid_hash = hashlib.sha256(
+                f"{ts_key}:{s.setup_id}:{s.asset_symbol}:{s.protocol_slug or ''}:{s.direction.value}:{s.primary_engine.value}".encode()
+            ).hexdigest()[:12]
+            obs_px = observed_prices_for_features.get(s.setup_id, s.reference_price_usd)
+            feature_rows.append(
+                {
+                    "snapshot_id": f"FEAT-{ts_key}-{sid_hash}",
+                    "asset_symbol": s.asset_symbol,
+                    "protocol_slug": s.protocol_slug,
+                    "direction": s.direction.value,
+                    "primary_engine": s.primary_engine.value,
+                    "score": str(s.score),
+                    "btc_regime": str(s.metrics.get("btc_regime") or btc_regime_tag),
+                    "reference_price_usd": str(obs_px) if obs_px is not None else None,
+                    "features": {
+                        "sub_scores": json.loads(s.sub_scores.model_dump_json()),
+                        "metrics": s.metrics,
+                        "engines_fired": [e.value for e in s.engines_fired],
+                        "traps_count": len(s.traps_detected),
+                    },
+                }
+            )
+        try:
+            store.save_market_feature_snapshots(feature_rows, captured_at_utc=now)
+            engine_meta["feature_snapshots_saved"] = len(feature_rows)
+        except Exception as exc:
+            engine_meta["feature_snapshots_saved"] = 0
+            engine_meta["feature_snapshots_error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+
     should_paper = is_auto_paper_enabled() if auto_paper_trade is None else auto_paper_trade
     if should_paper:
         live_marks = {coin: mkt.mark_price_usd for coin, mkt in all_hl_markets.items() if mkt.mark_price_usd > Decimal("0")}

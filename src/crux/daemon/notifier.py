@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Any
 from urllib.parse import urlparse
 
 from ..gates.citation_linter import lint_markdown_output
@@ -46,6 +47,7 @@ async def deliver_delta_brief(
     receipt_ids: list[str],
     store: BiTemporalStore,
     dry_run: bool = False,
+    reply_markup: dict[str, Any] | None = None,
 ) -> AlertDeliveryResult:
     """Deliver a Gate-D2-verified <=120-word Delta Brief via Telegram/Discord and log in alert_log."""
     load_local_env()
@@ -60,10 +62,17 @@ async def deliver_delta_brief(
         tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         tg_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
         if tg_token and tg_chat:
+            tg_payload: dict[str, Any] = {
+                "chat_id": tg_chat,
+                "text": brief_text,
+                "disable_web_page_preview": True,
+            }
+            if reply_markup:
+                tg_payload["reply_markup"] = reply_markup
             resp = await safe_http_post(
                 f"https://api.telegram.org/bot{tg_token}/sendMessage",
                 allow_hosts={"api.telegram.org"},
-                json_body={"chat_id": tg_chat, "text": brief_text, "disable_web_page_preview": True},
+                json_body=tg_payload,
                 timeout_s=15.0,
             )
             if resp.status_code == 200:
@@ -119,6 +128,18 @@ _ENGINE_LABELS: dict[str, str] = {
     "cex_flows": "CEX Flow",
     "multi_engine": "Multi-Engine Confluence",
 }
+
+
+def build_opportunity_inline_keyboard(setup: OpportunitySetup) -> dict[str, Any]:
+    """Build Telegram inline keyboard buttons for 1-tap Paper $1K, Bear Deep-Dive, and 24h Snooze (CRUX-30)."""
+    sid = setup.setup_id[:48]
+    sym = setup.asset_symbol.strip().upper()[:24]
+    row: list[dict[str, Any]] = [
+        {"text": "✅ Paper $1K", "callback_data": f"cb:paper:{sid}"},
+        {"text": "🔍 Bear Deep-Dive", "callback_data": f"cb:bear:{sid}"},
+        {"text": "🔕 Snooze 24h", "callback_data": f"cb:snooze:{sym}"},
+    ]
+    return {"inline_keyboard": [row]}
 
 
 def format_opportunity_alert_brief(setup: OpportunitySetup) -> str:
@@ -229,4 +250,5 @@ async def deliver_opportunity_alert(
             receipt_ids=list(setup.receipt_ids),
             store=store,
             dry_run=dry_run,
+            reply_markup=build_opportunity_inline_keyboard(setup),
         )

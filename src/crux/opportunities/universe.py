@@ -332,3 +332,185 @@ async def fetch_defillama_fee_universe(
         raise RuntimeError(f"DefiLlama overview/fees HTTP {resp.status_code}")
     all_p, liq_p = parse_defillama_fee_overview(resp.data, min_7d_fees_usd=min_7d_fees_usd)
     return all_p, liq_p, resp.content
+
+
+# --- CRUX-29: Dynamic 235-Perp Universe Auto-Bridge (Fail-Closed DefiLlama Protocol Catalog) ---
+_DYNAMIC_CATALOG_CACHE_KEY = "defillama_protocol_catalog_v2"
+_DYNAMIC_CATALOG_TTL_SEC = 86400  # 24 hours
+_NON_PROTOCOL_BASE_SYMBOLS = frozenset({"BTC", "ETH", "SOL", "USDT", "USDC", "DAI", "FDUSD", "USDE"})
+
+
+@dataclass(frozen=True)
+class DynamicProtocolMeta:
+    symbol: str
+    defillama_slug: str
+    name: str
+    category: str
+    tvl_usd: Decimal
+    chains: tuple[str, ...]
+    gecko_id: str | None = None
+    child_slugs: tuple[str, ...] = ()
+
+    @property
+    def slug_candidates(self) -> tuple[str, ...]:
+        """Ordered unique DefiLlama slug candidates (canonical parent slug first, then original child slugs)."""
+        return tuple(dict.fromkeys([self.defillama_slug, *self.child_slugs]))
+
+
+@dataclass(frozen=True)
+class DynamicProtocolCatalog:
+    """Fail-closed dynamic ticker -> DefiLlama protocol bridge covering all liquid HL perps."""
+
+    by_symbol: dict[str, DynamicProtocolMeta]
+    ambiguous_symbols: frozenset[str]
+
+    def match_symbol(self, symbol: str) -> DynamicProtocolMeta | None:
+        sym = symbol.strip().upper()
+        if not sym or sym in _NON_PROTOCOL_BASE_SYMBOLS or sym in self.ambiguous_symbols:
+            return None
+        return self.by_symbol.get(sym)
+
+
+def parse_defillama_protocol_catalog(payload: Any) -> DynamicProtocolCatalog:
+    """Build a strictly fail-closed symbol -> DefiLlama slug map (rejects any multi-protocol ticker collision)."""
+    if not isinstance(payload, list):
+        return DynamicProtocolCatalog(by_symbol={}, ambiguous_symbols=frozenset())
+
+    buckets: dict[str, list[DynamicProtocolMeta]] = {}
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        try:
+            raw_sym = str(item.get("symbol") or "").strip().upper()
+            slug = str(item.get("slug") or "").strip().lower()
+            if not raw_sym or raw_sym in {"-", "NONE", "N/A"} or not slug:
+                continue
+            if len(raw_sym) > 16 or not all(ch.isalnum() or ch in {"_", "-"} for ch in raw_sym):
+                continue
+            parent_raw = str(item.get("parentProtocol") or "").strip().lower()
+            canonical_slug = parent_raw.removeprefix("parent#") if parent_raw.startswith("parent#") else slug
+            tvl = max(Decimal("0"), to_decimal(item.get("tvl")))
+            raw_chains = item.get("chains")
+            chains = (
+                tuple(sorted({str(c) for c in raw_chains if isinstance(c, str) and c.strip()}))
+                if isinstance(raw_chains, list)
+                else ()
+            )
+            gecko = str(item.get("gecko_id") or "").strip().lower() or None
+            child_slugs = (slug,) if slug != canonical_slug else ()
+            meta = DynamicProtocolMeta(
+                symbol=raw_sym,
+                defillama_slug=canonical_slug,
+                name=str(item.get("name") or canonical_slug),
+                category=str(item.get("category") or "DeFi"),
+                tvl_usd=tvl.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN),
+                chains=chains,
+                gecko_id=gecko,
+                child_slugs=child_slugs,
+            )
+            buckets.setdefault(raw_sym, []).append(meta)
+        except Exception:
+            continue
+
+    by_symbol: dict[str, DynamicProtocolMeta] = {}
+    ambiguous: set[str] = set()
+    for sym, items in buckets.items():
+        # Unify sibling protocol versions sharing the exact same canonical parent slug (e.g. aave-v2 & aave-v3 -> aave)
+        dedup: dict[str, DynamicProtocolMeta] = {}
+        child_slugs_by_canonical: dict[str, list[str]] = {}
+        for m in items:
+            c_list = child_slugs_by_canonical.setdefault(m.defillama_slug, [])
+            for cs in m.child_slugs:
+                if cs and cs not in c_list:
+                    c_list.append(cs)
+            prev = dedup.get(m.defillama_slug)
+            if prev is None or m.tvl_usd > prev.tvl_usd:
+                dedup[m.defillama_slug] = m
+        uniq = sorted(dedup.values(), key=lambda x: x.tvl_usd, reverse=True)
+        if len(uniq) == 1:
+            winner = uniq[0]
+            if winner.tvl_usd >= Decimal("1000000") or winner.gecko_id:
+                merged_children = tuple(child_slugs_by_canonical.get(winner.defillama_slug, []))
+                by_symbol[sym] = DynamicProtocolMeta(
+                    symbol=winner.symbol,
+                    defillama_slug=winner.defillama_slug,
+                    name=winner.name,
+                    category=winner.category,
+                    tvl_usd=winner.tvl_usd,
+                    chains=winner.chains,
+                    gecko_id=winner.gecko_id,
+                    child_slugs=merged_children,
+                )
+        elif len(uniq) >= 2:
+            # Strict fail-closed policy: never guess identity by TVL dominance across distinct protocols
+            ambiguous.add(sym)
+
+    return DynamicProtocolCatalog(by_symbol=by_symbol, ambiguous_symbols=frozenset(ambiguous))
+
+
+async def fetch_defillama_protocol_catalog(
+    *,
+    store: Any | None = None,
+    use_cache: bool = True,
+) -> DynamicProtocolCatalog:
+    """Fetch & 24h-cache DefiLlama `/protocols` catalog for dynamic 235-perp auto-bridging ($0)."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    if use_cache and store is not None:
+        raw = store.get_state(_DYNAMIC_CATALOG_CACHE_KEY)
+        if raw:
+            try:
+                doc = json.loads(raw)
+                ts = datetime.fromisoformat(str(doc["cached_at_utc"]))
+                if now - ts <= timedelta(seconds=_DYNAMIC_CATALOG_TTL_SEC):
+                    by_sym: dict[str, DynamicProtocolMeta] = {}
+                    for sym, v in (doc.get("by_symbol") or {}).items():
+                        by_sym[sym] = DynamicProtocolMeta(
+                            symbol=sym,
+                            defillama_slug=str(v["defillama_slug"]),
+                            name=str(v["name"]),
+                            category=str(v["category"]),
+                            tvl_usd=to_decimal(v["tvl_usd"]),
+                            chains=tuple(v.get("chains") or ()),
+                            gecko_id=v.get("gecko_id"),
+                            child_slugs=tuple(v.get("child_slugs") or ()),
+                        )
+                    return DynamicProtocolCatalog(
+                        by_symbol=by_sym,
+                        ambiguous_symbols=frozenset(doc.get("ambiguous_symbols") or ()),
+                    )
+            except Exception:
+                pass
+
+    try:
+        resp = await proxy_aware_get(
+            "https://api.llama.fi/protocols",
+            allow_hosts={"api.llama.fi"},
+            timeout_s=25.0,
+        )
+        if resp.status_code == 200 and isinstance(resp.data, list):
+            cat = parse_defillama_protocol_catalog(resp.data)
+            if store is not None and cat.by_symbol:
+                payload = {
+                    "cached_at_utc": now.isoformat(),
+                    "by_symbol": {
+                        sym: {
+                            "defillama_slug": m.defillama_slug,
+                            "name": m.name,
+                            "category": m.category,
+                            "tvl_usd": str(m.tvl_usd),
+                            "chains": list(m.chains),
+                            "gecko_id": m.gecko_id,
+                            "child_slugs": list(m.child_slugs),
+                        }
+                        for sym, m in cat.by_symbol.items()
+                    },
+                    "ambiguous_symbols": sorted(cat.ambiguous_symbols),
+                }
+                store.set_state(_DYNAMIC_CATALOG_CACHE_KEY, json.dumps(payload, sort_keys=True))
+            return cat
+    except Exception:
+        pass
+    return DynamicProtocolCatalog(by_symbol={}, ambiguous_symbols=frozenset())
