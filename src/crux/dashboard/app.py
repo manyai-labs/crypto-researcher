@@ -144,6 +144,8 @@ def create_dashboard_app(
             or path.startswith("/api/journal/")
             or path == "/api/wallets"
             or path.startswith("/api/wallets/")
+            or path == "/api/backtest"
+            or path.startswith("/api/backtest/")
         )
         is_mutating = method not in {"GET", "HEAD", "OPTIONS"}
         if is_readonly and (is_mutating or is_private_data):

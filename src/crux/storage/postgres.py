@@ -23,6 +23,7 @@ from psycopg.rows import DictRow, dict_row
 from psycopg_pool import ConnectionPool
 
 from ..schemas.claims import BiTemporalClaim
+from ..schemas.identity import to_checksum_address
 from ..schemas.opportunity import OpportunitySetup
 from ..schemas.receipts import EvidenceReceipt
 from .bitemporal import WatchdogTelemetry, compute_trade_pnl_decimal
@@ -1688,10 +1689,14 @@ class PostgresStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim_sql = f"LIMIT {int(limit)}" if limit > 0 else ""
         with self._pool.connection() as conn:
-            rows = conn.execute(
-                cast(LiteralString, f"SELECT * FROM market_feature_snapshots {where_sql} ORDER BY captured_at_utc ASC {lim_sql}"),
-                tuple(params),
-            ).fetchall()
+            rows = list(
+                reversed(
+                    conn.execute(
+                        cast(LiteralString, f"SELECT * FROM market_feature_snapshots {where_sql} ORDER BY captured_at_utc DESC {lim_sql}"),
+                        tuple(params),
+                    ).fetchall()
+                )
+            )
         return [
             {
                 "snapshot_id": str(r["snapshot_id"]),
@@ -1994,6 +1999,34 @@ class PostgresStore:
             "btc_regime": row.get("btc_regime"),
         }
 
+    def list_open_unlock_setups_for_symbols(
+        self,
+        symbols: list[str],
+        *,
+        max_days_away: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Query open setups carrying upcoming unlock cliffs strictly for held symbols (before any limit)."""
+        clean_syms = sorted({s.strip().upper() for s in symbols if s and s.strip()})
+        if not clean_syms:
+            return []
+        placeholders = ", ".join("%s" for _ in clean_syms)
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                cast(
+                    LiteralString,
+                    f"""
+                    SELECT * FROM opportunity_setups
+                    WHERE status = 'OPEN'
+                      AND UPPER(asset_symbol) IN ({placeholders})
+                      AND unlock_days_away IS NOT NULL
+                      AND unlock_days_away <= %s
+                    ORDER BY unlock_days_away ASC, CAST(score AS DOUBLE PRECISION) DESC
+                    """,
+                ),
+                (*clean_syms, int(max_days_away)),
+            ).fetchall()
+        return [self._row_to_opportunity_dict(r) for r in rows]
+
     # --- Read-Only Multi-Chain Wallet Links (CRUX-36) ---
     def upsert_wallet_link(
         self,
@@ -2007,6 +2040,8 @@ class PostgresStore:
         if norm_chain not in {"hyperliquid", "evm", "solana"}:
             raise ValueError(f"Unsupported chain_type: {chain_type!r}")
         clean_addr = address.strip()
+        if norm_chain in {"hyperliquid", "evm"} and clean_addr.startswith("0x") and len(clean_addr) == 42:
+            clean_addr = to_checksum_address(clean_addr)
         clean_label = (label.strip() or f"{norm_chain.title()} Wallet")[:80]
         wid = "WLT-" + hashlib.sha256(f"{norm_chain}:{clean_addr}".encode("utf-8")).hexdigest()[:12]
         ts = (created_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
@@ -2046,17 +2081,24 @@ class PostgresStore:
         snapshot: dict[str, Any],
         *,
         synced_at_utc: datetime | None = None,
+        expected_created_at_utc: str | None = None,
     ) -> dict[str, Any]:
         ts = (synced_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
         payload = json.dumps(snapshot, sort_keys=True)
         with self._pool.connection() as conn:
-            cur = conn.execute(
-                "UPDATE wallet_links SET last_synced_utc = %s, last_snapshot_json = %s WHERE wallet_id = %s",
-                (ts, payload, wallet_id),
-            )
+            if expected_created_at_utc is not None:
+                cur = conn.execute(
+                    "UPDATE wallet_links SET last_synced_utc = %s, last_snapshot_json = %s WHERE wallet_id = %s AND created_at_utc = %s",
+                    (ts, payload, wallet_id, expected_created_at_utc),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE wallet_links SET last_synced_utc = %s, last_snapshot_json = %s WHERE wallet_id = %s",
+                    (ts, payload, wallet_id),
+                )
             if cur.rowcount == 0:
                 conn.rollback()
-                raise KeyError(f"Wallet '{wallet_id}' not found")
+                raise KeyError(f"Wallet '{wallet_id}' not found or was replaced during sync")
             row = conn.execute("SELECT * FROM wallet_links WHERE wallet_id = %s", (wallet_id,)).fetchone()
             conn.commit()
         assert row is not None

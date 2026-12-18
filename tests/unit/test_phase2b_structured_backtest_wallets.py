@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from crux.agents.crux_court import run_crux_court
 from crux.dashboard.app import create_dashboard_app
 from crux.gates.structured_citations import (
+    looks_like_structured_json,
     parse_and_render_structured_bear,
     parse_and_render_structured_bench,
     parse_and_render_structured_judge,
@@ -24,10 +25,12 @@ from crux.opportunities.backtester import (
     ScorerWeights,
     compute_split_metrics,
     run_deterministic_walk_forward,
+    score_feature_snapshot,
 )
 from crux.opportunities.bear_check import run_blind_bear_check
 from crux.portfolio.wallet_sync import (
     compute_portfolio_risk_summary,
+    fetch_evm_wallet_snapshot,
     fetch_hyperliquid_wallet_snapshot,
     validate_wallet_address,
 )
@@ -134,14 +137,15 @@ def test_structured_citation_renderer_exact_decimal_and_fail_closed_guards() -> 
         metrics={
             "hl_open_interest_usd": "13339837.45",
             "hl_funding_8h_bps": "-4.89",
-            "mark_price": "0.004215",
+            "mark_price": "1.2345",
+            "net_pnl_usd": "-20.00",
             "excluded_tvl_pct": "18.4",
         }
     )
     r_unv = _make_receipt(metrics={}, status=EvidenceStatus.UNVERIFIED, seed="unv-1")
     store = {r_ok.receipt_id: r_ok, r_unv.receipt_id: r_unv}
 
-    # 1. Valid structured bear JSON wrapped in <think> + json fence
+    # 1. Valid structured bear JSON wrapped in <think> + json fence (including exact decimal $1.2345 & negative -$20.00)
     raw_ok = (
         "<think>checking funding and OI</think>\n"
         "```json\n"
@@ -153,6 +157,8 @@ def test_structured_citation_renderer_exact_decimal_and_fail_closed_guards() -> 
                         "citations": [
                             {"receipt_id": r_ok.receipt_id, "metric_key": "hl_funding_8h_bps", "label": "8h funding"},
                             {"receipt_id": r_ok.receipt_id, "metric_key": "hl_open_interest_usd", "label": "OI"},
+                            {"receipt_id": r_ok.receipt_id, "metric_key": "mark_price", "label": "mark"},
+                            {"receipt_id": r_ok.receipt_id, "metric_key": "net_pnl_usd", "label": "net pnl"},
                         ],
                     }
                 ]
@@ -165,9 +171,11 @@ def test_structured_citation_renderer_exact_decimal_and_fail_closed_guards() -> 
     assert rendered is not None
     assert "-4.89 bps" in rendered
     assert "$13,339,837.45" in rendered
+    assert "$1.2345" in rendered
+    assert "-$20.00" in rendered
     assert f"[{r_ok.receipt_id}]" in rendered
 
-    # 2. Hallucinated raw dollar figure inside `claim` text MUST fail Gate D2 fail-closed
+    # 2. Hallucinated raw dollar figure or literal [UNVERIFIED] inside `claim` or `label` MUST fail closed
     raw_hallucinated = json.dumps(
         {
             "claims": [
@@ -181,6 +189,19 @@ def test_structured_citation_renderer_exact_decimal_and_fail_closed_guards() -> 
     bad_txt, bad_lint = parse_and_render_structured_bear(raw_hallucinated, store)
     assert bad_txt is None
     assert bad_lint.passed is False
+
+    raw_unv_bypass = json.dumps(
+        {
+            "claims": [
+                {
+                    "claim": "[UNVERIFIED] Whales dumped $999,999,999 overnight",
+                    "citations": [{"receipt_id": r_unv.receipt_id, "metric_key": "any"}],
+                }
+            ]
+        }
+    )
+    assert parse_and_render_structured_bear(raw_unv_bypass, store)[0] is None
+    assert looks_like_structured_json("```json\n{\"claims\": []}\n```") is True
 
     # 3. Unknown metric key MUST fail closed
     raw_bad_key = json.dumps(
@@ -196,18 +217,17 @@ def test_structured_citation_renderer_exact_decimal_and_fail_closed_guards() -> 
     bad_key_txt, _ = parse_and_render_structured_bear(raw_bad_key, store)
     assert bad_key_txt is None
 
-    # 4. UNVERIFIED receipt citation automatically emits [UNVERIFIED] and passes Gate D1
+    # 4. Mixed VERIFIED + UNVERIFIED receipt citation preserves BOTH [E-...] tags and emits [UNVERIFIED]
     raw_bench = json.dumps(
         {
             "claims": [
                 {
-                    "claim": "Protocol TVL inflation cannot be independently audited due to upstream RPC timeout",
-                    "citations": [{"receipt_id": r_unv.receipt_id, "metric_key": "any"}],
-                },
-                {
-                    "claim": "Verified TVL exclusion ratio indicates material double-counting",
-                    "citations": [{"receipt_id": r_ok.receipt_id, "metric_key": "excluded_tvl_pct", "label": "excluded TVL"}],
-                },
+                    "claim": "Verified TVL exclusion ratio indicates material double-counting while RPC probe timed out",
+                    "citations": [
+                        {"receipt_id": r_ok.receipt_id, "metric_key": "excluded_tvl_pct", "label": "excluded TVL"},
+                        {"receipt_id": r_unv.receipt_id, "metric_key": "any"},
+                    ],
+                }
             ]
         }
     )
@@ -218,6 +238,29 @@ def test_structured_citation_renderer_exact_decimal_and_fail_closed_guards() -> 
     assert bench_md is not None
     assert "[UNVERIFIED]" in bench_md
     assert "18.4%" in bench_md
+    assert f"[{r_ok.receipt_id}]" in bench_md
+    assert f"[{r_unv.receipt_id}]" in bench_md
+
+    # 5. Judge consensus_facts MUST carry at least one VERIFIED citation, and empty cruxes emits non-bullet prose
+    judge_no_cite = json.dumps({"consensus_facts": [{"claim": "Consensus without receipt proof", "citations": []}]})
+    assert parse_and_render_structured_judge(judge_no_cite, receipt_store=store)[0] is None
+
+    judge_empty_crux = json.dumps(
+        {
+            "consensus_facts": [
+                {
+                    "claim": "Verified TVL exclusion ratio is confirmed",
+                    "citations": [{"receipt_id": r_ok.receipt_id, "metric_key": "excluded_tvl_pct"}],
+                }
+            ],
+            "unresolved_cruxes": [],
+            "falsifiable_watch": [],
+        }
+    )
+    j_md, j_lint = parse_and_render_structured_judge(judge_empty_crux, receipt_store=store)
+    assert j_lint.passed is True and j_md is not None
+    assert "None identified beyond cited receipts." in j_md
+    assert "- No unresolved" not in j_md
 
 
 @pytest.mark.asyncio
@@ -402,6 +445,10 @@ def test_deterministic_walk_forward_backtester_chronological_split_and_api(tmp_p
         }
     )
 
+    # Neutral ScorerWeights() MUST reproduce exact stored live score with 0.0 drift
+    assert score_feature_snapshot(snapshots[0], ScorerWeights()) == Decimal("82.0")
+    assert score_feature_snapshot(snapshots[1], ScorerWeights()) == Decimal("72.0")
+
     report = run_deterministic_walk_forward(
         snapshots=snapshots,
         candles_by_symbol={"BTC": candles_btc},
@@ -419,16 +466,26 @@ def test_deterministic_walk_forward_backtester_chronological_split_and_api(tmp_p
     assert report.oos_calibrated_metrics.n_trades >= 1
     assert compute_split_metrics([]).n_trades == 0
 
-    # Verify API endpoints GET /api/backtest and POST /api/backtest/run using ledger fallback
+    # Incomplete candle window (only 2h of bars for 72h horizon) MUST NOT grade as HORIZON_EXPIRED
+    incomplete = run_deterministic_walk_forward(
+        snapshots=[snapshots[0]],
+        candles_by_symbol={"BTC": candles_btc[:2]},
+        horizon_hours=72,
+    )
+    assert incomplete.evaluable_trades == 0
+
+    # Verify API endpoints GET /api/backtest and POST /api/backtest/run using ledger fallback (8 rows -> >=4 purged train)
     db_path = tmp_path / "crux.db"
     ledger_path = tmp_path / "ledger.jsonl"
     ledger = HashChainLedger(ledger_path)
     r = _make_receipt()
-    for idx in range(6):
+    for idx in range(8):
+        created_dt = base_dt + timedelta(days=idx * 4)
         s = _sample_setup(r).model_copy(
             update={
                 "setup_id": f"OPP-BT-{idx:02d}",
-                "created_at_utc": base_dt + timedelta(days=idx * 2),
+                "created_at_utc": created_dt,
+                "resolve_at_utc": created_dt + timedelta(days=3),
                 "score": Decimal("78.0") if idx % 2 == 0 else Decimal("71.0"),
             }
         )
@@ -461,14 +518,15 @@ def test_deterministic_walk_forward_backtester_chronological_split_and_api(tmp_p
     client = TestClient(app)
     r_status = client.get("/api/backtest")
     assert r_status.status_code == 200
-    assert r_status.json()["resolved_ledger_count"] == 6
+    assert r_status.json()["resolved_ledger_count"] == 8
     assert r_status.json()["ready_for_calibration"] is True
 
     r_run = client.post("/api/backtest/run", json={"fetch_candles": False, "train_ratio": 0.6})
     assert r_run.status_code == 200
     body = r_run.json()["report"]
     assert body["data_source"] == "ledger_resolutions"
-    assert body["evaluable_trades"] == 6
+    assert body["applied_horizon_mode"] == "ledger_recorded_horizon"
+    assert body["evaluable_trades"] == 8
     assert body["gate_v5_1_zero_llm_replay"] is True
 
     # Persisted report should now be served by GET /api/backtest
@@ -498,6 +556,9 @@ def test_wallet_address_validation_strictly_read_only() -> None:
     # Invalid EVM length MUST be refused
     with pytest.raises(ValueError, match="Invalid hyperliquid"):
         validate_wallet_address("hyperliquid", "0x12345")
+    # Invalid Solana Base58 length (33 '1's = 33 zero bytes != 32-byte Ed25519 key) MUST be refused
+    with pytest.raises(ValueError, match="32 decoded bytes"):
+        validate_wallet_address("solana", "1" * 33)
 
 
 @pytest.mark.asyncio
@@ -629,11 +690,27 @@ async def test_wallet_sync_risk_os_contagion_liquidation_and_readonly_guard(
     assert len(risk_unlock["unlock_overlaps"]) == 1
     assert risk_unlock["unlock_overlaps"][0]["symbol"] == "AAVE"
 
-    # Under CRUX_PUBLIC_READONLY=1, unauthenticated GET /api/wallets MUST be blocked with 403
+    # Empty mark_prices refuses to overwrite EVM valuation with $0
+    with pytest.raises(RuntimeError, match="mark prices unavailable"):
+        await fetch_evm_wallet_snapshot(
+            "0x7fc66500c84a76ad7e9c93437bfc5ac33e2ddae9",
+            registry=load_registry(Path("crux-vault")),
+            mark_prices={},
+        )
+
+    # Invalid/blank wallet_id targets on POST /api/wallets/sync return 400 / 404 fail-closed
+    assert client.post("/api/wallets/sync?wallet_id=").status_code == 400
+    assert client.post("/api/wallets/sync?wallet_id=WLT-doesnotexist").status_code == 404
+
+    # Under CRUX_PUBLIC_READONLY=1, unauthenticated GET /api/wallets and /api/backtest MUST be blocked with 403
     monkeypatch.setenv("CRUX_PUBLIC_READONLY", "1")
-    r_ro = client.get("/api/wallets")
-    assert r_ro.status_code == 403
+    assert client.get("/api/wallets").status_code == 403
+    assert client.get("/api/backtest").status_code == 403
     monkeypatch.delenv("CRUX_PUBLIC_READONLY", raising=False)
+
+    # Stale update_wallet_snapshot bound to an old created_at_utc MUST NOT overwrite a replaced wallet
+    with pytest.raises(KeyError):
+        store.update_wallet_snapshot(wid, {"equity_usd": "0.00"}, expected_created_at_utc="1999-01-01T00:00:00+00:00")
 
     # Delete wallet cleanly
     r_del = client.delete(f"/api/wallets/{wid}")

@@ -175,7 +175,7 @@ def normalize_and_dedupe_candles(candles: list[dict[str, Any]]) -> list[dict[str
         hi_px = max(h_px, o_px, c_px) if h_px > Decimal("0") else max(o_px, c_px)
         lo_px = min(l_px, o_px, c_px) if l_px > Decimal("0") else min(o_px, c_px)
         iso_str = str(row.get("iso") or datetime.fromtimestamp(t_s, tz=timezone.utc).strftime("%m-%d %H:%M"))
-        by_time[t_s] = {
+        item: dict[str, Any] = {
             "time": t_s,
             "t": t_ms,
             "iso": iso_str,
@@ -185,6 +185,11 @@ def normalize_and_dedupe_candles(candles: list[dict[str, Any]]) -> list[dict[str
             "c": str(c_px),
             "v": str(v_val if v_val >= Decimal("0") else Decimal("0")),
         }
+        if row.get("T") is not None:
+            close_ms = int(to_decimal(row.get("T")))
+            if close_ms >= t_ms:
+                item["T"] = close_ms
+        by_time[t_s] = item
     return [by_time[ts] for ts in sorted(by_time)]
 
 

@@ -14,10 +14,10 @@ from decimal import Decimal, InvalidOperation
 
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
 
-# Matches dollar figures ($1.48B, $3,850,000.00), percentages (18.4% — excluding ±2% / +-2% band labels), or bps (94.2 bps)
+# Matches dollar figures ($1.48B, -$20.00, $3,850,000.00), percentages (18.4% — excluding ±2% / +-2% band labels), or bps (94.2 bps)
 _METRIC_RE = re.compile(
     r"(?P<full>"
-    r"(?P<dollar>\$\s*[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*[KMBTkmbt])?)"
+    r"(?P<dollar>(?<![0-9A-Za-z])(?:(?<!\+)-)?\$\s*[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*[KMBTkmbt])?)"
     r"|(?P<pct>(?<!\+-)(?<!±)(?<![0-9A-Za-z])(?:(?<!\+)-)?[0-9][0-9,]*(?:\.[0-9]+)?\s*%)"
     r"|(?P<bps>(?<![0-9A-Za-z])(?:(?<!\+)-)?[0-9][0-9,]*(?:\.[0-9]+)?\s*bps\b)"
     r")"

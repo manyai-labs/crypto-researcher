@@ -13,6 +13,7 @@ from ...ledger.store import HashChainLedger, LedgerTamperError
 from ...opportunities.backtester import (
     execute_walk_forward_backtest_from_store,
     load_saved_backtest_report,
+    run_deterministic_walk_forward,
 )
 from ..context import DashboardContext
 
@@ -34,19 +35,31 @@ def build_backtest_router(ctx: DashboardContext) -> APIRouter:
     def api_backtest_status() -> dict[str, Any]:
         store = ctx.get_store()
         snaps = store.list_market_feature_snapshots(limit=2000)
-        resolved_n = 0
+        commits: list[dict[str, Any]] = []
+        resolutions: list[dict[str, Any]] = []
         try:
             ledger = HashChainLedger(ctx.ledger_path)
-            _, resolutions = ledger.list_opportunity_commits_and_resolutions()
-            resolved_n = len(resolutions)
+            commits, resolutions = ledger.list_opportunity_commits_and_resolutions()
         except LedgerTamperError:
-            resolved_n = 0
+            commits, resolutions = [], []
+        # Compute actual calibration readiness after deduplication, split, and label purge (requires >=4 train rows)
+        probe = run_deterministic_walk_forward(
+            snapshots=[],
+            ledger_commits=commits,
+            ledger_resolutions=resolutions,
+            train_ratio=Decimal("0.60"),
+        )
+        eligible_train_n = max(
+            0,
+            int(Decimal(probe.evaluable_trades) * Decimal("0.60")) - probe.purged_train_count,
+        )
         latest = load_saved_backtest_report(db_path=ctx.db_path, database_url=ctx.database_url)
         return {
             "gate_v5_1_zero_llm_replay": True,
             "feature_snapshot_count": len(snaps),
-            "resolved_ledger_count": resolved_n,
-            "ready_for_calibration": (len(snaps) >= 6 or resolved_n >= 6),
+            "resolved_ledger_count": len(resolutions),
+            "eligible_purged_train_count": eligible_train_n,
+            "ready_for_calibration": eligible_train_n >= 4,
             "latest_report": latest,
         }
 

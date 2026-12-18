@@ -3,9 +3,10 @@
 Hard Invariants:
 - STRICT Gate V5.1 compliance: ZERO LLM calls, ZERO historical LLM replay.
 - 100% `decimal.Decimal` arithmetic (ZERO `float` calls in scoring, calibration, or equity math).
-- Strict chronological Train/Test walk-forward split (ZERO shuffling, ZERO future lookahead).
+- Purged chronological Train/Test walk-forward split (ZERO shuffling, ZERO label overlap / lookahead).
+- Neutral `ScorerWeights()` reproduces the exact stored live score with 0.0 drift.
 - Cooldown deduplication (`cooldown_hours=24`) prevents 15-minute scans from inflating trade counts.
-- Uses `evaluate_candle_path_execution` for conservative intra-bar stop/TP1/TP2 + taker fee + slippage + funding.
+- Uses `evaluate_candle_path_execution` over strictly contained `[start_ms, end_ms]` completed windows.
 """
 
 from __future__ import annotations
@@ -60,6 +61,15 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
+def _horizon_hours_from_label(label: str | None, default_hours: int) -> int:
+    raw = str(label or "").strip().lower()
+    if raw.endswith("d") and raw[:-1].isdigit():
+        return max(1, int(raw[:-1]) * 24)
+    if raw.endswith("h") and raw[:-1].isdigit():
+        return max(1, int(raw[:-1]))
+    return default_hours
+
+
 class ScorerWeights(BaseModel):
     """Parameter vector for deterministic opportunity score recomputation (100% Decimal)."""
 
@@ -78,6 +88,7 @@ class BacktestTradeRecord(BaseModel):
 
     snapshot_id: str
     captured_at_utc: str
+    outcome_available_at_utc: str
     asset_symbol: str
     direction: str
     primary_engine: str
@@ -135,8 +146,10 @@ class WalkForwardBacktestReport(BaseModel):
     ran_at_utc: str
     gate_v5_1_zero_llm_replay: bool = True
     data_source: str  # "feature_snapshots_candles" | "ledger_resolutions" | "insufficient_data"
+    applied_horizon_mode: str = "fixed_hours"  # "fixed_hours" | "ledger_recorded_horizon"
     snapshots_scanned: int
     evaluable_trades: int
+    purged_train_count: int = 0
     train_ratio_pct: Decimal
     horizon_hours: int
     cooldown_hours: int
@@ -154,47 +167,38 @@ class WalkForwardBacktestReport(BaseModel):
 
 
 def score_feature_snapshot(snapshot: dict[str, Any], weights: ScorerWeights) -> Decimal:
-    """Recompute deterministic 0-100 score purely from stored numerical sub-scores & BTC regime."""
+    """Recompute deterministic 0-100 score anchored to stored live score with zero-at-neutral deltas.
+
+    Invariant: When `weights == ScorerWeights()` (all multipliers = 1.00, regime_align_bonus = 0.00),
+    this returns the exact stored live `snapshot['score']` with 0.0 drift!
+    """
     raw_features = snapshot.get("features")
     features: dict[str, Any] = raw_features if isinstance(raw_features, dict) else {}
     raw_sub = features.get("sub_scores")
     sub: dict[str, Any] = raw_sub if isinstance(raw_sub, dict) else {}
 
+    stored_score = _d(snapshot.get("score"))
     whale_pts = _d(sub.get("whale_skew_pts"))
     fee_pts = _d(sub.get("fee_accel_pts"))
     gov_pts = _d(sub.get("gov_catalyst_pts"))
     cex_pts = _d(sub.get("cex_flow_confirm_pts"))
-    multi_pts = _d(sub.get("multi_engine_bonus_pts"))
-    link_pts = _d(sub.get("linkage_bonus_pts"))
-    unlock_pen = _d(sub.get("unlock_penalty_pts"))
-    trap_pen = _d(sub.get("trap_penalty_pts"))
 
-    has_sub_scores = any(
-        val != _ZERO for val in (whale_pts, fee_pts, gov_pts, cex_pts, multi_pts, link_pts)
+    delta = (
+        whale_pts * (weights.whale_mult - _ONE)
+        + fee_pts * (weights.fee_mult - _ONE)
+        + gov_pts * (weights.gov_mult - _ONE)
+        + cex_pts * (weights.cex_mult - _ONE)
     )
-    if not has_sub_scores:
-        base_score = _d(snapshot.get("score"))
-    else:
-        base_score = (
-            whale_pts * weights.whale_mult
-            + fee_pts * weights.fee_mult
-            + gov_pts * weights.gov_mult
-            + cex_pts * weights.cex_mult
-            + multi_pts
-            + link_pts
-            - unlock_pen
-            - trap_pen
-        )
 
     regime = str(snapshot.get("btc_regime") or "CHOP_NEUTRAL").upper()
     direction = str(snapshot.get("direction") or "LONG").upper()
     is_short = "SHORT" in direction
     if (regime == "UPTREND_RISK_ON" and not is_short) or (regime == "DOWNTREND_RISK_OFF" and is_short):
-        base_score += weights.regime_align_bonus
+        delta += weights.regime_align_bonus
     elif (regime == "DOWNTREND_RISK_OFF" and not is_short) or (regime == "UPTREND_RISK_ON" and is_short):
-        base_score -= weights.regime_align_bonus
+        delta -= weights.regime_align_bonus
 
-    clamped = max(_ZERO, min(_HUNDRED, base_score))
+    clamped = max(_ZERO, min(_HUNDRED, stored_score + delta))
     return clamped.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
 
 
@@ -219,7 +223,7 @@ def compute_split_metrics(trades: list[BacktestTradeRecord]) -> SplitMetrics:
         median_ret = (sorted_r[mid - 1] + sorted_r[mid]) / Decimal("2")
     median_ret = median_ret.quantize(_Q2, rounding=ROUND_HALF_EVEN)
 
-    # Compounded equity curve starting at 1.0000 for exact cumulative return & max drawdown
+    # Compounded equity curve starting at 1.0000 (0.00 clamp on >=100% wipeout)
     equity = _ONE
     peak = _ONE
     max_dd = _ZERO
@@ -230,7 +234,7 @@ def compute_split_metrics(trades: list[BacktestTradeRecord]) -> SplitMetrics:
             gross_wins += r
         elif r < _ZERO:
             gross_losses += abs(r)
-        step_factor = max(Decimal("0.01"), _ONE + (r / _HUNDRED))
+        step_factor = max(_ZERO, _ONE + (r / _HUNDRED))
         equity = equity * step_factor
         if equity > peak:
             peak = equity
@@ -326,7 +330,6 @@ def compute_feature_ics(
             continue
         xs = [p[0] for p in pairs]
         ys = [p[1] for p in pairs]
-        # Skip completely constant features
         if len(set(xs)) < 2:
             continue
         ic = _spearman_decimal(xs, ys)
@@ -350,6 +353,22 @@ def compute_feature_ics(
     return out
 
 
+def _infer_bar_step_ms(candles: list[dict[str, Any]], default_ms: int = 3600_000) -> int:
+    opens: list[int] = []
+    for b in candles:
+        if isinstance(b, dict) and b.get("t") is not None:
+            try:
+                opens.append(int(b["t"]))
+            except (ValueError, TypeError):
+                continue
+    opens.sort()
+    deltas = [opens[i] - opens[i - 1] for i in range(1, len(opens)) if opens[i] > opens[i - 1]]
+    if not deltas:
+        return default_ms
+    deltas.sort()
+    return deltas[len(deltas) // 2]
+
+
 def _evaluate_snapshot_with_candles(
     snapshot: dict[str, Any],
     *,
@@ -365,13 +384,27 @@ def _evaluate_snapshot_with_candles(
 
     start_ms = int(dt.timestamp() * 1000)
     end_ms = start_ms + horizon_hours * 3600 * 1000
-    window_bars = [
-        b
-        for b in candles
-        if isinstance(b, dict)
-        and b.get("t") is not None
-        and start_ms <= int(b["t"]) <= end_ms
-    ]
+    bar_step_ms = _infer_bar_step_ms(candles)
+
+    # Strictly include ONLY bars wholly contained inside [start_ms, end_ms] (bar_close_ms <= end_ms)
+    window_bars: list[dict[str, Any]] = []
+    max_bar_close_ms = 0
+    for b in candles:
+        if not isinstance(b, dict) or b.get("t") is None:
+            continue
+        try:
+            open_ms = int(b["t"])
+            close_ms = int(b["T"]) if b.get("T") is not None else (open_ms + bar_step_ms)
+        except (ValueError, TypeError):
+            continue
+        if open_ms < start_ms or close_ms > end_ms:
+            continue
+        bar_copy = dict(b)
+        bar_copy["T"] = close_ms
+        window_bars.append(bar_copy)
+        if close_ms > max_bar_close_ms:
+            max_bar_close_ms = close_ms
+
     if not window_bars:
         return None
 
@@ -382,15 +415,27 @@ def _evaluate_snapshot_with_candles(
     raw_metrics = features.get("metrics")
     metrics: dict[str, Any] = raw_metrics if isinstance(raw_metrics, dict) else {}
 
-    stop_px = _d(metrics.get("invalidation_stop_price_usd"), _ZERO)
-    if stop_px <= _ZERO:
+    # Directionally validate stop/TP against `entry_px` so shifted prices NEVER create unstopped trades
+    raw_stop = _d(metrics.get("invalidation_stop_price_usd"), _ZERO)
+    stop_valid = (raw_stop > entry_px) if is_short else (_ZERO < raw_stop < entry_px)
+    if stop_valid:
+        stop_px = raw_stop
+        cand_tp1 = _d(metrics.get("tp1_price_usd"), _ZERO)
+        cand_tp2 = _d(metrics.get("target_price_usd"), _ZERO)
+        tp1_px: Decimal | None = (
+            cand_tp1 if ((_ZERO < cand_tp1 < entry_px) if is_short else (cand_tp1 > entry_px)) else None
+        )
+        tp2_px: Decimal | None = (
+            cand_tp2 if ((_ZERO < cand_tp2 < entry_px) if is_short else (cand_tp2 > entry_px)) else None
+        )
+    else:
         stop_px = (
             entry_px * Decimal("1.075") if is_short else entry_px * Decimal("0.925")
         ).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
-    tp1_px = _d(metrics.get("tp1_price_usd"), _ZERO) or None
-    tp2_px = _d(metrics.get("target_price_usd"), _ZERO) or None
-    funding_bps = _d(metrics.get("hl_funding_8h_bps"), _ZERO)
+        tp1_px = None
+        tp2_px = None
 
+    funding_bps = _d(metrics.get("hl_funding_8h_bps"), _ZERO)
     exec_res = evaluate_candle_path_execution(
         direction=direction,
         entry_price_usd=entry_px,
@@ -405,10 +450,19 @@ def _evaluate_snapshot_with_candles(
         start_ms=start_ms,
         end_ms=end_ms,
     )
+
+    # Reject incomplete candle windows for horizon-expired exits (prevents grading unfinished trades!)
+    if exec_res.exit_reason in {"HORIZON_EXPIRED", "TP1_THEN_HORIZON"}:
+        if max_bar_close_ms < (end_ms - bar_step_ms):
+            return None
+
+    # Conservative purge timestamp: full horizon close ensures zero future label overlap across folds
+    outcome_avail_dt = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc)
     orig_score = _d(snapshot.get("score"))
     return BacktestTradeRecord(
         snapshot_id=str(snapshot["snapshot_id"]),
         captured_at_utc=dt.isoformat(),
+        outcome_available_at_utc=outcome_avail_dt.isoformat(),
         asset_symbol=str(snapshot["asset_symbol"]).upper(),
         direction=direction,
         primary_engine=str(snapshot.get("primary_engine") or "hl_whales"),
@@ -456,13 +510,12 @@ def _grid_calibrate_weights_on_train(
     train_pairs: list[tuple[dict[str, Any], BacktestTradeRecord]],
     baseline: ScorerWeights,
 ) -> tuple[ScorerWeights, bool]:
-    """Deterministically grid-search ScorerWeights STRICTLY on the chronological training fold."""
+    """Deterministically grid-search ScorerWeights STRICTLY on the purged chronological training fold."""
     if len(train_pairs) < 4:
         return baseline, False
 
     min_required_trades = max(3, len(train_pairs) // 4)
     best_weights = baseline
-    best_objective = Decimal("-999999")
     improved = False
 
     def _score_candidate(w: ScorerWeights) -> tuple[Decimal, int]:
@@ -474,18 +527,23 @@ def _grid_calibrate_weights_on_train(
         if len(admitted) < min_required_trades:
             return Decimal("-999999"), len(admitted)
         m = compute_split_metrics(admitted)
-        # Regularized objective: Sharpe proxy + 0.25 * avg_return - 0.10 * max_drawdown
         obj = m.sharpe_proxy + (m.avg_exec_return_pct * Decimal("0.25")) - (m.max_drawdown_pct * Decimal("0.10"))
         return obj, len(admitted)
 
     baseline_obj, _ = _score_candidate(baseline)
     best_objective = baseline_obj
 
+    # Never search below caller's requested min_score_threshold
+    thresh_candidates = [baseline.min_score_threshold]
+    bumped = baseline.min_score_threshold + Decimal("5.0")
+    if bumped <= Decimal("95.0"):
+        thresh_candidates.append(bumped)
+
     for whale_m in (Decimal("0.85"), Decimal("1.00"), Decimal("1.15")):
         for fee_m in (Decimal("0.85"), Decimal("1.00"), Decimal("1.15")):
             for cex_m in (Decimal("0.50"), Decimal("1.00"), Decimal("1.50")):
                 for regime_b in (Decimal("0.00"), Decimal("4.00"), Decimal("8.00")):
-                    for thresh in (baseline.min_score_threshold, min(Decimal("85.0"), baseline.min_score_threshold + Decimal("5.0"))):
+                    for thresh in thresh_candidates:
                         cand = ScorerWeights(
                             whale_mult=whale_m,
                             fee_mult=fee_m,
@@ -517,7 +575,7 @@ def run_deterministic_walk_forward(
     slippage_bps_roundtrip: Decimal = DEFAULT_ROUNDTRIP_SLIPPAGE_BPS,
     now: datetime | None = None,
 ) -> WalkForwardBacktestReport:
-    """Execute pure-Decimal chronological walk-forward evaluation & calibration (ZERO LLM replay)."""
+    """Execute pure-Decimal purged chronological walk-forward evaluation & calibration (ZERO LLM replay)."""
     ref_now = now or datetime.now(timezone.utc)
     base_w = baseline_weights or ScorerWeights()
     clamped_ratio = max(Decimal("0.50"), min(Decimal("0.80"), train_ratio))
@@ -526,8 +584,9 @@ def run_deterministic_walk_forward(
     deduped = _dedupe_chronological_snapshots(snapshots, cooldown_hours=cooldown_hours)
     evaluable: list[tuple[dict[str, Any], BacktestTradeRecord]] = []
     data_source = "feature_snapshots_candles"
+    applied_horizon_mode = "fixed_hours"
 
-    # 1. Primary path: replay numerical feature snapshots over chronological OHLCV candles
+    # 1. Primary path: replay numerical feature snapshots over completed chronological OHLCV candle windows
     if candles_by_symbol:
         for snap in deduped:
             sym = str(snap.get("asset_symbol") or "").upper()
@@ -542,17 +601,24 @@ def run_deterministic_walk_forward(
             if rec is not None:
                 evaluable.append((snap, rec))
 
-    # 2. Fallback path: replay resolved immutable ledger setups if candle-backed snapshots < 2
+    # 2. Fallback path: replay resolved immutable ledger setups with chronological cooldown deduplication
     if len(evaluable) < 2 and ledger_commits and ledger_resolutions:
         data_source = "ledger_resolutions"
+        applied_horizon_mode = "ledger_recorded_horizon"
         commit_by_id = {str(c.get("setup_id")): c for c in ledger_commits if c.get("setup_id")}
-        res_rows: list[tuple[datetime, dict[str, Any], BacktestTradeRecord]] = []
+        raw_res_rows: list[tuple[datetime, dict[str, Any], BacktestTradeRecord]] = []
         for r in ledger_resolutions:
             sid = str(r.get("setup_id") or "")
             c = commit_by_id.get(sid)
             if c is None:
                 continue
             dt = _parse_iso_utc(c.get("created_at_utc")) or ref_now
+            rec_horizon_h = _horizon_hours_from_label(r.get("horizon") or c.get("horizon"), horizon_hours)
+            avail_dt = (
+                _parse_iso_utc(r.get("resolved_at_utc"))
+                or _parse_iso_utc(c.get("resolve_at_utc"))
+                or (dt + timedelta(hours=rec_horizon_h))
+            )
             entry_px = _d(r.get("entry_price_usd"), _ONE)
             exit_px = _d(r.get("exit_price_usd"), entry_px)
             ret_pct = _d(r.get("exec_return_pct") if r.get("exec_return_pct") is not None else r.get("raw_return_pct"))
@@ -577,6 +643,7 @@ def run_deterministic_walk_forward(
             tr = BacktestTradeRecord(
                 snapshot_id=sid,
                 captured_at_utc=dt.isoformat(),
+                outcome_available_at_utc=avail_dt.isoformat(),
                 asset_symbol=snap_proxy["asset_symbol"],
                 direction=snap_proxy["direction"],
                 primary_engine=snap_proxy["primary_engine"],
@@ -590,9 +657,21 @@ def run_deterministic_walk_forward(
                 exec_outcome=1 if outcome == 1 else 0,
                 split="train",
             )
-            res_rows.append((dt, snap_proxy, tr))
-        res_rows.sort(key=lambda tup: tup[0])
-        evaluable = [(snap_p, tr) for _, snap_p, tr in res_rows]
+            raw_res_rows.append((dt, snap_proxy, tr))
+        raw_res_rows.sort(key=lambda tup: tup[0])
+
+        # Apply cooldown deduplication to ledger rows as well
+        cooldown = timedelta(hours=max(1, cooldown_hours))
+        last_seen: dict[tuple[str, str], datetime] = {}
+        evaluable = []
+        for dt, snap_p, tr in raw_res_rows:
+            norm_dir = "SHORT" if "SHORT" in tr.direction.upper() else "LONG"
+            key = (tr.asset_symbol, norm_dir)
+            prev = last_seen.get(key)
+            if prev is not None and (dt - prev) < cooldown:
+                continue
+            last_seen[key] = dt
+            evaluable.append((snap_p, tr))
 
     if len(evaluable) < 2:
         return WalkForwardBacktestReport(
@@ -600,8 +679,10 @@ def run_deterministic_walk_forward(
             ran_at_utc=ref_now.isoformat(),
             gate_v5_1_zero_llm_replay=True,
             data_source="insufficient_data",
+            applied_horizon_mode=applied_horizon_mode,
             snapshots_scanned=len(snapshots),
             evaluable_trades=len(evaluable),
+            purged_train_count=0,
             train_ratio_pct=(clamped_ratio * _HUNDRED).quantize(_Q2, rounding=ROUND_HALF_EVEN),
             horizon_hours=horizon_hours,
             cooldown_hours=cooldown_hours,
@@ -616,10 +697,20 @@ def run_deterministic_walk_forward(
         )
 
     split_idx = max(1, min(len(evaluable) - 1, int(Decimal(len(evaluable)) * clamped_ratio)))
-    train_pairs = [(s, tr.model_copy(update={"split": "train"})) for s, tr in evaluable[:split_idx]]
+    raw_train_pairs = [(s, tr.model_copy(update={"split": "train"})) for s, tr in evaluable[:split_idx]]
     test_pairs = [(s, tr.model_copy(update={"split": "test"})) for s, tr in evaluable[split_idx:]]
 
-    calibrated_w, cal_applied = _grid_calibrate_weights_on_train(train_pairs, base_w)
+    # Purged walk-forward split: exclude any train trade whose outcome resolves AFTER the first test trade opens
+    first_test_entry = _parse_iso_utc(test_pairs[0][1].captured_at_utc)
+    purged_train_pairs: list[tuple[dict[str, Any], BacktestTradeRecord]] = []
+    for snap, tr in raw_train_pairs:
+        avail = _parse_iso_utc(tr.outcome_available_at_utc)
+        if first_test_entry is not None and avail is not None and avail > first_test_entry:
+            continue
+        purged_train_pairs.append((snap, tr))
+    purged_train_count = len(raw_train_pairs) - len(purged_train_pairs)
+
+    calibrated_w, cal_applied = _grid_calibrate_weights_on_train(purged_train_pairs, base_w)
 
     def _apply_weights(pairs: list[tuple[dict[str, Any], BacktestTradeRecord]], w: ScorerWeights) -> list[BacktestTradeRecord]:
         admitted: list[BacktestTradeRecord] = []
@@ -629,8 +720,8 @@ def run_deterministic_walk_forward(
                 admitted.append(tr.model_copy(update={"recomputed_score": sc}))
         return admitted
 
-    train_base_trades = _apply_weights(train_pairs, base_w)
-    train_cal_trades = _apply_weights(train_pairs, calibrated_w)
+    train_base_trades = _apply_weights(purged_train_pairs, base_w)
+    train_cal_trades = _apply_weights(purged_train_pairs, calibrated_w)
     oos_base_trades = _apply_weights(test_pairs, base_w)
     oos_cal_trades = _apply_weights(test_pairs, calibrated_w)
 
@@ -662,8 +753,10 @@ def run_deterministic_walk_forward(
         ran_at_utc=ref_now.isoformat(),
         gate_v5_1_zero_llm_replay=True,
         data_source=data_source,
+        applied_horizon_mode=applied_horizon_mode,
         snapshots_scanned=len(snapshots),
         evaluable_trades=len(evaluable),
+        purged_train_count=purged_train_count,
         train_ratio_pct=(clamped_ratio * _HUNDRED).quantize(_Q2, rounding=ROUND_HALF_EVEN),
         horizon_hours=horizon_hours,
         cooldown_hours=cooldown_hours,
@@ -694,15 +787,20 @@ async def execute_walk_forward_backtest_from_store(
 ) -> WalkForwardBacktestReport:
     """Load persisted numerical snapshots + ledger resolutions, optionally fetch 1h candles, and persist report."""
     store = get_store(db_path, database_url=database_url)
-    snapshots = store.list_market_feature_snapshots(limit=2000)
+    since_dt = (datetime.now(timezone.utc) - timedelta(hours=336)) if fetch_candles else None
 
-    commits: list[dict[str, Any]] = []
-    resolutions: list[dict[str, Any]] = []
-    try:
-        ledger = HashChainLedger(ledger_path)
-        commits, resolutions = ledger.list_opportunity_commits_and_resolutions()
-    except LedgerTamperError:
-        commits, resolutions = [], []
+    def _load_inputs() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        snaps = store.list_market_feature_snapshots(since_utc=since_dt, limit=2000)
+        commits_l: list[dict[str, Any]] = []
+        resolutions_l: list[dict[str, Any]] = []
+        try:
+            ledger = HashChainLedger(ledger_path)
+            commits_l, resolutions_l = ledger.list_opportunity_commits_and_resolutions()
+        except LedgerTamperError:
+            commits_l, resolutions_l = [], []
+        return snaps, commits_l, resolutions_l
+
+    snapshots, commits, resolutions = await asyncio.to_thread(_load_inputs)
 
     candles_by_symbol: dict[str, list[dict[str, Any]]] = {}
     if fetch_candles and snapshots:
@@ -720,7 +818,8 @@ async def execute_walk_forward_backtest_from_store(
         fetched = await asyncio.gather(*(_fetch_one(sym) for sym in unique_syms))
         candles_by_symbol = {sym: bars for sym, bars in fetched if bars}
 
-    report = run_deterministic_walk_forward(
+    report = await asyncio.to_thread(
+        run_deterministic_walk_forward,
         snapshots=snapshots,
         candles_by_symbol=candles_by_symbol if candles_by_symbol else None,
         ledger_commits=commits,
@@ -730,7 +829,7 @@ async def execute_walk_forward_backtest_from_store(
         horizon_hours=horizon_hours,
         cooldown_hours=cooldown_hours,
     )
-    store.set_state("last_walk_forward_backtest_json", report.model_dump_json())
+    await asyncio.to_thread(store.set_state, "last_walk_forward_backtest_json", report.model_dump_json())
     return report
 
 

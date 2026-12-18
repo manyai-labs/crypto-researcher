@@ -16,6 +16,7 @@ from decimal import Decimal
 from ..gates.citation_linter import lint_markdown_output
 from ..gates.structured_citations import (
     build_receipt_metric_catalog,
+    looks_like_structured_json,
     parse_and_render_structured_bear,
     strip_llm_wrappers,
 )
@@ -116,29 +117,29 @@ async def run_blind_bear_check(
             temperature=0.1,
             max_tokens=260,
         )
-        # 1. Preferred structured-citation path (0.000% numeric drift)
-        structured_txt, structured_lint = parse_and_render_structured_bear(
-            resp.content, receipt_store, now=now
-        )
-        if (
-            structured_txt
-            and structured_lint.passed
-            and len(structured_txt) >= 25
-            and not _BANNED_BOILERPLATE_RE.search(structured_txt)
-        ):
-            return structured_txt[:460], True
-
-        # 2. Graceful fallback if model returned clean Markdown prose that still passes Gate D2
-        candidate = " ".join(strip_llm_wrappers(resp.content).split())
-        if (
-            candidate
-            and not candidate.startswith("{")
-            and len(candidate) >= 25
-            and not _BANNED_BOILERPLATE_RE.search(candidate)
-        ):
-            lint = lint_markdown_output(candidate, receipt_store, now=now)
-            if lint.passed:
-                return candidate[:460], True
+        # Classify response once: rejected structured JSON MUST NOT fall through to Markdown fallback
+        if looks_like_structured_json(resp.content):
+            structured_txt, structured_lint = parse_and_render_structured_bear(
+                resp.content, receipt_store, now=now, max_chars=460
+            )
+            if (
+                structured_txt
+                and structured_lint.passed
+                and len(structured_txt) >= 25
+                and not _BANNED_BOILERPLATE_RE.search(structured_txt)
+            ):
+                return structured_txt, True
+        else:
+            # Backward-compatible plain prose fallback: enforce char budget BEFORE Gate D2 lint (zero post-lint slicing)
+            candidate = " ".join(strip_llm_wrappers(resp.content).split())
+            if (
+                candidate
+                and 25 <= len(candidate) <= 460
+                and not _BANNED_BOILERPLATE_RE.search(candidate)
+            ):
+                lint = lint_markdown_output(candidate, receipt_store, now=now)
+                if lint.passed:
+                    return candidate, True
     except (BudgetExceededError, RuntimeError, Exception):
         pass
 

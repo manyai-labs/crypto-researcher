@@ -23,6 +23,7 @@ from decimal import Decimal
 from ..gates.citation_linter import LintResult, lint_markdown_output
 from ..gates.structured_citations import (
     build_receipt_metric_catalog,
+    looks_like_structured_json,
     parse_and_render_structured_bench,
     parse_and_render_structured_judge,
 )
@@ -45,7 +46,7 @@ You have ZERO visibility into the Red Bench. Build the strongest objective, rece
 STRICT STRUCTURED-CITATION GATE D1 RULES:
 1. Return ONLY valid JSON matching:
 {"claims": [{"claim": "<analytical mechanism WITHOUT raw $, %, or bps numbers>", "citations": [{"receipt_id": "E-xxxxxxxxxxxx", "metric_key": "<exact key from receipt>", "label": "<short label>"}]}]}
-2. Emit 2 to 4 concise claims in neutral, impersonal analytical tone — ZERO buy/long/position-sizing directives.
+2. Emit 1 to 4 concise claims in neutral, impersonal analytical tone — ZERO buy/long/position-sizing directives.
 3. NEVER invent receipt_ids or metric_keys; cite ONLY exact `receipt_id` and `metric_key` pairs present in FROZEN EVIDENCE RECEIPTS so deterministic code injects exact verified numbers with 0% drift."""
 
 _RED_SYSTEM = """You are the BLIND RED BENCH (Forensic Skeptic / Short-Seller Analyst) in Crux's adversarial research court.
@@ -53,7 +54,7 @@ You have ZERO visibility into the Blue Bench. Build the sharpest objective, rece
 STRICT STRUCTURED-CITATION GATE D1 RULES:
 1. Return ONLY valid JSON matching:
 {"claims": [{"claim": "<forensic risk mechanism WITHOUT raw $, %, or bps numbers>", "citations": [{"receipt_id": "E-xxxxxxxxxxxx", "metric_key": "<exact key from receipt>", "label": "<short label>"}]}]}
-2. Emit 2 to 4 concise claims in neutral, impersonal analytical tone — ZERO sell/short/position-sizing directives.
+2. Emit 1 to 4 concise claims in neutral, impersonal analytical tone — ZERO sell/short/position-sizing directives.
 3. NEVER invent receipt_ids or metric_keys; cite ONLY exact `receipt_id` and `metric_key` pairs present in FROZEN EVIDENCE RECEIPTS so deterministic code injects exact verified numbers with 0% drift."""
 
 _JUDGE_SYSTEM = """You are the CROSS-MODEL EVIDENCE-GATED JUDGE adjudicating Crux's Blind Blue vs. Red Court under FinCom Disagree-or-Commit rules.
@@ -222,45 +223,48 @@ async def _run_blind_bench(
         total_out += resp.completion_tokens
         used_model = resp.model
 
-        # 1. Preferred structured-citation JSON path (zero numeric drift)
-        structured_md, structured_lint = parse_and_render_structured_bench(
-            resp.content,
-            heading=bench_heading,
-            receipt_store=receipt_map,
-        )
-        if structured_md and structured_lint.passed:
-            return BenchOutput(
-                role=role,
-                model=used_model,
-                admitted_markdown=structured_md,
-                passed_gate_d1=True,
-                dropped_lines=0,
-                prompt_tokens=total_in,
-                completion_tokens=total_out,
+        # Classify once: rejected structured/fenced JSON MUST NEVER fall through to Markdown fallback
+        is_structured = looks_like_structured_json(resp.content)
+        if is_structured:
+            structured_md, structured_lint = parse_and_render_structured_bench(
+                resp.content,
+                heading=bench_heading,
+                receipt_store=receipt_map,
             )
-
-        # 2. Backward-compatible markdown fallback (still strictly gated by Gate D1)
-        cleaned = _strip_think(resp.content)
-        lint = lint_markdown_output(cleaned, receipt_map)
-        if lint.passed and cleaned and not cleaned.lstrip().startswith("{"):
-            return BenchOutput(
-                role=role,
-                model=used_model,
-                admitted_markdown=cleaned,
-                passed_gate_d1=True,
-                dropped_lines=0,
-                prompt_tokens=total_in,
-                completion_tokens=total_out,
-            )
-        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in (structured_lint.violations or lint.violations))
+            if structured_md and structured_lint.passed:
+                return BenchOutput(
+                    role=role,
+                    model=used_model,
+                    admitted_markdown=structured_md,
+                    passed_gate_d1=True,
+                    dropped_lines=0,
+                    prompt_tokens=total_in,
+                    completion_tokens=total_out,
+                )
+            cleaned = ""
+            lint = structured_lint
+        else:
+            cleaned = _strip_think(resp.content)
+            lint = lint_markdown_output(cleaned, receipt_map)
+            if lint.passed and cleaned:
+                return BenchOutput(
+                    role=role,
+                    model=used_model,
+                    admitted_markdown=cleaned,
+                    passed_gate_d1=True,
+                    dropped_lines=0,
+                    prompt_tokens=total_in,
+                    completion_tokens=total_out,
+                )
+        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in lint.violations)
         prompt = (
             f"{evidence_prompt}\n\n"
-            f"YOUR BRIEF FAILED STRUCTURED GATE D1 LINTER:\n{errs or '- Invalid JSON or unknown receipt_id/metric_key'}\n"
+            f"YOUR BRIEF FAILED STRUCTURED GATE D1 LINTER:\n{errs or '- Invalid JSON, raw numbers in claim text, or unknown receipt_id/metric_key'}\n"
             "Return valid JSON referencing ONLY exact `receipt_id` and `metric_key` pairs from AVAILABLE RECEIPT METRIC CATALOG, with NO raw $, %, or bps numbers in `claim`."
         )
 
-    if cleaned.lstrip().startswith("{"):
-        admitted, dropped = "", len(cleaned.splitlines())
+    if not cleaned or looks_like_structured_json(cleaned):
+        admitted, dropped = "", max(1, len(cleaned.splitlines()))
     else:
         admitted, dropped = _hard_drop_violating_lines(cleaned, lint)
     if not admitted:
@@ -364,27 +368,31 @@ async def run_crux_court(
         j_out += j_resp.completion_tokens
         j_used = j_resp.model
 
-        structured_verdict, structured_lint = parse_and_render_structured_judge(
-            j_resp.content,
-            receipt_store=receipt_map,
-        )
-        if structured_verdict and structured_lint.passed:
-            verdict_md = structured_verdict
+        is_structured_j = looks_like_structured_json(j_resp.content)
+        if is_structured_j:
+            structured_verdict, structured_lint = parse_and_render_structured_judge(
+                j_resp.content,
+                receipt_store=receipt_map,
+            )
+            if structured_verdict and structured_lint.passed:
+                verdict_md = structured_verdict
+                j_lint = structured_lint
+                break
+            verdict_md = ""
             j_lint = structured_lint
-            break
-
-        verdict_md = _strip_think(j_resp.content)
-        j_lint = lint_markdown_output(verdict_md, receipt_map)
-        if j_lint.passed and verdict_md and not verdict_md.lstrip().startswith("{"):
-            break
-        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in (structured_lint.violations or j_lint.violations))
+        else:
+            verdict_md = _strip_think(j_resp.content)
+            j_lint = lint_markdown_output(verdict_md, receipt_map)
+            if j_lint.passed and verdict_md:
+                break
+        errs = "\n".join(f"- Line {v.line_no} [{v.code}]: {v.message}" for v in j_lint.violations)
         j_prompt = (
             f"{base_judge_prompt}\n\n"
-            f"YOUR VERDICT FAILED STRUCTURED GATE D2:\n{errs or '- Invalid JSON or unknown receipt_id/metric_key'}\n"
+            f"YOUR VERDICT FAILED STRUCTURED GATE D2:\n{errs or '- Invalid JSON, missing verified citation on consensus_facts, raw numbers in claim text, or unknown receipt_id/metric_key'}\n"
             "Return valid JSON referencing ONLY exact `receipt_id` and `metric_key` pairs from AVAILABLE RECEIPT METRIC CATALOG, with NO raw $, %, or bps numbers in `claim`."
         )
 
-    passed_d2 = bool(j_lint.passed and verdict_md and not verdict_md.lstrip().startswith("{"))
+    passed_d2 = bool(j_lint.passed and verdict_md and not looks_like_structured_json(verdict_md))
     if not passed_d2:
         fallback_ids = ", ".join(f"[{r.receipt_id}]" for r in receipts[:3])
         verdict_md = (

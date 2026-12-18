@@ -1,9 +1,10 @@
 """Read-Only Multi-Chain Wallet Sync (Hyperliquid, EVM, Solana) & Portfolio Risk OS (CRUX-36).
 
-Hard Security Invariants:
+Hard Security & Integrity Invariants:
 - STRICTLY READ-ONLY: zero private keys, zero seed phrases, zero signing libraries, zero write RPCs.
-- Public address format validation rejects raw private keys / mnemonics fail-closed.
+- Public address validation checks EIP-55 checksum for EVM/HL and 32-byte decoded Ed25519 pubkey for Solana.
 - 100% `decimal.Decimal` arithmetic for equity, exposure, net beta, liquidation distance, and contagion blast radius.
+- Partial RPC errors or unavailable mark prices NEVER silently overwrite a valid prior portfolio snapshot with $0.
 """
 
 from __future__ import annotations
@@ -37,10 +38,12 @@ _ZERO = Decimal("0")
 _HUNDRED = Decimal("100")
 
 _EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
-_SOL_ADDR_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_BASE58_INDEX = {ch: idx for idx, ch in enumerate(_BASE58_ALPHABET)}
 _PRIVATE_KEY_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{64}$")
 
 _SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+_TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 _HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 _SUPPORTED_EVM_CHAINS: tuple[str, ...] = ("eip155:1", "eip155:42161", "eip155:10", "eip155:8453")
 _STABLECOIN_SYMBOLS: frozenset[str] = frozenset(
@@ -58,6 +61,26 @@ def _d(raw: Any, default: Decimal = _ZERO) -> Decimal:
         return v if v.is_finite() else default
     except (InvalidOperation, ValueError, TypeError):
         return default
+
+
+def _decode_base58(raw: str) -> bytes:
+    """Decode strict Base58 string to raw bytes (raises ValueError on invalid characters)."""
+    if not raw:
+        raise ValueError("Empty Base58 string")
+    num = 0
+    for ch in raw:
+        val = _BASE58_INDEX.get(ch)
+        if val is None:
+            raise ValueError(f"Invalid Base58 character: {ch!r}")
+        num = num * 58 + val
+    leading_zeros = 0
+    for ch in raw:
+        if ch == "1":
+            leading_zeros += 1
+        else:
+            break
+    body = num.to_bytes((num.bit_length() + 7) // 8, "big") if num > 0 else b""
+    return (b"\x00" * leading_zeros) + body
 
 
 def validate_wallet_address(chain_type: str, address: str) -> str:
@@ -79,8 +102,14 @@ def validate_wallet_address(chain_type: str, address: str) -> str:
             raise ValueError(f"Invalid {norm_chain} public address: expected 0x followed by 40 hex characters")
         return to_checksum_address(raw)
 
-    if not _SOL_ADDR_RE.match(raw):
-        raise ValueError("Invalid Solana public address: expected 32-44 base58 characters")
+    if not (32 <= len(raw) <= 44):
+        raise ValueError("Invalid Solana public address: expected 32-byte Base58 Ed25519 public key")
+    try:
+        decoded = _decode_base58(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid Solana public address: {exc}") from exc
+    if len(decoded) != 32:
+        raise ValueError(f"Invalid Solana public address: expected 32 decoded bytes, got {len(decoded)}")
     return raw
 
 
@@ -188,6 +217,7 @@ async def fetch_hyperliquid_wallet_snapshot(
         "total_notional_usd": str(total_ntl.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
         "margin_used_usd": str(margin_used.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
         "positions": positions,
+        "partial_sync": False,
         "errors": [],
     }
 
@@ -201,6 +231,9 @@ async def fetch_evm_wallet_snapshot(
 ) -> dict[str, Any]:
     """Read-only fetch of native ETH + registry ERC-20 balances across supported EVM chains."""
     canonical = validate_wallet_address("evm", address)
+    if not mark_prices:
+        raise RuntimeError("Live mark prices unavailable; refusing to zero out EVM wallet valuation")
+
     calldata = encode_balance_of_calldata(canonical)
     positions: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -297,8 +330,8 @@ async def fetch_evm_wallet_snapshot(
                                 "liquidation_distance_pct": None,
                             }
                         )
-                except Exception:
-                    return
+                except Exception as exc:
+                    errors.append(f"{chain_id}:{ent.slug}:{type(exc).__name__}")
 
         if chain_entries:
             await asyncio.gather(*(_check_erc20(e) for e in chain_entries))
@@ -314,6 +347,7 @@ async def fetch_evm_wallet_snapshot(
         "total_notional_usd": str(total_usd),
         "margin_used_usd": "0.00",
         "positions": positions,
+        "partial_sync": bool(errors),
         "errors": errors,
     }
 
@@ -324,8 +358,11 @@ async def fetch_solana_wallet_snapshot(
     registry: dict[str, ProtocolEntry],
     mark_prices: dict[str, Decimal],
 ) -> dict[str, Any]:
-    """Read-only fetch of native SOL + SPL token balances mapped to registry protocols."""
+    """Read-only fetch of native SOL + SPL & Token-2022 balances mapped to registry protocols."""
     canonical = validate_wallet_address("solana", address)
+    if not mark_prices:
+        raise RuntimeError("Live mark prices unavailable; refusing to zero out Solana wallet valuation")
+
     positions: list[dict[str, Any]] = []
     errors: list[str] = []
 
@@ -365,47 +402,48 @@ async def fetch_solana_wallet_snapshot(
     except Exception as exc:
         errors.append(f"solana:getBalance:{type(exc).__name__}")
 
-    # 2. SPL Token balances
-    try:
-        tok_resp, _ = await _solana_rpc_with_fallback(
-            "getTokenAccountsByOwner",
-            [canonical, {"programId": _SPL_TOKEN_PROGRAM}, {"encoding": "jsonParsed"}],
-        )
-        accounts = ((tok_resp.get("result") or {}).get("value")) or []
-        for acc in accounts:
-            info = (((acc.get("account") or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
-            mint = str(info.get("mint") or "")
-            tok_amt = info.get("tokenAmount") or {}
-            ui_amt = _d(tok_amt.get("uiAmountString") or tok_amt.get("uiAmount"))
-            if not mint or ui_amt <= _ZERO:
-                continue
-            ent = mint_map.get(mint)
-            if ent is None:
-                continue
-            sym, slug = _resolve_symbol_and_slug(ent)
-            px = _price_for_symbol(sym, mark_prices)
-            ntl = (ui_amt * px).quantize(_Q2, rounding=ROUND_HALF_EVEN)
-            if ntl >= Decimal("1.00") or px == _ZERO:
-                positions.append(
-                    {
-                        "symbol": sym,
-                        "protocol_slug": slug,
-                        "venue": "solana_spot",
-                        "chain_id": "solana:mainnet-beta",
-                        "position_type": "spot",
-                        "side": "LONG",
-                        "quantity": str(ui_amt.quantize(_Q4, rounding=ROUND_HALF_EVEN)),
-                        "entry_price_usd": None,
-                        "mark_price_usd": str(px.quantize(_Q4, rounding=ROUND_HALF_EVEN)),
-                        "notional_usd": str(ntl),
-                        "unrealized_pnl_usd": "0.00",
-                        "leverage": "1.00",
-                        "liquidation_price_usd": None,
-                        "liquidation_distance_pct": None,
-                    }
-                )
-    except Exception as exc:
-        errors.append(f"solana:getTokenAccountsByOwner:{type(exc).__name__}")
+    # 2. SPL Token & Token-2022 balances (covers PYUSD-Solana and future Token-2022 assets)
+    for prog_label, program_id in (("spl", _SPL_TOKEN_PROGRAM), ("token2022", _TOKEN_2022_PROGRAM)):
+        try:
+            tok_resp, _ = await _solana_rpc_with_fallback(
+                "getTokenAccountsByOwner",
+                [canonical, {"programId": program_id}, {"encoding": "jsonParsed"}],
+            )
+            accounts = ((tok_resp.get("result") or {}).get("value")) or []
+            for acc in accounts:
+                info = (((acc.get("account") or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
+                mint = str(info.get("mint") or "")
+                tok_amt = info.get("tokenAmount") or {}
+                ui_amt = _d(tok_amt.get("uiAmountString") or tok_amt.get("uiAmount"))
+                if not mint or ui_amt <= _ZERO:
+                    continue
+                ent = mint_map.get(mint)
+                if ent is None:
+                    continue
+                sym, slug = _resolve_symbol_and_slug(ent)
+                px = _price_for_symbol(sym, mark_prices)
+                ntl = (ui_amt * px).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+                if ntl >= Decimal("1.00") or px == _ZERO:
+                    positions.append(
+                        {
+                            "symbol": sym,
+                            "protocol_slug": slug,
+                            "venue": "solana_spot",
+                            "chain_id": "solana:mainnet-beta",
+                            "position_type": "spot",
+                            "side": "LONG",
+                            "quantity": str(ui_amt.quantize(_Q4, rounding=ROUND_HALF_EVEN)),
+                            "entry_price_usd": None,
+                            "mark_price_usd": str(px.quantize(_Q4, rounding=ROUND_HALF_EVEN)),
+                            "notional_usd": str(ntl),
+                            "unrealized_pnl_usd": "0.00",
+                            "leverage": "1.00",
+                            "liquidation_price_usd": None,
+                            "liquidation_distance_pct": None,
+                        }
+                    )
+        except Exception as exc:
+            errors.append(f"solana:{prog_label}:{type(exc).__name__}")
 
     total_usd = sum((_d(p["notional_usd"]) for p in positions), _ZERO).quantize(_Q2, rounding=ROUND_HALF_EVEN)
     return {
@@ -417,6 +455,7 @@ async def fetch_solana_wallet_snapshot(
         "total_notional_usd": str(total_usd),
         "margin_used_usd": "0.00",
         "positions": positions,
+        "partial_sync": bool(errors),
         "errors": errors,
     }
 
@@ -428,7 +467,11 @@ async def sync_single_wallet(
     vault_dir: Path,
     mark_prices: dict[str, Decimal] | None = None,
 ) -> dict[str, Any]:
-    """Fetch read-only balances/positions for one linked wallet and persist snapshot."""
+    """Fetch read-only balances/positions for one linked wallet and persist snapshot safely.
+
+    Never overwrites a previously complete snapshot with a partial/failed RPC read, and binds
+    persistence to `expected_created_at_utc` so deleted/replaced wallet links cannot be clobbered.
+    """
     reg = load_registry(vault_dir)
     bridge = RegistryBridge.from_registry(reg)
     marks = mark_prices if mark_prices is not None else await fetch_live_hl_mark_prices(use_cache=True)
@@ -444,7 +487,18 @@ async def sync_single_wallet(
     else:
         raise ValueError(f"Unsupported chain_type: {chain_type}")
 
-    return store.update_wallet_snapshot(str(wallet["wallet_id"]), snap)
+    if snap.get("errors"):
+        has_prior = isinstance(wallet.get("snapshot"), dict)
+        if has_prior or not snap.get("positions"):
+            raise RuntimeError(
+                f"Partial/failed RPC read ({len(snap['errors'])} errors: {', '.join(snap['errors'][:3])}); preserved prior snapshot"
+            )
+
+    return store.update_wallet_snapshot(
+        str(wallet["wallet_id"]),
+        snap,
+        expected_created_at_utc=str(wallet["created_at_utc"]),
+    )
 
 
 async def sync_all_wallets(
@@ -455,7 +509,7 @@ async def sync_all_wallets(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Concurrently sync all linked read-only wallets (or one wallet_id), isolating per-wallet errors."""
     wallets = store.list_wallet_links()
-    if wallet_id:
+    if wallet_id is not None:
         wallets = [w for w in wallets if w["wallet_id"] == wallet_id]
     if not wallets:
         return store.list_wallet_links(), []
@@ -474,9 +528,22 @@ async def sync_all_wallets(
     )
     for w, res in zip(wallets, results, strict=True):
         if isinstance(res, BaseException):
-            errors.append(f"{w['label']} ({w['chain_type']}): {type(res).__name__}: {str(res)[:120]}")
+            errors.append(f"{w['label']} ({w['chain_type']}): {type(res).__name__}: {str(res)[:140]}")
 
     return store.list_wallet_links(), errors
+
+
+def extract_held_symbols(wallets: list[dict[str, Any]]) -> list[str]:
+    """Return sorted distinct asset symbols currently present across synced wallet snapshots."""
+    syms: set[str] = set()
+    for w in wallets:
+        snap = w.get("snapshot")
+        if not isinstance(snap, dict):
+            continue
+        for pos in snap.get("positions") or []:
+            if isinstance(pos, dict) and pos.get("symbol"):
+                syms.add(str(pos["symbol"]).strip().upper())
+    return sorted(syms)
 
 
 def compute_portfolio_risk_summary(
@@ -529,7 +596,6 @@ def compute_portfolio_risk_summary(
             enriched["wallet_label"] = w["label"]
             all_positions.append(enriched)
 
-            # Liquidation proximity alert (< 15% warning, < 7.5% critical)
             liq_dist_raw = pos.get("liquidation_distance_pct")
             if liq_dist_raw is not None:
                 liq_dist = _d(liq_dist_raw, Decimal("999"))
@@ -553,7 +619,6 @@ def compute_portfolio_risk_summary(
     net_beta_pct = ((net_exp / denom) * _HUNDRED).quantize(_Q2, rounding=ROUND_HALF_EVEN) if denom > _ZERO else _ZERO
     leverage_ratio = (gross_exp / total_equity).quantize(_Q2, rounding=ROUND_HALF_EVEN) if total_equity > _ZERO else _ZERO
 
-    # Concentration alerts (> 35% of gross exposure in one asset, excluding stables)
     concentration_alerts: list[dict[str, Any]] = []
     if gross_exp > _ZERO:
         for sym, sym_ntl in sorted(exposure_by_symbol.items(), key=lambda kv: kv[1], reverse=True):
@@ -570,7 +635,6 @@ def compute_portfolio_risk_summary(
                     }
                 )
 
-    # 30-day unlock cliff overlaps against held symbols
     unlock_overlaps: list[dict[str, Any]] = []
     seen_unlock_syms: set[str] = set()
     for setup in active_setups or []:
@@ -594,7 +658,6 @@ def compute_portfolio_risk_summary(
                 }
             )
 
-    # Live Contagion Blast-Radius mapping across held + pinned protocols
     held_slugs = set(exposure_by_slug.keys()) | set(pinned_slugs or [])
     contagion_blast: list[dict[str, Any]] = []
     if held_slugs:
