@@ -1816,6 +1816,13 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .hud-journal-total {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .hud-pnl-v.pnl-pos, .hud-journal-total.pnl-pos { color: var(--state-ok); }
+    .hud-pnl-v.pnl-neg, .hud-journal-total.pnl-neg { color: var(--state-crit); }
     .hud-trade-row {
       padding: 10px;
       border-radius: var(--radius-md);
@@ -2513,7 +2520,7 @@
       <section class="hud-panel" aria-label="My Open Journal Trades">
         <div class="hud-panel-head">
           <span class="hud-panel-title">My Journal PnL &amp; Open Trades</span>
-          <span class="mono num" id="hud-journal-pnl" style="font-size:12px;font-weight:600;color:var(--text-secondary);">—</span>
+          <span class="mono num hud-journal-total" id="hud-journal-pnl">—</span>
         </div>
         <div id="hud-journal-pnl-strip" class="hud-pnl-strip" aria-label="Total, realized, and open PnL breakdown">
           <div class="hud-pnl-cell">
@@ -5334,7 +5341,7 @@
 
       if (state.journalPublicHidden) {
         if (stripEl) stripEl.style.display = 'none';
-        if (pnlEl) { pnlEl.textContent = 'Private'; pnlEl.className = 'mono num'; }
+        if (pnlEl) { pnlEl.textContent = 'Private'; pnlEl.className = 'mono num hud-journal-total'; }
         if (metaEl) metaEl.textContent = 'Hidden in public read-only mode';
         body.innerHTML = '<div style="font-size:12px;color:var(--text-muted);">Personal Trade Journal is hidden in read-only mode.</div>';
         return;
@@ -5346,7 +5353,7 @@
         setMetricCell(totalEl, null);
         setMetricCell(realizedEl, null);
         setMetricCell(openEl, null);
-        if (pnlEl) { pnlEl.textContent = state.journalError ? 'Stale' : '—'; pnlEl.className = 'mono num'; }
+        if (pnlEl) { pnlEl.textContent = state.journalError ? 'Stale' : '—'; pnlEl.className = 'mono num hud-journal-total'; }
         if (metaEl) metaEl.textContent = state.journalError ? `Stale: ${state.journalError}` : 'Loading...';
         body.innerHTML = `<div style="font-size:12px;color:${state.journalError ? 'var(--state-warn)' : 'var(--text-muted)'};">${state.journalError ? esc(state.journalError) : 'Loading journal...'}</div>`;
         return;
@@ -5361,10 +5368,10 @@
       if (pnlEl) {
         if (totalStr) {
           pnlEl.textContent = state.journalError ? `Total ${totalStr} (stale)` : `Total ${totalStr}`;
-          pnlEl.className = `mono num ${decimalSignClass(sum.total_pnl_usd)}`;
+          pnlEl.className = `mono num hud-journal-total ${decimalSignClass(sum.total_pnl_usd)}`;
         } else {
           pnlEl.textContent = state.journalError ? `${sum.open_count || 0} open (stale)` : `${sum.open_count || 0} open`;
-          pnlEl.className = 'mono num';
+          pnlEl.className = 'mono num hud-journal-total';
         }
       }
       if (metaEl) {
