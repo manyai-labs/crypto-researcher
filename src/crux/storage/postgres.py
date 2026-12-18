@@ -10,6 +10,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import secrets
@@ -321,7 +322,7 @@ def close_all_postgres_pools() -> None:
     with _PG_POOL_LOCK:
         for pool in list(_PG_POOLS.values()):
             try:
-                pool.close()
+                pool.close(timeout=2.0)
             except Exception:
                 pass
         _PG_POOLS.clear()
@@ -332,6 +333,9 @@ def close_all_postgres_pools() -> None:
         clear_postgres_store_cache()
     except Exception:
         pass
+
+
+atexit.register(close_all_postgres_pools)
 
 
 class PostgresStore:
