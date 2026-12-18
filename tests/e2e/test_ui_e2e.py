@@ -475,6 +475,9 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         page.locator("[data-testid='btn-alpha-hud']").click()
         page.wait_for_selector("[data-testid='alpha-hud-drawer'].open", timeout=5000)
         assert page.locator("[data-testid='alpha-hud-drawer']").get_attribute("aria-hidden") == "false"
+        page.wait_for_selector("[data-testid='hud-total-pnl']:has-text('+$33.78')", timeout=10000)
+        page.wait_for_selector("[data-testid='hud-open-pnl']:has-text('+$33.78')", timeout=10000)
+        assert page.locator("[data-testid='hud-realized-pnl']").text_content() == "—"
         page.wait_for_selector("#hud-journal-body:has-text('HYPE')", timeout=10000)
         page.wait_for_selector("#hud-engines-body .hud-eng-row", timeout=10000)
         page.wait_for_selector("#hud-watchdog-meta:has-text('Scope:')", timeout=10000)
