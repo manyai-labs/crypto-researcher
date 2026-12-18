@@ -17,7 +17,7 @@ chmod 700 "${CRUX_DIR}/scripts/vps/"*.sh
 
 # Rebuild ONLY Crux app containers (NEVER pass --profile standalone-https on multi-site VPS!)
 docker compose -p crux --env-file "${CRUX_DIR}/.env" -f "${CRUX_DIR}/docker/docker-compose.prod.yml" \
-  up -d --build --force-recreate data-proxy crux-dashboard
+  up -d --build --force-recreate crux-dashboard
 
 st="starting"
 for _ in $(seq 1 30); do

@@ -355,6 +355,11 @@ async def run_daily_autopilot(
         )
 
         store = BiTemporalStore(db_path)
+        if commit_resolutions:
+            try:
+                meta["retention_pruned"] = store.prune_old_runtime_rows(retention_days=30)
+            except Exception:
+                pass
         delivery: AlertDeliveryResult | None = None
         gate_passed = bool(meta.get("gate_d2_passed"))
         if send_telegram and gate_passed:

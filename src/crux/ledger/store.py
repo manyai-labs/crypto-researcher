@@ -23,6 +23,7 @@ from ..schemas.opportunity import OpportunitySetup
 GENESIS_HASH = "0" * 64
 _LEDGER_LOCKS_GUARD = threading.Lock()
 _LEDGER_LOCKS: dict[Path, threading.RLock] = {}
+_LEDGER_CACHE: dict[Path, dict[str, Any]] = {}
 
 
 def _get_ledger_lock(path: Path) -> threading.RLock:
@@ -70,23 +71,52 @@ class HashChainLedger:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    def verify_chain(self) -> int:
-        """Verify every link from GENESIS_HASH forward; returns verified record count."""
-        entries = self._read_entries()
-        expected_prev = GENESIS_HASH
-        for idx, entry in enumerate(entries, start=1):
-            if entry.get("prev_hash") != expected_prev:
-                raise LedgerTamperError(f"Chain break at line {idx}: prev_hash mismatch")
-            recomputed = self._compute_entry_hash(
-                entry["prev_hash"],
-                entry["record_type"],
-                entry["committed_at_utc"],
-                entry["payload"],
-            )
-            if entry.get("entry_hash") != recomputed:
-                raise LedgerTamperError(f"Tamper detected at line {idx}: entry_hash mismatch")
-            expected_prev = recomputed
-        return len(entries)
+    def _load_verified_entries_cached(self, *, force_full: bool = False) -> list[dict[str, Any]]:
+        """O(1) cached read when unchanged on disk (ino+size+mtime); full SHA-256 verification on any external change."""
+        resolved = self.path.resolve()
+        with _get_ledger_lock(self.path):
+            if not self.path.exists():
+                _LEDGER_CACHE.pop(resolved, None)
+                return []
+            st = self.path.stat()
+            cached = _LEDGER_CACHE.get(resolved)
+            if (
+                not force_full
+                and cached is not None
+                and cached["ino"] == st.st_ino
+                and cached["size"] == st.st_size
+                and cached["mtime_ns"] == st.st_mtime_ns
+            ):
+                return list(cached["entries"])
+
+            entries = self._read_entries()
+            expected_prev = GENESIS_HASH
+            for idx, entry in enumerate(entries, start=1):
+                if entry.get("prev_hash") != expected_prev:
+                    _LEDGER_CACHE.pop(resolved, None)
+                    raise LedgerTamperError(f"Chain break at line {idx}: prev_hash mismatch")
+                recomputed = self._compute_entry_hash(
+                    entry["prev_hash"],
+                    entry["record_type"],
+                    entry["committed_at_utc"],
+                    entry["payload"],
+                )
+                if entry.get("entry_hash") != recomputed:
+                    _LEDGER_CACHE.pop(resolved, None)
+                    raise LedgerTamperError(f"Tamper detected at line {idx}: entry_hash mismatch")
+                expected_prev = recomputed
+            _LEDGER_CACHE[resolved] = {
+                "ino": st.st_ino,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "tail_hash": expected_prev,
+                "entries": list(entries),
+            }
+            return entries
+
+    def verify_chain(self, *, full: bool = True) -> int:
+        """Verify hash-chain integrity; `full=True` re-hashes from genesis, `full=False` uses O(1) stat-checked cache."""
+        return len(self._load_verified_entries_cached(force_full=full))
 
     def _sync_mirror(self) -> None:
         """Atomically mirror ledger.jsonl + SHA-256 digest when CRUX_LEDGER_MIRROR_DIR is configured."""
@@ -106,11 +136,10 @@ class HashChainLedger:
         sha_tmp.replace(sha_dest)
 
     def _append(self, record_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        resolved = self.path.resolve()
         with _get_ledger_lock(self.path):
-            entries = self._read_entries()
+            entries = self._load_verified_entries_cached(force_full=False)
             prev_hash = entries[-1]["entry_hash"] if entries else GENESIS_HASH
-            if entries:
-                self.verify_chain()
             committed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             entry_hash = self._compute_entry_hash(prev_hash, record_type, committed_at, payload)
             record = {
@@ -123,6 +152,15 @@ class HashChainLedger:
             }
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, sort_keys=True) + "\n")
+            st = self.path.stat()
+            entries.append(record)
+            _LEDGER_CACHE[resolved] = {
+                "ino": st.st_ino,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "tail_hash": entry_hash,
+                "entries": entries,
+            }
             try:
                 self._sync_mirror()
             except ValueError:
@@ -158,8 +196,7 @@ class HashChainLedger:
         )
 
     def list_commits_and_resolutions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        self.verify_chain()
-        entries = self._read_entries()
+        entries = self._load_verified_entries_cached(force_full=False)
         commits = [e["payload"] for e in entries if e["record_type"] == "FORECAST_COMMIT"]
         resolutions = [e["payload"] for e in entries if e["record_type"] == "PREDICTION_RESOLUTION"]
         return commits, resolutions
@@ -185,31 +222,43 @@ class HashChainLedger:
         excess_vs_btc_pct: str,
         outcome: int,
         evidence_receipt_id: str,
+        exec_return_pct: str | None = None,
+        exec_outcome: int | None = None,
+        exit_reason: str | None = None,
+        fee_bps: str | None = None,
+        funding_pct: str | None = None,
     ) -> dict[str, Any]:
         if outcome not in (0, 1):
             raise ValueError(f"Opportunity resolution requires outcome in {{0, 1}}, got {outcome}")
-        return self._append(
-            "OPPORTUNITY_RESOLUTION",
-            {
-                "setup_id": setup_id,
-                "primary_engine": primary_engine,
-                "asset_symbol": asset_symbol,
-                "direction": direction,
-                "horizon": horizon,
-                "entry_price_usd": entry_price_usd,
-                "exit_price_usd": exit_price_usd,
-                "btc_entry_price_usd": btc_entry_price_usd,
-                "btc_exit_price_usd": btc_exit_price_usd,
-                "raw_return_pct": raw_return_pct,
-                "excess_vs_btc_pct": excess_vs_btc_pct,
-                "outcome": outcome,
-                "evidence_receipt_id": evidence_receipt_id,
-            },
-        )
+        payload: dict[str, Any] = {
+            "setup_id": setup_id,
+            "primary_engine": primary_engine,
+            "asset_symbol": asset_symbol,
+            "direction": direction,
+            "horizon": horizon,
+            "entry_price_usd": entry_price_usd,
+            "exit_price_usd": exit_price_usd,
+            "btc_entry_price_usd": btc_entry_price_usd,
+            "btc_exit_price_usd": btc_exit_price_usd,
+            "raw_return_pct": raw_return_pct,
+            "excess_vs_btc_pct": excess_vs_btc_pct,
+            "outcome": outcome,
+            "evidence_receipt_id": evidence_receipt_id,
+        }
+        if exec_return_pct is not None:
+            payload["exec_return_pct"] = exec_return_pct
+        if exec_outcome is not None:
+            payload["exec_outcome"] = int(exec_outcome)
+        if exit_reason is not None:
+            payload["exit_reason"] = exit_reason
+        if fee_bps is not None:
+            payload["fee_bps"] = fee_bps
+        if funding_pct is not None:
+            payload["funding_pct"] = funding_pct
+        return self._append("OPPORTUNITY_RESOLUTION", payload)
 
     def list_opportunity_commits_and_resolutions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        self.verify_chain()
-        entries = self._read_entries()
+        entries = self._load_verified_entries_cached(force_full=False)
         commits = [e["payload"] for e in entries if e["record_type"] == "OPPORTUNITY_COMMIT"]
         resolutions = [e["payload"] for e in entries if e["record_type"] == "OPPORTUNITY_RESOLUTION"]
         return commits, resolutions

@@ -59,10 +59,12 @@ resolve_caddy_container() {
 }
 
 CONTAINERS=(
-  "${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}"
   "${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
   "$(resolve_caddy_container)"
 )
+if docker inspect "${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}" >/dev/null 2>&1; then
+  CONTAINERS=("${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}" "${CONTAINERS[@]}")
+fi
 
 send_telegram() {
   local msg="$1"

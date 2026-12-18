@@ -30,15 +30,36 @@ DEFAULT_PAPER_SIZE_USD = Decimal("1000")
 DEFAULT_PAPER_MIN_SCORE = Decimal("70")
 DEFAULT_PAPER_MAX_OPEN = 12
 DEFAULT_PAPER_ALERT_RESERVE = 6
+DEFAULT_PAPER_MAX_SAME_DIR = 4
 ALERT_PRIORITY_MIN_SCORE = Decimal("80")
 DEFAULT_FALLBACK_STOP_PCT = Decimal("8.0")
 MAX_FALLBACK_REF_AGE_MINUTES = 30
+PAPER_ROUNDTRIP_COST_BPS = Decimal("12.0")  # 7 bps HL taker (2x 3.5) + 5 bps slippage
 _SCRIPT_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).exists() else "0" * 64
 
 
 def is_auto_paper_enabled() -> bool:
     """Return True when CRUX_AUTO_PAPER_TRADE=1 is enabled in the environment."""
     return os.getenv("CRUX_AUTO_PAPER_TRADE", "0").strip() == "1"
+
+
+def is_paper_fee_accounting_enabled() -> bool:
+    """Return True when CRUX_PAPER_INCLUDE_FEES=1 is enabled for realistic fee/slippage deductions."""
+    return os.getenv("CRUX_PAPER_INCLUDE_FEES", "0").strip() == "1"
+
+
+def get_paper_max_same_direction() -> int:
+    """Cap simultaneous open auto-paper trades in one direction so correlated alt exposure never piles up."""
+    raw = os.getenv("CRUX_PAPER_MAX_SAME_DIR", "").strip()
+    try:
+        parsed = int(raw) if raw else DEFAULT_PAPER_MAX_SAME_DIR
+    except ValueError:
+        parsed = DEFAULT_PAPER_MAX_SAME_DIR
+    return max(1, min(parsed, 15))
+
+
+def is_leg_quarantine_enabled() -> bool:
+    return os.getenv("CRUX_DISABLE_LEG_QUARANTINE", "0").strip() != "1"
 
 
 def get_paper_size_usd() -> Decimal:
@@ -178,6 +199,69 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
         return None
 
 
+def sync_journal_leg_quarantine(
+    store: BiTemporalStore,
+    *,
+    min_closed_trades: int = 8,
+    max_win_rate_pct: Decimal = Decimal("45.0"),
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect closed paper_auto trades per (engine, direction) and auto-quarantine bleeding legs to SHADOW_ONLY."""
+    import re
+
+    ref_now = now or datetime.now(timezone.utc)
+    closed = [
+        t
+        for t in store.list_journal_trades(status="CLOSED", limit=0)
+        if t.get("trade_mode") == "paper_auto"
+    ]
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for tr in closed:
+        eng = str(tr.get("primary_engine") or "").strip().lower()
+        if not eng:
+            m = re.search(r"Auto-paper\s*·\s*([a-z0-9_]+)", str(tr.get("notes") or ""), re.IGNORECASE)
+            eng = m.group(1).lower() if m else "hl_whales"
+        d = "SHORT" if "SHORT" in str(tr.get("direction") or "").upper() else "LONG"
+        buckets.setdefault((eng, d), []).append(tr)
+
+    updated: list[dict[str, Any]] = []
+    for (eng, d), rows in buckets.items():
+        n = len(rows)
+        if n < min_closed_trades:
+            continue
+        wins = 0
+        total_pct = Decimal("0")
+        total_usd = Decimal("0")
+        for r in rows:
+            pct = to_decimal(r.get("realized_pnl_pct"))
+            usd = to_decimal(r.get("realized_pnl_usd"))
+            total_pct += pct
+            total_usd += usd
+            if pct > Decimal("0") or usd > Decimal("0"):
+                wins += 1
+        wr = ((Decimal(wins) / Decimal(n)) * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+        avg_pct = (total_pct / Decimal(n)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        bleeding = total_usd < Decimal("0") and avg_pct < Decimal("0") and wr < max_win_rate_pct
+        mode = "SHADOW_ONLY" if bleeding else "LIVE"
+        reason = (
+            f"Auto-quarantined from paper book: {wins}/{n} wins ({wr}%), avg {avg_pct}%, net ${total_usd}"
+            if bleeding
+            else f"Paper book healthy: {wins}/{n} wins ({wr}%), avg {avg_pct}%, net ${total_usd}"
+        )
+        store.upsert_engine_leg_policy(
+            engine=eng,
+            direction=d,
+            mode=mode,
+            resolved_n=n,
+            avg_exec_return_pct=avg_pct,
+            win_rate_pct=wr,
+            reason=reason,
+            updated_at_utc=ref_now,
+        )
+        updated.append({"engine": eng, "direction": d, "mode": mode, "n": n, "win_rate_pct": str(wr), "avg_pct": str(avg_pct)})
+    return updated
+
+
 def auto_log_paper_trades(
     *,
     store: BiTemporalStore,
@@ -187,9 +271,11 @@ def auto_log_paper_trades(
     size_usd: Decimal | None = None,
     max_open: int | None = None,
     alert_reserve: int | None = None,
+    max_same_direction: int | None = None,
+    enforce_quarantine: bool | None = None,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Automatically open forward-only paper trades for active actionable setups (zero retrospective PnL).
+    """Automatically open forward-only paper trades with directional correlation cap & SHADOW_ONLY probation.
 
     Score >= 80 (Telegram alert-grade) setups are evaluated first and may use up to `alert_reserve`
     additional slots beyond `max_open` so lower-scoring 70-79 trades can never starve high-conviction alerts.
@@ -199,10 +285,20 @@ def auto_log_paper_trades(
     pos_size = size_usd if size_usd is not None else get_paper_size_usd()
     open_cap = max_open if max_open is not None else get_paper_max_open()
     reserve = max(0, alert_reserve) if alert_reserve is not None else get_paper_alert_reserve()
+    dir_cap = max_same_direction if max_same_direction is not None else get_paper_max_same_direction()
+    do_quarantine = is_leg_quarantine_enabled() if enforce_quarantine is None else enforce_quarantine
     hard_cap = open_cap + reserve
 
+    if do_quarantine:
+        sync_journal_leg_quarantine(store, now=ref_now)
+
     open_trades = store.list_journal_trades(status="OPEN", limit=0)
-    open_paper_count = sum(1 for t in open_trades if t.get("trade_mode") == "paper_auto")
+    open_paper = [t for t in open_trades if t.get("trade_mode") == "paper_auto"]
+    open_paper_count = len(open_paper)
+    open_dir_counts: dict[str, int] = {"LONG": 0, "SHORT": 0}
+    for t in open_paper:
+        td = "SHORT" if "SHORT" in str(t.get("direction") or "").upper() else "LONG"
+        open_dir_counts[td] += 1
     if open_paper_count >= hard_cap:
         return []
 
@@ -232,8 +328,22 @@ def auto_log_paper_trades(
         setup_id = str(setup.get("setup_id") or "").strip()
         sym = str(setup.get("asset_symbol") or "").strip().upper()
         direction = str(setup.get("direction") or "LONG")
+        norm_dir = "SHORT" if "SHORT" in direction.upper() else "LONG"
+        engine = str(setup.get("primary_engine") or "scanner").strip().lower()
         if not sym:
             continue
+        if "WATCH" in direction.upper():
+            continue
+
+        # Enforce automated SHADOW_ONLY quarantine on bleeding (engine, direction) legs
+        if do_quarantine and store.is_engine_leg_shadow_only(engine, norm_dir):
+            continue
+
+        # Enforce correlated directional cap (alert-grade 80+ gets +2 directional reserve)
+        eff_dir_cap = dir_cap + (2 if is_alert_grade else 0)
+        if open_dir_counts.get(norm_dir, 0) >= eff_dir_cap:
+            continue
+
         if setup_id and store.has_journal_trade_for_setup(setup_id):
             continue
         if store.has_open_journal_trade_for_symbol(sym, direction=direction):
@@ -266,7 +376,19 @@ def auto_log_paper_trades(
             invalidation_condition=inv_cond,
             metrics=metrics,
         )
-        engine = str(setup.get("primary_engine") or "scanner")
+        # Derive +1R TP1 for scaled 50% partial profit + breakeven stop trail
+        risk = abs(entry_px - stop_px)
+        tp1_px = _format_level_decimal(
+            max(entry_px * Decimal("0.15"), entry_px - risk) if norm_dir == "SHORT" else (entry_px + risk)
+        )
+        if isinstance(metrics, dict) and metrics.get("tp1_price_usd"):
+            cand_tp1 = to_decimal(metrics.get("tp1_price_usd"), default=Decimal("0"))
+            min_sep = entry_px * Decimal("0.01")
+            if (norm_dir == "SHORT" and Decimal("0") < cand_tp1 < entry_px - min_sep) or (
+                norm_dir == "LONG" and cand_tp1 > entry_px + min_sep
+            ):
+                tp1_px = _format_level_decimal(cand_tp1)
+
         horizon = str(setup.get("horizon") or "3d")
         trade = store.open_journal_trade(
             asset_symbol=sym,
@@ -277,13 +399,16 @@ def auto_log_paper_trades(
             protocol_slug=setup.get("protocol_slug"),
             invalidation_price_usd=stop_px,
             target_price_usd=target_px,
+            tp1_price_usd=tp1_px,
             size_usd=pos_size,
             trade_mode="paper_auto",
+            primary_engine=engine,
             notes=f"Auto-paper · {engine} · score {score_d} · {horizon}",
             opened_at_utc=ref_now,
         )
         opened.append(trade)
         open_paper_count += 1
+        open_dir_counts[norm_dir] = open_dir_counts.get(norm_dir, 0) + 1
 
     return opened
 
@@ -363,6 +488,9 @@ def _format_journal_trigger_brief(
     if trigger_kind == "stop":
         header = f"🛑 CRUX STOP HIT {mode_tag} — {sym} {side}"
         lvl_line = f"Stop level: ${trigger_level_usd} · Live mark: ${live_price_usd} [{receipt_id}]"
+    elif trigger_kind == "tp1":
+        header = f"🎯 CRUX TP1 HIT (50% Booked · Stop → BE) {mode_tag} — {sym} {side}"
+        lvl_line = f"TP1 level: ${trigger_level_usd} · Live mark: ${live_price_usd} [{receipt_id}]"
     elif trigger_kind == "target":
         header = f"🎯 CRUX TARGET HIT {mode_tag} — {sym} {side}"
         lvl_line = f"Target level: ${trigger_level_usd} · Live mark: ${live_price_usd} [{receipt_id}]"
@@ -371,9 +499,13 @@ def _format_journal_trigger_brief(
         lvl_line = f"Setup horizon expired · Exit mark: ${live_price_usd} [{receipt_id}]"
 
     action_line = (
-        "Action: Auto-closed paper trade in Journal."
-        if auto_closed
-        else "Action: Open manual trade — review & close on https://crux.aiglobe.tech."
+        "Action: Booked 50% at TP1 and moved stop to entry breakeven."
+        if trigger_kind == "tp1"
+        else (
+            "Action: Auto-closed paper trade in Journal."
+            if auto_closed
+            else "Action: Open manual trade — review & close on https://crux.aiglobe.tech."
+        )
     )
     return "\n".join(
         [
@@ -391,17 +523,20 @@ async def evaluate_open_journal_triggers(
     mark_prices: dict[str, Decimal] | None = None,
     notify: bool = True,
     dry_run: bool = False,
+    include_execution_costs: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Check all OPEN journal trades against live prices for stop hits, target hits, and paper horizon expiry."""
+    """Check all OPEN journal trades against live prices for stop, TP1 partial, TP2 target, and horizon expiry."""
     ref_now = now or datetime.now(timezone.utc)
     open_trades = store.list_journal_trades(status="OPEN", limit=0)
     if not open_trades:
-        return {"checked": 0, "alerts_sent": 0, "auto_closed": 0, "events": []}
+        return {"checked": 0, "alerts_sent": 0, "auto_closed": 0, "tp1_partials": 0, "events": []}
 
+    apply_costs = is_paper_fee_accounting_enabled() if include_execution_costs is None else include_execution_costs
     marks = mark_prices if mark_prices is not None else await fetch_live_hl_mark_prices(use_cache=False)
     alerts_sent = 0
     auto_closed = 0
+    tp1_partials = 0
     events: list[dict[str, Any]] = []
 
     for trade in open_trades:
@@ -416,7 +551,8 @@ async def evaluate_open_journal_triggers(
             continue
         inv_px = to_decimal(trade.get("invalidation_price_usd"), default=Decimal("0"))
         tgt_px = to_decimal(trade.get("target_price_usd"), default=Decimal("0"))
-        size_d = to_decimal(trade.get("size_usd"), default=Decimal("0"))
+        tp1_px = to_decimal(trade.get("tp1_price_usd"), default=Decimal("0"))
+        rem_size_d = to_decimal(trade.get("remaining_size_usd") or trade.get("size_usd"), default=Decimal("0"))
         is_paper = trade.get("trade_mode") == "paper_auto"
 
         stop_hit = (
@@ -427,6 +563,13 @@ async def evaluate_open_journal_triggers(
             tgt_px > Decimal("0")
             and ((side == "LONG" and live_px >= tgt_px) or (side == "SHORT" and live_px <= tgt_px))
         )
+        tp1_hit = (
+            is_paper
+            and not trade.get("tp1_hit_at_utc")
+            and tp1_px > Decimal("0")
+            and not target_hit
+            and ((side == "LONG" and live_px >= tp1_px) or (side == "SHORT" and live_px <= tp1_px))
+        )
 
         trigger_kind: str | None = None
         trigger_level: Decimal | None = None
@@ -436,6 +579,9 @@ async def evaluate_open_journal_triggers(
         elif target_hit and not trade.get("target_alert_sent_at_utc"):
             trigger_kind = "target"
             trigger_level = tgt_px
+        elif tp1_hit:
+            trigger_kind = "tp1"
+            trigger_level = tp1_px
         elif is_paper and trade.get("setup_id"):
             setup_row = store.get_opportunity_setup_by_id(str(trade["setup_id"]))
             resolve_dt = _parse_iso_utc(setup_row.get("resolve_at_utc")) if setup_row else None
@@ -449,12 +595,38 @@ async def evaluate_open_journal_triggers(
             direction=side,
             entry_price_usd=entry_px,
             exit_or_mark_price_usd=live_px,
-            size_usd=size_d if size_d > Decimal("0") else None,
+            size_usd=rem_size_d if rem_size_d > Decimal("0") else None,
         )
 
         did_close = False
-        if is_paper:
+        if trigger_kind == "tp1":
+            booked_sz = (rem_size_d * Decimal("0.5")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            half_fee = (
+                ((booked_sz * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                )
+                if (apply_costs and booked_sz > Decimal("0"))
+                else Decimal("0.00")
+            )
+            store.record_journal_tp1_partial(
+                str(trade["trade_id"]),
+                tp1_fill_price_usd=live_px,
+                partial_fraction=Decimal("0.5"),
+                fee_usd=half_fee,
+                hit_at_utc=ref_now,
+            )
+            tp1_partials += 1
+        elif is_paper:
             prev_notes = str(trade.get("notes") or "").strip()
+            reason_code = (
+                "TP1_THEN_BREAKEVEN"
+                if (trigger_kind == "stop" and trade.get("tp1_hit_at_utc"))
+                else (
+                    "STOP_HIT"
+                    if trigger_kind == "stop"
+                    else ("TARGET_HIT" if trigger_kind == "target" else "HORIZON_EXPIRED")
+                )
+            )
             reason_tag = (
                 f"Auto-closed on STOP HIT @ ${live_px}"
                 if trigger_kind == "stop"
@@ -465,12 +637,22 @@ async def evaluate_open_journal_triggers(
                 )
             )
             merged_notes = f"{prev_notes} | {reason_tag}" if prev_notes else reason_tag
-            store.close_journal_trade(
+            fee_usd: Decimal | None = None
+            if apply_costs and rem_size_d > Decimal("0"):
+                fee_usd = ((rem_size_d * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                )
+            closed_row = store.close_journal_trade(
                 str(trade["trade_id"]),
                 exit_price_usd=live_px,
                 notes=merged_notes,
                 closed_at_utc=ref_now,
+                fee_usd=fee_usd,
+                exit_reason=reason_code,
             )
+            pnl_pct = to_decimal(closed_row.get("realized_pnl_pct"), default=pnl_pct)
+            if closed_row.get("realized_pnl_usd") is not None:
+                pnl_usd = to_decimal(closed_row.get("realized_pnl_usd"))
             did_close = True
             auto_closed += 1
 
@@ -532,9 +714,13 @@ async def evaluate_open_journal_triggers(
             }
         )
 
+    if auto_closed > 0 and is_leg_quarantine_enabled():
+        sync_journal_leg_quarantine(store, now=ref_now)
+
     return {
         "checked": len(open_trades),
         "alerts_sent": alerts_sent,
         "auto_closed": auto_closed,
+        "tp1_partials": tp1_partials,
         "events": events,
     }
