@@ -39,9 +39,10 @@ def test_landing_routes_fallback_built_bundle_and_asset_traversal_protection(tmp
 
     r_app = client_fb.get("/app")
     assert r_app.status_code == 200
-    assert "CRUX — Autonomous Crypto Forensic Console" in r_app.text
-    assert 'href="/"' in r_app.text
-    assert 'data-testid="link-back-overview"' in r_app.text
+    assert "CRUX v3 — Autonomous Crypto Intelligence Cockpit" in r_app.text
+    assert "/cockpit-assets/assets/" in r_app.text
+    assert "/static/vendor/lightweight-charts.standalone.production.js" in r_app.text
+    assert client_fb.get("/cockpit-assets/%2e%2e/index.html").status_code == 404
 
     # 3. Built landing bundle serves index.html at / and assets at /landing-assets/*
     built_landing = tmp_path / "static" / "landing"
@@ -84,30 +85,49 @@ def test_landing_routes_fallback_built_bundle_and_asset_traversal_protection(tmp
     assert "image/svg+xml" in r_svg.headers.get("content-type", "")
 
     # 4. Path-traversal, backslash, drive-letter, directory, and missing-file attempts MUST fail closed with 404
-    traversal_vectors = [
-        "/landing-assets/%2e%2e/secret-cockpit.html",
-        "/landing-assets/..%2fsecret-cockpit.html",
-        "/landing-assets/..%5csecret-cockpit.html",
-        "/landing-assets/assets/%2e%2e/%2e%2e/secret-cockpit.html",
-        "/landing-assets/C:/Windows/win.ini",
-        "/landing-assets/assets",
-        "/landing-assets/assets/does-not-exist.js",
-    ]
-    for url in traversal_vectors:
-        resp = client.get(url)
-        assert resp.status_code == 404, f"Expected 404 for {url}, got {resp.status_code}"
-        assert "SECRET_COCKPIT_HTML" not in resp.text
+    #    across BOTH /landing-assets/ AND /cockpit-assets/
+    built_cockpit = tmp_path / "static" / "cockpit"
+    (built_cockpit / "assets").mkdir(parents=True)
+    (built_cockpit / "index.html").write_text("<html><body>cockpit</body></html>", encoding="utf-8")
+    (built_cockpit / "assets" / "cockpit-abc.js").write_text("console.log('cockpit');", encoding="utf-8")
 
-    # 5. Symlink escape outside landing_dir blocked when OS permits symlink creation
-    escape_link = built_landing / "assets" / "escape.html"
-    try:
-        escape_link.symlink_to(tmp_path / "static" / "secret-cockpit.html")
-    except OSError:
-        escape_link = None
-    if escape_link is not None:
-        r_sym = client.get("/landing-assets/assets/escape.html")
-        assert r_sym.status_code == 404
-        assert "SECRET_COCKPIT_HTML" not in r_sym.text
+    app_built = create_dashboard_app(
+        vault_dir=Path("crux-vault"),
+        ledger_path=tmp_path / "ledger2.jsonl",
+        db_path=tmp_path / "crux2.db",
+        shadow_db_path=tmp_path / "shadow2.db",
+        landing_dir=built_landing,
+        cockpit_dir=built_cockpit,
+    )
+    client_both = TestClient(app_built)
+    assert client_both.get("/cockpit-assets/assets/cockpit-abc.js").status_code == 200
+
+    for prefix in ("/landing-assets", "/cockpit-assets"):
+        traversal_vectors = [
+            f"{prefix}/%2e%2e/secret-cockpit.html",
+            f"{prefix}/..%2fsecret-cockpit.html",
+            f"{prefix}/..%5csecret-cockpit.html",
+            f"{prefix}/assets/%2e%2e/%2e%2e/secret-cockpit.html",
+            f"{prefix}/C:/Windows/win.ini",
+            f"{prefix}/assets",
+            f"{prefix}/assets/does-not-exist.js",
+        ]
+        for url in traversal_vectors:
+            resp = client_both.get(url)
+            assert resp.status_code == 404, f"Expected 404 for {url}, got {resp.status_code}"
+            assert "SECRET_COCKPIT_HTML" not in resp.text
+
+    # 5. Symlink escape outside landing_dir and cockpit_dir blocked when OS permits symlink creation
+    for root_dir, prefix in ((built_landing, "/landing-assets"), (built_cockpit, "/cockpit-assets")):
+        escape_link = root_dir / "assets" / "escape.html"
+        try:
+            escape_link.symlink_to(tmp_path / "static" / "secret-cockpit.html")
+        except OSError:
+            escape_link = None
+        if escape_link is not None:
+            r_sym = client_both.get(f"{prefix}/assets/escape.html")
+            assert r_sym.status_code == 404
+            assert "SECRET_COCKPIT_HTML" not in r_sym.text
 
 
 def test_public_showcase_contract_zero_secrets_tamper_handling_and_cache_isolation(

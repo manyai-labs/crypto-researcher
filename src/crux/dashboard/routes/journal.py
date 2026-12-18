@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 
-from ...opportunities.charts import fetch_live_hl_mark_prices, parse_invalidation_price_decimal
+from ...opportunities.charts import parse_invalidation_price_decimal
 from ...opportunities.paper_trader import auto_log_paper_trades
 from ...opportunities.universe import to_decimal
 from ..context import (
@@ -70,7 +70,13 @@ def build_journal_router(ctx: DashboardContext) -> APIRouter:
                 is_short = "SHORT" in direction.strip().upper()
                 if (is_short and cand_inv > entry_px) or (not is_short and Decimal("0") < cand_inv < entry_px):
                     inv_px = cand_inv
+        tp1_px = parse_optional_positive_decimal(req.tp1_price_usd, field_name="tp1_price_usd")
         tgt_px = parse_optional_positive_decimal(req.target_price_usd, field_name="target_price_usd")
+        if tp1_px is None and inv_px is not None:
+            is_short = "SHORT" in direction.strip().upper()
+            if (is_short and inv_px > entry_px) or (not is_short and Decimal("0") < inv_px < entry_px):
+                risk = abs(entry_px - inv_px)
+                tp1_px = max(entry_px * Decimal("0.15"), entry_px - risk) if is_short else (entry_px + risk)
         size_d = parse_optional_positive_decimal(req.size_usd, field_name="size_usd")
         trade = store.open_journal_trade(
             asset_symbol=sym,
@@ -80,6 +86,7 @@ def build_journal_router(ctx: DashboardContext) -> APIRouter:
             setup_id=req.setup_id,
             protocol_slug=proto_slug,
             invalidation_price_usd=inv_px,
+            tp1_price_usd=tp1_px,
             target_price_usd=tgt_px,
             size_usd=size_d,
             trade_mode=req.trade_mode,
@@ -95,9 +102,9 @@ def build_journal_router(ctx: DashboardContext) -> APIRouter:
     ) -> dict[str, Any]:
         parsed_size = parse_optional_positive_decimal(size_usd, field_name="size_usd")
         parsed_score = Decimal(str(min_score)) if min_score is not None else None
-        live_marks = await fetch_live_hl_mark_prices(use_cache=False)
+        store = ctx.get_store()
+        live_marks = await resolve_live_marks_for_dashboard(store, use_rest_fallback=True)
         async with ctx.watchdog_ctrl.scan_lock:
-            store = ctx.get_store()
             opened = auto_log_paper_trades(
                 store=store,
                 live_mark_prices=live_marks,
@@ -126,8 +133,16 @@ def build_journal_router(ctx: DashboardContext) -> APIRouter:
         if explicit_exit is not None:
             exit_px = explicit_exit
         else:
-            live_map = await fetch_live_hl_mark_prices(use_cache=False)
-            exit_px = live_map.get(str(existing["asset_symbol"]).upper(), Decimal("0"))
+            sym_upper = str(existing["asset_symbol"]).upper()
+            # Demand fresh marks (<=15s worker WS or uncached REST) so trade closes never book against stale marks
+            live_map = await resolve_live_marks_for_dashboard(
+                store,
+                use_rest_fallback=True,
+                use_rest_cache=False,
+                max_age_sec=15,
+                required_symbols={sym_upper},
+            )
+            exit_px = live_map.get(sym_upper, Decimal("0"))
         if exit_px <= Decimal("0") or exit_px > _MAX_JOURNAL_USD:
             raise HTTPException(status_code=400, detail="Could not fetch live exit price; pass explicit exit_price_usd")
         try:

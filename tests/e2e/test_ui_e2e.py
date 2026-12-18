@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import uvicorn
-from playwright.sync_api import Route, sync_playwright
+from playwright.sync_api import Route, expect, sync_playwright
 
 from crux.dashboard.app import create_dashboard_app
 from crux.schemas.opportunity import (
@@ -384,16 +384,32 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
 
         page.goto(f"{live_dashboard_url}/app", wait_until="networkidle")
 
-        # 0. Cockpit topbar exposes an unobtrusive Overview link back to /
+        # 0. Cockpit topbar exposes an unobtrusive Overview link back to / and 3 unified primary surfaces
         overview_link = page.locator("[data-testid='link-back-overview']")
         assert overview_link.is_visible()
         assert overview_link.get_attribute("href") == "/"
+        assert page.locator("[data-testid^='nav-surface-']").count() == 3
 
-        # 1. Opportunities landing view renders 4-KPI ribbon, Spotlight card, real TradingView <canvas>, and 2x2 Bento grid
-        page.wait_for_selector("[data-testid='opportunities-view']", state="visible", timeout=10000)
+        topbar_metrics = page.evaluate(
+            """() => {
+              const bar = document.querySelector('.topbar');
+              const tabs = Array.from(document.querySelectorAll('[data-testid^="nav-surface-"]'));
+              const tops = tabs.map(t => Math.round(t.getBoundingClientRect().top));
+              return {
+                barHeight: bar ? Math.round(bar.getBoundingClientRect().height) : 0,
+                minTop: Math.min(...tops),
+                maxTop: Math.max(...tops),
+              };
+            }"""
+        )
+        assert topbar_metrics["barHeight"] <= 64, f"Topbar wrapped onto multiple rows at 1280px: {topbar_metrics}"
+        assert topbar_metrics["maxTop"] - topbar_metrics["minTop"] <= 2, f"Surface tabs misaligned: {topbar_metrics}"
+
+        # 1. Surface 1 (Trade Desk) renders 4-KPI ribbon, Spotlight card, real TradingView <canvas>, and 2x2 Bento grid
+        page.wait_for_selector("[data-testid='surface-trade-desk']", state="visible", timeout=10000)
         page.wait_for_selector("#opp-kpis .kpi-card", timeout=10000)
         assert page.locator("#opp-kpis .kpi-card").count() == 4
-        assert page.locator("#btn-logout").is_hidden()
+        assert page.locator("#btn-logout").count() == 0
 
         page.wait_for_selector("[data-testid='spotlight-card'][data-setup-id='OPP-E2E-001']", timeout=10000)
         page.wait_for_selector("[data-testid='spotlight-tv-chart'] canvas", timeout=10000)
@@ -405,25 +421,6 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         assert page.locator("[data-testid='bento-grid'] .bento-card").count() == 4
         page.wait_for_selector("[data-testid='bento-grid'] [data-testid='opp-mini-chart'] svg rect", timeout=10000)
         page.wait_for_selector("[data-testid='unlock-cliff-badge']", timeout=10000)
-
-        # Verify single-row top navigation at 1280x800 (all 8 tabs present, zero 2-line nav wrapping)
-        assert page.locator(".nav-tab").count() == 8
-        topbar_metrics = page.evaluate(
-            """() => {
-              const bar = document.querySelector('.topbar');
-              const tabs = Array.from(document.querySelectorAll('.nav-tab'));
-              const tops = tabs.map(t => Math.round(t.getBoundingClientRect().top));
-              const heights = tabs.map(t => Math.round(t.getBoundingClientRect().height));
-              return {
-                barHeight: bar ? Math.round(bar.getBoundingClientRect().height) : 0,
-                minTop: Math.min(...tops),
-                maxTop: Math.max(...tops),
-                maxTabHeight: Math.max(...heights),
-              };
-            }"""
-        )
-        assert topbar_metrics["barHeight"] <= 64, f"Topbar wrapped onto multiple rows at 1280px: {topbar_metrics}"
-        assert topbar_metrics["maxTop"] - topbar_metrics["minTop"] <= 2, f"Nav tabs misaligned: {topbar_metrics}"
 
         # 2. Clicking 15m and 4h timeframe buttons triggers fresh /api/charts fetches AND updates rendered OHLCV data
         page.wait_for_selector("#spotlight-ohlc:has-text('58.422')", timeout=10000)
@@ -471,7 +468,7 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
             f"Expected new 4h AAVE chart fetch after promotion, saw: {chart_requests[pre_promote_reqs:]}"
         )
 
-        # 5. Clicking Alpha HUD opens drawer with Open Journal Trades, Engine Attribution & Watchdog Pulse; Escape closes
+        # 5. Clicking Alpha HUD opens drawer with Live Total/Open PnL (+$33.78), Engine Attribution & Watchdog Pulse; Escape closes
         page.locator("[data-testid='btn-alpha-hud']").click()
         page.wait_for_selector("[data-testid='alpha-hud-drawer'].open", timeout=5000)
         assert page.locator("[data-testid='alpha-hud-drawer']").get_attribute("aria-hidden") == "false"
@@ -482,68 +479,53 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         page.wait_for_selector("#hud-engines-body .hud-eng-row", timeout=10000)
         page.wait_for_selector("#hud-watchdog-meta:has-text('Scope:')", timeout=10000)
         page.keyboard.press("Escape")
-        page.wait_for_selector("[data-testid='alpha-hud-drawer']:not(.open)", timeout=5000)
-        assert page.locator("[data-testid='alpha-hud-drawer']").get_attribute("aria-hidden") == "true"
+        expect(page.locator("[data-testid='alpha-hud-drawer']")).to_have_attribute("aria-hidden", "true", timeout=5000)
 
-        # Clicking Personal Journal PnL KPI also toggles Alpha HUD cleanly
+        # Clicking Total Net PnL KPI also toggles Alpha HUD cleanly
         page.locator("[data-testid='kpi-journal-pnl']").click()
         page.wait_for_selector("[data-testid='alpha-hud-drawer'].open", timeout=5000)
         page.keyboard.press("Escape")
-        page.wait_for_selector("[data-testid='alpha-hud-drawer']:not(.open)", timeout=5000)
+        expect(page.locator("[data-testid='alpha-hud-drawer']")).to_have_attribute("aria-hidden", "true", timeout=5000)
 
-        # 6. Watchlist collapse & expand toggle works cleanly
-        assert page.locator("#watchlist-rail").is_visible()
-        page.locator("[data-testid='btn-collapse-rail']").click()
-        page.wait_for_selector("body.rail-collapsed", timeout=5000)
-        assert page.locator("#watchlist-rail").is_hidden()
-        assert page.locator("[data-testid='btn-expand-rail']").is_visible()
-        page.locator("[data-testid='btn-expand-rail']").click()
-        page.wait_for_selector("body:not(.rail-collapsed)", timeout=5000)
-        assert page.locator("#watchlist-rail").is_visible()
+        # 6. Surface 2 (Portfolio & Risk OS): Wallet Sync, Contagion SVG, Deep Protocol Forensics, Proof Drawer, Pin, Brief, Compare
+        page.locator("[data-testid='nav-surface-portfolio']").click()
+        page.wait_for_selector("[data-testid='surface-portfolio-risk']", state="visible", timeout=10000)
+        page.wait_for_selector("[data-testid='wallet-sync-panel']", timeout=10000)
+        page.wait_for_selector("#contagion-svg rect", timeout=10000)
 
-        # 7. Verify zero horizontal page overflow at 1280x800 on Opportunities landing tab
-        overflow_1280 = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
-        assert overflow_1280 <= 2, f"Horizontal overflow detected at 1280px (Opportunities): {overflow_1280}px"
-
-        # 8. Switch to Research tab, verify Aave loads, Proof Drawer opens & closes cleanly on Escape
-        page.locator(".nav-tab[data-view='vault']").click()
+        page.locator("[data-testid='risk-subtab-research']").click()
         page.wait_for_selector("#p-name:not(:has-text('Loading'))", timeout=10000)
         page.locator("#btn-inspect-proof").click()
         page.wait_for_selector("#proof-drawer.open", timeout=5000)
         assert page.locator("#proof-drawer").get_attribute("aria-hidden") == "false"
         page.keyboard.press("Escape")
-        page.wait_for_selector("#proof-drawer:not(.open)", timeout=5000)
-        assert page.locator("#proof-drawer").get_attribute("aria-hidden") == "true"
+        expect(page.locator("#proof-drawer")).to_have_attribute("aria-hidden", "true", timeout=5000)
 
-        # 9. Verify Pin -> Portfolio -> Radar -> Morning Brief Preview
         page.locator("#btn-pin-portfolio").click()
         page.wait_for_selector("#btn-pin-portfolio.pinned", timeout=5000)
-        page.locator(".nav-tab[data-view='radar']").click()
-        page.wait_for_selector("#radar-kpis .kpi-card", timeout=10000)
+
+        page.locator("[data-testid='risk-subtab-watchlist']").click()
         page.locator("#btn-preview-brief").click()
         page.wait_for_selector("#daily-brief-preview:has-text('CRUX Morning Brief')", timeout=10000)
 
-        # 10. Verify Compare tab loads 3-token matrix with ★ Best badges
-        page.locator(".nav-tab[data-view='compare']").click()
+        page.locator("[data-testid='risk-subtab-compare']").click()
         page.wait_for_selector("#compare-matrix-wrap table .leader-tag", timeout=10000)
 
-        # 11. Verify Track Record (Engine Attribution + My Trade Journal) & Domino Risk tabs render cleanly
-        page.locator(".nav-tab[data-view='scoreboard']").click()
+        # 7. Surface 3 (Proof & Strategy Lab): Engine Attribution, Walk-Forward Backtester & Trade Journal
+        page.locator("[data-testid='nav-surface-lab']").click()
+        page.wait_for_selector("[data-testid='surface-proof-lab']", state="visible", timeout=10000)
         page.wait_for_selector("#scoreboard-kpis .kpi-card", timeout=10000)
         page.wait_for_selector("[data-testid='engine-attribution-table'] tbody tr", timeout=10000)
         page.wait_for_selector("[data-testid='trade-journal-table'] tbody tr:has-text('HYPE')", timeout=10000)
-        page.locator(".nav-tab[data-view='contagion']").click()
-        page.wait_for_selector("#contagion-svg rect", timeout=10000)
+        page.locator("[data-testid='btn-run-backtest']").click()
+        page.wait_for_selector("[data-testid='backtest-panel']:has-text('Out-of-Sample Calibrated')", timeout=10000)
 
-        # 12. Verify 1440x900, 1280x800, and 390x844 mobile responsiveness (zero horizontal overflow),
-        #     confirm live Personal Journal PnL (+$33.78 for SHORT HYPE $59.20 -> $58.40 @ $2500) persists,
-        #     and verify sticky topbar stays pinned at top on long-page scroll at 1440px.
+        # 8. Verify 1440x900, 1280x800, and 390x844 mobile responsiveness (zero horizontal overflow) across all 3 surfaces
         for width, height in ((1440, 900), (1280, 800), (390, 844)):
             page.set_viewport_size({"width": width, "height": height})
-            for tab_view in ("opportunities", "vault"):
-                page.locator(f".nav-tab[data-view='{tab_view}']").click()
-                page.wait_for_timeout(200)
-                if tab_view == "opportunities":
+            for surf_id in ("trade", "portfolio", "lab"):
+                page.locator(f"[data-testid='nav-surface-{surf_id}']").click()
+                if surf_id == "trade":
                     page.wait_for_selector("#kpi-journal-val:has-text('+$33.78')", timeout=10000)
                     if width == 1440:
                         page.evaluate("window.scrollTo(0, 450)")
@@ -551,10 +533,14 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
                         topbar_top = page.evaluate("Math.round(document.querySelector('.topbar').getBoundingClientRect().top)")
                         assert abs(topbar_top) <= 2, f"Sticky topbar scrolled out of view at 1440px: top={topbar_top}"
                         page.evaluate("window.scrollTo(0, 0)")
+                elif surf_id == "portfolio":
+                    page.wait_for_selector("#contagion-svg g", timeout=10000)
+                else:
+                    page.wait_for_selector("[data-testid='engine-attribution-table'] tbody tr", timeout=10000)
                 ov = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
-                assert ov <= 2, f"Horizontal overflow detected at {width}x{height} ({tab_view}): {ov}px"
+                assert ov <= 2, f"Horizontal overflow detected at {width}x{height} ({surf_id}): {ov}px"
 
-        # 13. Verify 1-click Auto-Paper Sync inside Alpha HUD opens deduplicated AUTO PAPER trades with Stop/TP
+        # 9. Verify 1-click Auto-Paper Sync inside Alpha HUD opens deduplicated AUTO PAPER trades with Stop/TP
         page.set_viewport_size({"width": 1280, "height": 800})
         page.locator("[data-testid='btn-alpha-hud']").click()
         page.wait_for_selector("[data-testid='alpha-hud-drawer'].open", timeout=5000)
