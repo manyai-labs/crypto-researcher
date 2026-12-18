@@ -42,13 +42,16 @@ needs_cutover="$("${COMPOSE[@]}" run --rm --no-deps --entrypoint python crux-das
 import os
 from pathlib import Path
 from crux.storage.factory import is_postgres_dsn
-from crux.storage.postgres import PostgresStore
+from crux.storage.postgres import PostgresStore, close_all_postgres_pools
 dsn = os.getenv('CRUX_DATABASE_URL', '').strip()
-if is_postgres_dsn(dsn) and Path('/runtime/crux.db').is_file():
-    pg = PostgresStore(dsn)
-    print('YES' if not pg.get_state('sqlite_cutover_completed_utc') else 'NO')
-else:
-    print('NO')
+try:
+    if is_postgres_dsn(dsn) and Path('/runtime/crux.db').is_file():
+        pg = PostgresStore(dsn)
+        print('YES' if not pg.get_state('sqlite_cutover_completed_utc') else 'NO')
+    else:
+        print('NO')
+finally:
+    close_all_postgres_pools()
 " | tr -d '\r\n')"
 
 if [[ "$needs_cutover" == "YES" ]]; then

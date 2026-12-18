@@ -178,7 +178,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "from datetime import datetime, timezone; from crux.storage.factory import get_store; s = get_store('/runtime/crux.db'); hb = s.get_state('worker_heartbeat_utc'); assert hb; age = (datetime.now(timezone.utc) - datetime.fromisoformat(hb)).total_seconds(); assert age <= 120, f'stale heartbeat {age}s'",
+          "from datetime import datetime, timezone; from crux.storage.factory import get_store; from crux.storage.postgres import close_all_postgres_pools\ntry:\n    s = get_store('/runtime/crux.db')\n    hb = s.get_state('worker_heartbeat_utc')\n    assert hb\n    age = (datetime.now(timezone.utc) - datetime.fromisoformat(hb)).total_seconds()\n    assert age <= 120, f'stale heartbeat {age}s'\nfinally:\n    close_all_postgres_pools()",
         ]
       interval: 20s
       timeout: 8s
