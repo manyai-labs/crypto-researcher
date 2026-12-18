@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bookmark,
@@ -13,7 +13,7 @@ import {
   Trash2,
   Wallet,
 } from 'lucide-react';
-import { apiFetch, fmtSignedPct, fmtSignedUsd, fmtUsd, shortAddr, timeAgo } from '../api';
+import { apiFetch, fmtPrice, fmtSignedPct, fmtSignedUsd, fmtUsd, pnlTextColor, shortAddr, timeAgo } from '../api';
 import { CitationText } from '../components/CitationText';
 import type {
   CompareMatrixResponse,
@@ -53,6 +53,7 @@ export function PortfolioRiskSurface({
   // Contagion state
   const [originNode, setOriginNode] = useState('oracle:chainlink');
   const [contagion, setContagion] = useState<ContagionResponse | null>(null);
+  const [contagionErr, setContagionErr] = useState<string | null>(null);
 
   // Watchlist & Morning Brief state
   const [portfolio, setPortfolio] = useState<PortfolioResponse | null>(null);
@@ -62,13 +63,25 @@ export function PortfolioRiskSurface({
   // Deep Protocol Forensics state
   const [protoSearch, setProtoSearch] = useState('');
   const [selectedSlug, setSelectedSlug] = useState(initialProtocolSlug || 'aave');
+  const selectedSlugRef = useRef(selectedSlug);
+  selectedSlugRef.current = selectedSlug;
   const [protoDetail, setProtoDetail] = useState<ProtocolDetail | null>(null);
+  const [protoErr, setProtoErr] = useState<string | null>(null);
   const [unlockSliderM, setUnlockSliderM] = useState(5);
+  const [debouncedUnlockM, setDebouncedUnlockM] = useState(5);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
 
   // 3-Token Compare state
   const [cmpSlugs, setCmpSlugs] = useState<[string, string, string]>(['aave', 'compound', 'morpho']);
   const [compareData, setCompareData] = useState<CompareMatrixResponse | null>(null);
+  const [compareErr, setCompareErr] = useState<string | null>(null);
+
+  const walletMutationSeqRef = useRef(0);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedUnlockM(unlockSliderM), 180);
+    return () => window.clearTimeout(t);
+  }, [unlockSliderM]);
 
   useEffect(() => {
     if (initialProtocolSlug) {
@@ -77,47 +90,95 @@ export function PortfolioRiskSurface({
     }
   }, [initialProtocolSlug]);
 
-  const loadWallets = async () => {
+  const loadWallets = async (signal?: AbortSignal) => {
+    const seqAtStart = walletMutationSeqRef.current;
     try {
-      const res = await apiFetch<WalletsResponse>('/api/wallets');
-      setWalletsData(res);
-    } catch {
-      // readonly mode or unavailable
+      const res = await apiFetch<WalletsResponse>('/api/wallets', { signal });
+      if (!signal?.aborted && walletMutationSeqRef.current === seqAtStart) {
+        setWalletsData(res);
+      }
+    } catch (err) {
+      if (!signal?.aborted && err instanceof Error && err.name !== 'AbortError') {
+        setWalletMsg(err.message);
+      }
     }
   };
 
-  const loadPortfolio = async () => {
+  const loadPortfolio = async (signal?: AbortSignal) => {
     try {
-      const res = await apiFetch<PortfolioResponse>('/api/portfolio');
-      setPortfolio(res);
-    } catch {}
+      const res = await apiFetch<PortfolioResponse>('/api/portfolio', { signal });
+      if (!signal?.aborted) setPortfolio(res);
+    } catch {
+      // readonly or transient error
+    }
   };
 
   useEffect(() => {
-    void loadWallets();
-    void loadPortfolio();
+    const controller = new AbortController();
+    void loadWallets(controller.signal);
+    void loadPortfolio(controller.signal);
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
-    apiFetch<ContagionResponse>(`/api/contagion?origin=${encodeURIComponent(originNode)}`)
-      .then(setContagion)
-      .catch(() => {});
+    const controller = new AbortController();
+    setContagionErr(null);
+    apiFetch<ContagionResponse>(`/api/contagion?origin=${encodeURIComponent(originNode)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted) setContagion(res);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && err instanceof Error && err.name !== 'AbortError') {
+          setContagionErr(err.message);
+        }
+      });
+    return () => controller.abort();
   }, [originNode]);
 
   useEffect(() => {
     if (subTab !== 'research' || !selectedSlug) return;
+    const controller = new AbortController();
+    setProtoErr(null);
     apiFetch<ProtocolDetail>(
-      `/api/protocols/${encodeURIComponent(selectedSlug)}?monthly_unlock_usd=${unlockSliderM * 1_000_000}`
+      `/api/protocols/${encodeURIComponent(selectedSlug)}?monthly_unlock_usd=${debouncedUnlockM * 1_000_000}`,
+      { signal: controller.signal }
     )
-      .then(setProtoDetail)
-      .catch(() => {});
-  }, [subTab, selectedSlug, unlockSliderM]);
+      .then((res) => {
+        if (!controller.signal.aborted && selectedSlugRef.current === selectedSlug) {
+          setProtoDetail(res);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && err instanceof Error && err.name !== 'AbortError') {
+          setProtoErr(err.message);
+        }
+      });
+    return () => controller.abort();
+  }, [subTab, selectedSlug, debouncedUnlockM]);
 
   useEffect(() => {
     if (subTab !== 'compare') return;
-    apiFetch<CompareMatrixResponse>(`/api/compare?slugs=${encodeURIComponent(cmpSlugs.join(','))}`)
-      .then(setCompareData)
-      .catch(() => {});
+    const uniqueSlugs = Array.from(new Set(cmpSlugs));
+    if (uniqueSlugs.length < 2) {
+      setCompareErr('Select at least 2 distinct protocols to compare.');
+      return;
+    }
+    const controller = new AbortController();
+    setCompareErr(null);
+    apiFetch<CompareMatrixResponse>(`/api/compare?slugs=${encodeURIComponent(uniqueSlugs.join(','))}`, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted) setCompareData(res);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && err instanceof Error && err.name !== 'AbortError') {
+          setCompareErr(err.message);
+        }
+      });
+    return () => controller.abort();
   }, [subTab, cmpSlugs]);
 
   const filteredProtocols = useMemo(() => {
@@ -130,6 +191,7 @@ export function PortfolioRiskSurface({
 
   const handleAddWallet = async (ev: React.FormEvent) => {
     ev.preventDefault();
+    walletMutationSeqRef.current += 1;
     setWalletBusy(true);
     setWalletMsg(null);
     try {
@@ -156,6 +218,7 @@ export function PortfolioRiskSurface({
   };
 
   const handleSyncWallets = async () => {
+    walletMutationSeqRef.current += 1;
     setWalletBusy(true);
     setWalletMsg(null);
     try {
@@ -172,7 +235,9 @@ export function PortfolioRiskSurface({
   };
 
   const handleDeleteWallet = async (walletId: string) => {
+    walletMutationSeqRef.current += 1;
     setWalletBusy(true);
+    setWalletMsg(null);
     try {
       const res = await apiFetch<WalletsResponse>(`/api/wallets/${encodeURIComponent(walletId)}`, {
         method: 'DELETE',
@@ -186,6 +251,7 @@ export function PortfolioRiskSurface({
   };
 
   const handleTogglePin = async (slug: string, currentlyPinned: boolean) => {
+    setProtoErr(null);
     try {
       if (currentlyPinned) {
         await apiFetch(`/api/portfolio/${encodeURIComponent(slug)}`, { method: 'DELETE' });
@@ -196,13 +262,17 @@ export function PortfolioRiskSurface({
         });
       }
       await Promise.all([loadPortfolio(), onRefreshProtocols()]);
-      if (protoDetail && protoDetail.protocol.slug === slug) {
+      if (selectedSlugRef.current === slug) {
         const refreshed = await apiFetch<ProtocolDetail>(
-          `/api/protocols/${encodeURIComponent(slug)}?monthly_unlock_usd=${unlockSliderM * 1_000_000}`
+          `/api/protocols/${encodeURIComponent(slug)}?monthly_unlock_usd=${debouncedUnlockM * 1_000_000}`
         );
-        setProtoDetail(refreshed);
+        if (selectedSlugRef.current === slug) {
+          setProtoDetail(refreshed);
+        }
       }
-    } catch {}
+    } catch (err) {
+      setProtoErr(err instanceof Error ? err.message : 'Failed to update watchlist pin');
+    }
   };
 
   const handlePreviewBrief = async () => {
@@ -299,11 +369,7 @@ export function PortfolioRiskSurface({
             </div>
             <div className="surface-obsidian rounded-xl p-4">
               <p className="font-mono text-[10.5px] uppercase tracking-wider text-[#8490a6]">Open Unrealized PnL</p>
-              <p
-                className={`mt-1.5 font-mono text-[22px] font-semibold tabular-nums ${
-                  Number(risk?.total_unrealized_pnl_usd ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
+              <p className={`mt-1.5 font-mono text-[22px] font-semibold tabular-nums ${pnlTextColor(risk?.total_unrealized_pnl_usd ?? '0')}`}>
                 {fmtSignedUsd(risk?.total_unrealized_pnl_usd ?? '0')}
               </p>
               <p className="mt-0.5 font-mono text-[11px] text-[#8490a6]">
@@ -328,7 +394,7 @@ export function PortfolioRiskSurface({
                     LIQUIDATION PROXIMITY · {a.symbol} ({a.side})
                   </p>
                   <p className="mt-1 text-[#eef1f6]">
-                    {a.liquidation_distance_pct}% away · Liq ${a.liquidation_price_usd} (Mark ${a.mark_price_usd})
+                    {a.liquidation_distance_pct}% away · Liq {fmtPrice(a.liquidation_price_usd)} (Mark {fmtPrice(a.mark_price_usd)})
                   </p>
                   <p className="mt-0.5 text-[11px] text-rose-200/80">
                     {a.wallet_label} · Notional {fmtUsd(a.notional_usd)}
@@ -456,9 +522,10 @@ export function PortfolioRiskSurface({
                         </span>
                         <button
                           type="button"
+                          disabled={walletBusy}
                           onClick={() => void handleDeleteWallet(w.wallet_id)}
                           aria-label={`Remove ${w.label}`}
-                          className="rounded p-1.5 text-[#8490a6] hover:bg-rose-500/15 hover:text-rose-300"
+                          className="rounded p-1.5 text-[#8490a6] hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
@@ -505,15 +572,22 @@ export function PortfolioRiskSurface({
                   onChange={(e) => setOriginNode(e.target.value)}
                   className="rounded-lg border border-white/[0.12] bg-[#06080d] px-2.5 py-1.5 font-mono text-[12px] text-[#eef1f6]"
                 >
-                  {(contagion?.chokepoints ?? [{ node: 'oracle:chainlink', exposed_count: 11, cumulative_exposure: 8.5 }]).map(
-                    (c) => (
+                  {contagion?.chokepoints?.length ? (
+                    contagion.chokepoints.map((c) => (
                       <option key={c.node} value={c.node}>
                         {c.node} ({c.exposed_count} downstream)
                       </option>
-                    )
+                    ))
+                  ) : (
+                    <option value={originNode}>{originNode}</option>
                   )}
                 </select>
               </div>
+              {contagionErr ? (
+                <p className="mt-2 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-1.5 font-mono text-[11.5px] text-amber-300">
+                  Contagion graph error: {contagionErr}
+                </p>
+              ) : null}
 
               {/* Clean Architectural SVG Blast Diagram */}
               <div className="mt-3 overflow-hidden rounded-lg border border-white/[0.07] bg-[#090d15] p-3">
@@ -774,11 +848,12 @@ export function PortfolioRiskSurface({
                         type="button"
                         id="btn-inspect-proof"
                         data-testid="btn-inspect-proof"
+                        disabled={protoDetail.receipts.length === 0}
                         onClick={() => {
                           const first = protoDetail.receipts[0];
                           if (first) onInspectReceipt(first.receipt_id, first);
                         }}
-                        className="rounded-lg border border-sky-400/30 bg-sky-400/10 px-3 py-1.5 text-[12px] font-medium text-sky-300 hover:bg-sky-400/20"
+                        className="rounded-lg border border-sky-400/30 bg-sky-400/10 px-3 py-1.5 text-[12px] font-medium text-sky-300 hover:bg-sky-400/20 disabled:opacity-45"
                       >
                         Inspect Proof ({protoDetail.receipts.length})
                       </button>
@@ -786,15 +861,23 @@ export function PortfolioRiskSurface({
                         type="button"
                         disabled={actionBusy !== null}
                         onClick={async () => {
+                          const targetSlug = protoDetail.protocol.slug;
                           setActionBusy('court');
+                          setProtoErr(null);
                           try {
-                            await apiFetch(`/api/actions/court/${encodeURIComponent(protoDetail.protocol.slug)}`, {
+                            await apiFetch(`/api/actions/court/${encodeURIComponent(targetSlug)}`, {
                               method: 'POST',
                             });
-                            const refreshed = await apiFetch<ProtocolDetail>(
-                              `/api/protocols/${encodeURIComponent(protoDetail.protocol.slug)}?monthly_unlock_usd=${unlockSliderM * 1_000_000}`
-                            );
-                            setProtoDetail(refreshed);
+                            if (selectedSlugRef.current === targetSlug) {
+                              const refreshed = await apiFetch<ProtocolDetail>(
+                                `/api/protocols/${encodeURIComponent(targetSlug)}?monthly_unlock_usd=${debouncedUnlockM * 1_000_000}`
+                              );
+                              if (selectedSlugRef.current === targetSlug) {
+                                setProtoDetail(refreshed);
+                              }
+                            }
+                          } catch (err) {
+                            setProtoErr(err instanceof Error ? err.message : 'Blind Court run failed');
                           } finally {
                             setActionBusy(null);
                           }
@@ -805,6 +888,11 @@ export function PortfolioRiskSurface({
                       </button>
                     </div>
                   </div>
+                  {protoErr ? (
+                    <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-[11.5px] text-rose-300">
+                      {protoErr}
+                    </p>
+                  ) : null}
 
                   {/* 4 Plain-English Forensic Checks */}
                   <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -857,7 +945,7 @@ export function PortfolioRiskSurface({
                           <p className="font-semibold text-[#eef1f6]">{sc.scenario_name}</p>
                           <p className="mt-1 text-[#8490a6]">
                             Net Flow:{' '}
-                            <span className={Number(sc.net_flow_balance_usd) >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                            <span className={pnlTextColor(sc.net_flow_balance_usd)}>
                               {fmtUsd(sc.net_flow_balance_usd, true)}
                             </span>
                           </p>
@@ -914,6 +1002,12 @@ export function PortfolioRiskSurface({
               </select>
             ))}
           </div>
+
+          {compareErr ? (
+            <p className="mt-3 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 font-mono text-[11.5px] text-amber-300">
+              {compareErr}
+            </p>
+          ) : null}
 
           <div id="compare-matrix-wrap" className="mt-4 overflow-x-auto">
             {compareData ? (

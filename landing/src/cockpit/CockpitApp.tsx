@@ -11,7 +11,6 @@ import type {
   EvidenceReceiptItem,
   JournalResponse,
   JournalSummary,
-  JournalTrade,
   OpportunitiesResponse,
   OverviewData,
   ProtocolItem,
@@ -44,7 +43,8 @@ export function CockpitApp() {
   const [scanning, setScanning] = useState(false);
   const [syncingPaper, setSyncingPaper] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const lastJournalMutationMsRef = useRef<number>(0);
+  const lastJournalServerTsMsRef = useRef<number>(0);
+  const prevOpenIdsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -54,7 +54,11 @@ export function CockpitApp() {
   const refreshJournal = useCallback(async () => {
     try {
       const j = await apiFetch<JournalResponse>('/api/journal?status=ALL&live_prices=true');
-      lastJournalMutationMsRef.current = Date.now();
+      const serverTs = j.as_of_utc ? Date.parse(j.as_of_utc) : Number.NaN;
+      if (Number.isFinite(serverTs)) {
+        lastJournalServerTsMsRef.current = serverTs;
+      }
+      prevOpenIdsRef.current = new Set(j.trades.filter((t) => t.status === 'OPEN').map((t) => t.trade_id));
       setJournal(j);
     } catch {
       // readonly mode omits private journal
@@ -111,10 +115,22 @@ export function CockpitApp() {
       }));
     }
     if (!tick.private_journal_redacted && tick.journal_summary) {
-      // Ignore stale in-flight WS ticks emitted before our most recent REST journal mutation
+      // Server-to-server timestamp comparison prevents client clock skew from dropping ticks
       const tickMs = Date.parse(tick.ts_utc);
-      if (Number.isFinite(tickMs) && tickMs + 500 < lastJournalMutationMsRef.current) {
+      if (Number.isFinite(tickMs) && lastJournalServerTsMsRef.current > 0 && tickMs < lastJournalServerTsMsRef.current) {
         return;
+      }
+      // Detect trades closed server-side (Stop/TP trigger) so closed history stays in sync
+      let needsFullRefresh = false;
+      if (tick.open_trades) {
+        const nextOpenIds = new Set(tick.open_trades.map((t) => t.trade_id));
+        for (const prevId of prevOpenIdsRef.current) {
+          if (!nextOpenIds.has(prevId)) {
+            needsFullRefresh = true;
+            break;
+          }
+        }
+        prevOpenIdsRef.current = nextOpenIds;
       }
       setJournal((prev) => {
         const nextSummary: JournalSummary = tick.journal_summary!;
@@ -129,25 +145,25 @@ export function CockpitApp() {
         }
         if (!prev) {
           return {
+            as_of_utc: tick.ts_utc,
             trades: tick.open_trades ?? [],
             summary: nextSummary,
-            live_marks_available: true,
           };
         }
-        const openById = new Map<string, JournalTrade>((tick.open_trades ?? []).map((t) => [t.trade_id, t]));
         const closed = prev.trades.filter((t) => t.status !== 'OPEN');
-        const mergedOpen =
-          tick.open_trades ??
-          prev.trades.filter((t) => t.status === 'OPEN').map((t) => openById.get(t.trade_id) ?? t);
+        const mergedOpen = tick.open_trades ?? prev.trades.filter((t) => t.status === 'OPEN');
         return {
           ...prev,
+          as_of_utc: tick.ts_utc,
           summary: nextSummary,
           trades: [...mergedOpen, ...closed],
-          live_marks_available: true,
         };
       });
+      if (needsFullRefresh) {
+        void refreshJournal();
+      }
     }
-  }, []);
+  }, [refreshJournal]);
 
   const { connected: wsConnected } = useLiveSocket(handleWsTick);
 

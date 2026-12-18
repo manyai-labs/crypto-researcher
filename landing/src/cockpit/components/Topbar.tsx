@@ -1,5 +1,5 @@
 import { Activity, BarChart3, FlaskConical, LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
-import { fmtSignedUsd } from '../api';
+import { fmtSignedUsd, pnlTextColor } from '../api';
 import type { CockpitSurface, JournalSummary, WorkerHealth } from '../types';
 
 const SURFACES: Array<{ id: CockpitSurface; label: string; shortLabel: string; icon: typeof Activity }> = [
@@ -36,7 +36,6 @@ export function Topbar({
     journalSummary?.total_combined_pnl_usd ??
     journalSummary?.total_unrealized_pnl_usd ??
     null;
-  const totalNum = totalNet !== null ? Number(totalNet) : null;
   const backendLabel =
     workerHealth?.backend === 'timescaledb'
       ? 'TimescaleDB'
@@ -55,7 +54,7 @@ export function Topbar({
           <button
             type="button"
             onClick={() => onSelectSurface('trade')}
-            className="inline-flex items-center gap-2 rounded-md text-left focus-visible:outline-none"
+            className="inline-flex items-center gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
             aria-label="Crux v3 Trade Desk"
           >
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-white/[0.14] bg-[#0c1018] shadow-[inset_0_1px_0_0_rgba(255,255,255,0.09)]">
@@ -130,16 +129,7 @@ export function Topbar({
           >
             <BarChart3 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
             <span className="hidden md:inline">Alpha HUD</span>
-            <span
-              className={[
-                'font-mono text-[11.5px] font-semibold tabular-nums',
-                totalNum === null
-                  ? 'text-[#8490a6]'
-                  : totalNum >= 0
-                    ? 'text-emerald-400'
-                    : 'text-rose-400',
-              ].join(' ')}
-            >
+            <span className={`font-mono text-[11.5px] font-semibold tabular-nums ${pnlTextColor(totalNet)}`}>
               {totalNet !== null ? fmtSignedUsd(totalNet) : '—'}
             </span>
           </button>
@@ -149,10 +139,11 @@ export function Topbar({
             data-testid="btn-scan-now"
             onClick={onRunScan}
             disabled={scanning}
-            className="btn-primary-luminous hidden h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] disabled:opacity-60 lg:inline-flex"
+            aria-label={scanning ? 'Scanning markets' : 'Run live market scan'}
+            className="btn-primary-luminous hidden h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12px] disabled:opacity-60 sm:inline-flex lg:px-3"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} aria-hidden="true" />
-            <span>{scanning ? 'Scanning…' : 'Scan'}</span>
+            <span className="hidden lg:inline">{scanning ? 'Scanning…' : 'Scan'}</span>
           </button>
 
           {authEnabled ? (

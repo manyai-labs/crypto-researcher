@@ -7,8 +7,10 @@ Hard Invariants:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
+import weakref
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Any
@@ -51,8 +53,10 @@ _DOLLAR_PRICE_RE = re.compile(
 
 _CANDLE_CACHE: dict[tuple[str, str, int], tuple[int, dict[str, Any]]] = {}
 _MARK_PRICE_CACHE: tuple[int, dict[str, Decimal]] | None = None
+_MARK_FETCH_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _CANDLE_TTL_SEC = 120
 _MARK_TTL_SEC = 30
+_MARK_STALE_GRACE_SEC = 120
 
 
 def resolve_chart_hours(interval: str, hours: int | None = None) -> int:
@@ -194,31 +198,44 @@ def normalize_and_dedupe_candles(candles: list[dict[str, Any]]) -> list[dict[str
 
 
 async def fetch_live_hl_mark_prices(*, use_cache: bool = True) -> dict[str, Decimal]:
-    """Fetch all live Hyperliquid mid/mark prices in 1 keyless POST request (30s cache)."""
+    """Fetch all live Hyperliquid mid/mark prices in 1 keyless POST request (single-flight 30s cache, bounded grace)."""
     global _MARK_PRICE_CACHE
     now_s = int(time.time())
     if use_cache and _MARK_PRICE_CACHE is not None and (now_s - _MARK_PRICE_CACHE[0]) < _MARK_TTL_SEC:
         return dict(_MARK_PRICE_CACHE[1])
 
-    try:
-        resp = await proxy_aware_post(
-            _HL_INFO_URL,
-            allow_hosts={"api.hyperliquid.xyz"},
-            json_body={"type": "allMids"},
-            timeout_s=8.0,
-        )
-        if resp.status_code == 200 and isinstance(resp.data, dict):
-            out: dict[str, Decimal] = {}
-            for k, v in resp.data.items():
-                px = to_decimal(v)
-                if px > Decimal("0"):
-                    out[str(k).strip().upper()] = px
-            if out:
-                _MARK_PRICE_CACHE = (now_s, out)
-                return dict(out)
-    except Exception:
-        pass
-    return dict(_MARK_PRICE_CACHE[1]) if _MARK_PRICE_CACHE is not None else {}
+    loop = asyncio.get_running_loop()
+    lock = _MARK_FETCH_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MARK_FETCH_LOCKS[loop] = lock
+
+    async with lock:
+        now_s = int(time.time())
+        if use_cache and _MARK_PRICE_CACHE is not None and (now_s - _MARK_PRICE_CACHE[0]) < _MARK_TTL_SEC:
+            return dict(_MARK_PRICE_CACHE[1])
+        try:
+            resp = await proxy_aware_post(
+                _HL_INFO_URL,
+                allow_hosts={"api.hyperliquid.xyz"},
+                json_body={"type": "allMids"},
+                timeout_s=8.0,
+            )
+            if resp.status_code == 200 and isinstance(resp.data, dict):
+                out: dict[str, Decimal] = {}
+                for k, v in resp.data.items():
+                    px = to_decimal(v)
+                    if px > Decimal("0"):
+                        out[str(k).strip().upper()] = px
+                if out:
+                    _MARK_PRICE_CACHE = (int(time.time()), out)
+                    return dict(out)
+        except Exception:
+            pass
+        # Never return stale marks when fresh marks were explicitly requested (`use_cache=False`) or beyond grace window
+        if use_cache and _MARK_PRICE_CACHE is not None and (int(time.time()) - _MARK_PRICE_CACHE[0]) <= _MARK_STALE_GRACE_SEC:
+            return dict(_MARK_PRICE_CACHE[1])
+        return {}
 
 
 def compute_chart_directional_move_decimal(

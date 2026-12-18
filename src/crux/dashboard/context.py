@@ -343,6 +343,7 @@ def enrich_setup_invalidation(setup: dict[str, Any]) -> dict[str, Any]:
     inv_obj = enriched.get("invalidation")
     inv_cond = str(inv_obj.get("condition") or "") if isinstance(inv_obj, dict) else ""
     ref_px = to_decimal(enriched.get("reference_price_usd"), default=Decimal("0"))
+    direction = str(enriched.get("direction") or "LONG")
     inv_price = parse_invalidation_price_decimal(
         inv_cond,
         reference_price_usd=ref_px if ref_px > Decimal("0") else None,
@@ -352,9 +353,24 @@ def enrich_setup_invalidation(setup: dict[str, Any]) -> dict[str, Any]:
     enriched["target_price_usd"] = derive_optional_target_price_str(
         entry_price_usd=ref_px if ref_px > Decimal("0") else None,
         invalidation_price_usd=inv_price,
-        direction=str(enriched.get("direction") or "LONG"),
+        direction=direction,
         metrics=metrics,
     )
+    tp1_str: str | None = None
+    is_short = "SHORT" in direction.strip().upper()
+    if isinstance(metrics, dict) and metrics.get("tp1_price_usd"):
+        cand_tp1 = to_decimal(metrics.get("tp1_price_usd"), default=Decimal("0"))
+        if ref_px > Decimal("0") and (
+            (is_short and Decimal("0") < cand_tp1 < ref_px) or (not is_short and cand_tp1 > ref_px)
+        ):
+            tp1_str = str(cand_tp1)
+    if tp1_str is None and ref_px > Decimal("0") and inv_price:
+        inv_d = to_decimal(inv_price, default=Decimal("0"))
+        if (is_short and inv_d > ref_px) or (not is_short and Decimal("0") < inv_d < ref_px):
+            risk = abs(ref_px - inv_d)
+            raw_tp1 = max(ref_px * Decimal("0.15"), ref_px - risk) if is_short else (ref_px + risk)
+            tp1_str = str(raw_tp1.quantize(Decimal("0.0001") if raw_tp1 < Decimal("10") else Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+    enriched["tp1_price_usd"] = tp1_str
     return enriched
 
 
@@ -362,10 +378,12 @@ async def resolve_live_marks_for_dashboard(
     store: CruxStore,
     *,
     use_rest_fallback: bool = True,
+    use_rest_cache: bool = True,
+    max_age_sec: int = 90,
     required_symbols: set[str] | None = None,
 ) -> dict[str, Decimal]:
     """Read sub-second marks persisted by `crux-worker` WS feed, merging REST fallback for any missing open symbols (#10)."""
-    ws_marks = store.get_live_mark_prices(max_age_sec=90)
+    ws_marks = store.get_live_mark_prices(max_age_sec=max_age_sec)
     missing_required = bool(required_symbols and any(sym not in ws_marks for sym in required_symbols))
     if ws_marks and not missing_required:
         return ws_marks
@@ -373,7 +391,7 @@ async def resolve_live_marks_for_dashboard(
         return ws_marks
     from . import app as _dash_app
 
-    rest_marks = await _dash_app.fetch_live_hl_mark_prices(use_cache=True)
+    rest_marks = await _dash_app.fetch_live_hl_mark_prices(use_cache=use_rest_cache)
     if not ws_marks:
         return rest_marks
     merged = dict(rest_marks)
@@ -474,6 +492,7 @@ async def build_journal_payload(
         + (total_unrealized_usd if has_unrealized_usd else Decimal("0.00"))
     ).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
     return {
+        "as_of_utc": datetime.now(timezone.utc).isoformat(),
         "trades": filtered,
         "taken_setup_ids": list(dict.fromkeys(taken_setup_ids)),
         "auto_paper_enabled": is_auto_paper_enabled(),
@@ -547,6 +566,7 @@ class JournalOpenRequest(BaseModel):
     direction: Literal["LONG", "SHORT", "LONG SETUP", "SHORT / FADE"] | None = None
     entry_price_usd: str | None = Field(default=None, max_length=40)
     invalidation_price_usd: str | None = Field(default=None, max_length=40)
+    tp1_price_usd: str | None = Field(default=None, max_length=40)
     target_price_usd: str | None = Field(default=None, max_length=40)
     size_usd: str | None = Field(default=None, max_length=40)
     trade_mode: Literal["manual", "paper_auto"] = "manual"

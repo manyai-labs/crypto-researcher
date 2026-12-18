@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -12,7 +12,20 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { apiFetch, fmtPrice, fmtSignedPct, fmtSignedUsd, fmtUsd, isShortDir, timeAgo } from '../api';
+import {
+  apiFetch,
+  fmtPrice,
+  fmtScore,
+  fmtSignedPct,
+  fmtSignedUsd,
+  fmtUsd,
+  isSafeHttpsUrl,
+  isShortDir,
+  isWatchDir,
+  parseFiniteNum,
+  pnlTextColor,
+  timeAgo,
+} from '../api';
 import { CitationText } from '../components/CitationText';
 import { MiniSparkline, TradingViewChart, type OverlayState } from '../components/TradingViewChart';
 import type {
@@ -49,8 +62,11 @@ export function TradeDeskSurface({
   const [selectedSetupId, setSelectedSetupId] = useState<string | null>(null);
   const [interval, setInterval] = useState<ChartInterval>('1h');
   const [overlays, setOverlays] = useState<OverlayState>({ ema20: false, ema50: false, vwap: false });
-  const [chartsByKey, setChartsByKey] = useState<Record<string, ChartPayload>>({});
-  const [takeOpen, setTakeOpen] = useState(false);
+  const [spotlightChartsByKey, setSpotlightChartsByKey] = useState<Record<string, ChartPayload>>({});
+  const [miniChartsBySymbol, setMiniChartsBySymbol] = useState<Record<string, ChartPayload>>({});
+  const fetchedMiniRef = useRef<Set<string>>(new Set());
+  const [takeSetupId, setTakeSetupId] = useState<string | null>(null);
+  const [takeDir, setTakeDir] = useState<'LONG' | 'SHORT'>('LONG');
   const [takeSize, setTakeSize] = useState('1000');
   const [takeSaving, setTakeSaving] = useState(false);
   const [takeError, setTakeError] = useState<string | null>(null);
@@ -85,64 +101,87 @@ export function TradeDeskSurface({
     return filteredSetups.filter((s) => s.setup_id !== spotlight.setup_id).slice(4, 24);
   }, [filteredSetups, spotlight]);
 
-  // Fetch Spotlight TradingView chart on symbol / interval change
+  const spotlightChartKey = spotlight
+    ? `${spotlight.setup_id}:${spotlight.asset_symbol}:${interval}:${spotlight.reference_price_usd ?? ''}:${spotlight.direction}:${spotlight.invalidation?.condition ?? ''}`
+    : null;
+
+  // Fetch setup-specific Spotlight TradingView chart (isolated cache key prevents cross-setup/Bento stop-loss collision)
   useEffect(() => {
-    if (!spotlight) return;
-    const key = `${spotlight.asset_symbol}:${interval}`;
-    let cancelled = false;
+    if (!spotlight || !spotlightChartKey) return;
+    const controller = new AbortController();
     const qs = new URLSearchParams({
       interval,
       ...(spotlight.reference_price_usd ? { ref_price: spotlight.reference_price_usd } : {}),
       direction: spotlight.direction,
       invalidation_text: spotlight.invalidation?.condition ?? '',
     });
-    apiFetch<ChartPayload>(`/api/charts/${encodeURIComponent(spotlight.asset_symbol)}?${qs.toString()}`)
+    apiFetch<ChartPayload>(`/api/charts/${encodeURIComponent(spotlight.asset_symbol)}?${qs.toString()}`, {
+      signal: controller.signal,
+    })
       .then((payload) => {
-        if (!cancelled) {
-          setChartsByKey((prev) => ({ ...prev, [key]: payload }));
+        if (!controller.signal.aborted) {
+          setSpotlightChartsByKey((prev) => ({ ...prev, [spotlightChartKey]: payload }));
         }
       })
       .catch(() => {
         // leave previous chart or empty placeholder
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [spotlight?.setup_id, spotlight?.asset_symbol, interval]);
+  }, [
+    spotlightChartKey,
+    spotlight?.asset_symbol,
+    spotlight?.reference_price_usd,
+    spotlight?.direction,
+    spotlight?.invalidation?.condition,
+    interval,
+  ]);
 
-  // Fetch mini charts for the 4 Bento cards
+  // Fetch generic 1h mini sparkline charts for the 4 Bento cards in a separate cache
   useEffect(() => {
     if (!bentoSetups.length) return;
-    let cancelled = false;
+    const controller = new AbortController();
     bentoSetups.forEach((s) => {
-      const key = `${s.asset_symbol}:1h`;
-      if (chartsByKey[key]) return;
-      apiFetch<ChartPayload>(`/api/charts/${encodeURIComponent(s.asset_symbol)}?interval=1h`)
+      const sym = s.asset_symbol;
+      if (fetchedMiniRef.current.has(sym)) return;
+      fetchedMiniRef.current.add(sym);
+      apiFetch<ChartPayload>(`/api/charts/${encodeURIComponent(sym)}?interval=1h`, {
+        signal: controller.signal,
+      })
         .then((payload) => {
-          if (!cancelled) {
-            setChartsByKey((prev) => ({ ...prev, [key]: payload }));
+          if (!controller.signal.aborted) {
+            setMiniChartsBySymbol((prev) => ({ ...prev, [sym]: payload }));
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          fetchedMiniRef.current.delete(sym);
+        });
     });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [bentoSetups]);
 
-  const spotlightChart = spotlight ? chartsByKey[`${spotlight.asset_symbol}:${interval}`] ?? null : null;
+  const spotlightChart = spotlightChartKey ? spotlightChartsByKey[spotlightChartKey] ?? null : null;
   const openSetupIds = useMemo(() => new Set(openTrades.map((t) => t.setup_id).filter(Boolean)), [openTrades]);
   const isSpotlightInJournal = Boolean(spotlight && openSetupIds.has(spotlight.setup_id));
+  const spotlightTp1 = spotlight?.tp1_price_usd ?? spotlight?.metrics?.tp1_price_usd ?? null;
 
   const totalNet =
     journalSummary?.total_pnl_usd ??
     journalSummary?.total_combined_pnl_usd ??
     journalSummary?.total_unrealized_pnl_usd ??
     null;
-  const totalNetNum = totalNet !== null ? Number(totalNet) : null;
 
   const handleLogTrade = async () => {
-    if (!spotlight) return;
+    if (!spotlight || takeSetupId !== spotlight.setup_id) return;
+    const parsedSize = parseFiniteNum(takeSize);
+    if (parsedSize === null || parsedSize < 10) {
+      setTakeError('Position size must be at least $10 USD.');
+      return;
+    }
+    const submitDirection = isWatchDir(spotlight.direction) ? takeDir : spotlight.direction;
     setTakeSaving(true);
     setTakeError(null);
     try {
@@ -153,16 +192,17 @@ export function TradeDeskSurface({
           asset_symbol: spotlight.asset_symbol,
           display_name: spotlight.display_name,
           protocol_slug: spotlight.protocol_slug,
-          direction: spotlight.direction,
+          direction: submitDirection,
           entry_price_usd: spotlight.reference_price_usd,
           invalidation_price_usd: spotlight.invalidation_price_usd ?? spotlightChart?.invalidation_price_usd ?? null,
+          tp1_price_usd: spotlightTp1,
           target_price_usd: spotlight.target_price_usd ?? null,
-          size_usd: takeSize.trim() || '1000',
+          size_usd: takeSize.trim(),
           trade_mode: 'manual',
           notes: `Logged from Crux v3 Trade Desk (Score ${spotlight.score})`,
         }),
       });
-      setTakeOpen(false);
+      setTakeSetupId(null);
       await onTradeLogged();
     } catch (err) {
       setTakeError(err instanceof Error ? err.message : 'Failed to log trade');
@@ -233,9 +273,7 @@ export function TradeDeskSurface({
           <div className="mt-1.5 flex items-baseline justify-between gap-2">
             <span
               id="kpi-journal-val"
-              className={`font-mono text-[22px] font-semibold tabular-nums ${
-                totalNetNum === null ? 'text-[#8490a6]' : totalNetNum >= 0 ? 'text-emerald-400' : 'text-rose-400'
-              }`}
+              className={`font-mono text-[22px] font-semibold tabular-nums ${pnlTextColor(totalNet)}`}
             >
               {totalNet !== null ? fmtSignedUsd(totalNet) : '—'}
             </span>
@@ -319,12 +357,16 @@ export function TradeDeskSurface({
                 <div className="flex flex-wrap items-center gap-2">
                   <span
                     className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                      isShortDir(spotlight.direction)
-                        ? 'border border-rose-400/30 bg-rose-500/15 text-rose-300'
-                        : 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
+                      isWatchDir(spotlight.direction)
+                        ? 'border border-amber-400/30 bg-amber-400/10 text-amber-300'
+                        : isShortDir(spotlight.direction)
+                          ? 'border border-rose-400/30 bg-rose-500/15 text-rose-300'
+                          : 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
                     }`}
                   >
-                    {isShortDir(spotlight.direction) ? (
+                    {isWatchDir(spotlight.direction) ? (
+                      <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : isShortDir(spotlight.direction) ? (
                       <TrendingDown className="h-3.5 w-3.5" aria-hidden="true" />
                     ) : (
                       <TrendingUp className="h-3.5 w-3.5" aria-hidden="true" />
@@ -362,7 +404,7 @@ export function TradeDeskSurface({
                 </div>
                 <div className="flex h-12 w-14 flex-col items-center justify-center rounded-lg border border-emerald-400/30 bg-emerald-500/10">
                   <span className="font-mono text-[16px] font-bold tabular-nums text-emerald-300">
-                    {Number(spotlight.score).toFixed(1)}
+                    {fmtScore(spotlight.score)}
                   </span>
                   <span className="font-mono text-[9px] uppercase text-[#8490a6]">Score</span>
                 </div>
@@ -411,14 +453,10 @@ export function TradeDeskSurface({
               <div id="spotlight-ohlc" data-testid="spotlight-ohlc" className="font-mono text-[11px] tabular-nums text-[#8490a6]">
                 {spotlightChart ? (
                   <span>
-                    Last <strong className="text-[#eef1f6]">{spotlightChart.latest_price}</strong> · H{' '}
-                    {spotlightChart.high_period} · L {spotlightChart.low_period}
+                    Last <strong className="text-[#eef1f6]">{spotlightChart.latest_price ?? '—'}</strong> · H{' '}
+                    {spotlightChart.high_period ?? '—'} · L {spotlightChart.low_period ?? '—'}
                     {spotlightChart.change_since_ref_pct ? (
-                      <span
-                        className={`ml-2 ${
-                          Number(spotlightChart.change_since_ref_pct) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        }`}
-                      >
+                      <span className={`ml-2 ${pnlTextColor(spotlightChart.change_since_ref_pct)}`}>
                         ({fmtSignedPct(spotlightChart.change_since_ref_pct)} since lock)
                       </span>
                     ) : null}
@@ -436,7 +474,7 @@ export function TradeDeskSurface({
                 overlays={overlays}
                 entryPrice={spotlight.reference_price_usd}
                 stopPrice={spotlight.invalidation_price_usd}
-                tp1Price={spotlight.tp1_price_usd}
+                tp1Price={spotlightTp1}
                 targetPrice={spotlight.target_price_usd}
               />
             </div>
@@ -458,7 +496,7 @@ export function TradeDeskSurface({
               <div className="surface-well rounded-lg px-3 py-2">
                 <span className="block font-mono text-[10px] uppercase text-sky-400">TP1 (50% + BE)</span>
                 <span className="font-mono text-[12.5px] font-semibold text-sky-300">
-                  {fmtPrice(spotlight.tp1_price_usd)}
+                  {fmtPrice(spotlightTp1)}
                 </span>
               </div>
               <div className="surface-well rounded-lg px-3 py-2">
@@ -523,7 +561,10 @@ export function TradeDeskSurface({
                   <button
                     type="button"
                     data-testid="btn-take-trade"
-                    onClick={() => setTakeOpen((v) => !v)}
+                    onClick={() => {
+                      setTakeError(null);
+                      setTakeSetupId((cur) => (cur === spotlight.setup_id ? null : spotlight.setup_id));
+                    }}
                     className="btn-primary-luminous inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px]"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -544,7 +585,7 @@ export function TradeDeskSurface({
 
               <div className="flex flex-wrap items-center gap-2">
                 {Object.entries(spotlight.venue_links ?? {})
-                  .filter(([, url]) => typeof url === 'string' && url.startsWith('https://'))
+                  .filter(([, url]) => isSafeHttpsUrl(url))
                   .map(([venue, url]) => (
                     <a
                       key={venue}
@@ -560,12 +601,31 @@ export function TradeDeskSurface({
               </div>
             </div>
 
-            {/* Inline Trade Entry Form */}
-            {takeOpen && !isSpotlightInJournal ? (
+            {/* Inline Trade Entry Form (strictly bound to spotlight.setup_id) */}
+            {takeSetupId === spotlight.setup_id && !isSpotlightInJournal ? (
               <div
                 id={`jform-${spotlight.setup_id}`}
                 className="mt-3 flex flex-wrap items-end gap-2.5 rounded-lg border border-emerald-400/25 bg-[#0c1018] p-3"
               >
+                {isWatchDir(spotlight.direction) ? (
+                  <div>
+                    <label
+                      htmlFor={`jform-${spotlight.setup_id}-dir`}
+                      className="block font-mono text-[10.5px] uppercase text-[#8490a6]"
+                    >
+                      Direction
+                    </label>
+                    <select
+                      id={`jform-${spotlight.setup_id}-dir`}
+                      value={takeDir}
+                      onChange={(e) => setTakeDir(e.target.value as 'LONG' | 'SHORT')}
+                      className="mt-1 rounded-md border border-white/[0.12] bg-[#06080d] px-2.5 py-1.5 font-mono text-[13px] text-[#eef1f6]"
+                    >
+                      <option value="LONG">LONG</option>
+                      <option value="SHORT">SHORT</option>
+                    </select>
+                  </div>
+                ) : null}
                 <div>
                   <label
                     htmlFor={`jform-${spotlight.setup_id}-size`}
@@ -577,7 +637,7 @@ export function TradeDeskSurface({
                     id={`jform-${spotlight.setup_id}-size`}
                     type="number"
                     min="10"
-                    step="50"
+                    step="10"
                     value={takeSize}
                     onChange={(e) => setTakeSize(e.target.value)}
                     className="mt-1 w-36 rounded-md border border-white/[0.12] bg-[#06080d] px-2.5 py-1.5 font-mono text-[13px] text-[#eef1f6]"
@@ -593,7 +653,7 @@ export function TradeDeskSurface({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTakeOpen(false)}
+                  onClick={() => setTakeSetupId(null)}
                   className="rounded-md border border-white/[0.10] px-3 py-1.5 text-[12px] text-[#8490a6] hover:text-[#eef1f6]"
                 >
                   Cancel
@@ -607,7 +667,8 @@ export function TradeDeskSurface({
           <div data-testid="bento-grid" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:col-span-5">
             {bentoSetups.map((setup) => {
               const short = isShortDir(setup.direction);
-              const mini = chartsByKey[`${setup.asset_symbol}:1h`];
+              const watch = isWatchDir(setup.direction);
+              const mini = miniChartsBySymbol[setup.asset_symbol];
               const livePx = liveMarks[setup.asset_symbol] ?? mini?.latest_price ?? setup.reference_price_usd;
               return (
                 <button
@@ -617,7 +678,7 @@ export function TradeDeskSurface({
                   data-setup-id={setup.setup_id}
                   onClick={() => {
                     setSelectedSetupId(setup.setup_id);
-                    setTakeOpen(false);
+                    setTakeSetupId(null);
                   }}
                   className="bento-card surface-obsidian flex flex-col justify-between rounded-xl p-4 text-left transition-all hover:border-white/[0.22] hover:bg-[#111622]"
                 >
@@ -628,10 +689,14 @@ export function TradeDeskSurface({
                           <span className="font-mono text-[15px] font-bold text-[#eef1f6]">{setup.asset_symbol}</span>
                           <span
                             className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                              short ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'
+                              watch
+                                ? 'bg-amber-400/15 text-amber-300'
+                                : short
+                                  ? 'bg-rose-500/15 text-rose-300'
+                                  : 'bg-emerald-500/15 text-emerald-300'
                             }`}
                           >
-                            {short ? 'SHORT' : 'LONG'}
+                            {watch ? 'WATCH' : short ? 'SHORT' : 'LONG'}
                           </span>
                         </div>
                         <p className="mt-0.5 text-[11.5px] text-[#8490a6]">
@@ -639,7 +704,7 @@ export function TradeDeskSurface({
                         </p>
                       </div>
                       <span className="rounded-md border border-emerald-400/25 bg-emerald-400/10 px-2 py-0.5 font-mono text-[12px] font-bold tabular-nums text-emerald-300">
-                        {Number(setup.score).toFixed(1)}
+                        {fmtScore(setup.score)}
                       </span>
                     </div>
 
@@ -692,20 +757,41 @@ export function TradeDeskSurface({
                 {extraSetups.map((s) => (
                   <tr
                     key={s.setup_id}
-                    onClick={() => setSelectedSetupId(s.setup_id)}
+                    onClick={() => {
+                      setSelectedSetupId(s.setup_id);
+                      setTakeSetupId(null);
+                    }}
                     className="cursor-pointer transition-colors hover:bg-white/[0.03]"
                   >
                     <td className="px-4 py-2.5 font-mono font-semibold text-[#eef1f6]">
-                      {s.asset_symbol}{' '}
-                      <span className="font-sans font-normal text-[#8490a6]">{s.display_name}</span>
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setSelectedSetupId(s.setup_id);
+                          setTakeSetupId(null);
+                        }}
+                        className="text-left hover:text-emerald-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 rounded"
+                      >
+                        {s.asset_symbol}{' '}
+                        <span className="font-sans font-normal text-[#8490a6]">{s.display_name}</span>
+                      </button>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-[11px]">
-                      <span className={isShortDir(s.direction) ? 'text-rose-300' : 'text-emerald-300'}>
+                      <span
+                        className={
+                          isWatchDir(s.direction)
+                            ? 'text-amber-300'
+                            : isShortDir(s.direction)
+                              ? 'text-rose-300'
+                              : 'text-emerald-300'
+                        }
+                      >
                         {s.direction}
                       </span>
                     </td>
                     <td className="px-3 py-2.5 font-mono font-semibold tabular-nums text-emerald-300">
-                      {Number(s.score).toFixed(1)}
+                      {fmtScore(s.score)}
                     </td>
                     <td className="px-3 py-2.5 font-mono text-[11.5px] text-[#b6c0d2]">{s.primary_engine}</td>
                     <td className="px-3 py-2.5 font-mono text-[11.5px] text-[#8490a6]">{s.horizon}</td>

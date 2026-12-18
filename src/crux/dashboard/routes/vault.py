@@ -317,7 +317,7 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
                 for h in hits
             ],
             "chokepoints": [{"node": c[0], "exposed_count": c[1], "cumulative_exposure": c[2]} for c in snap.chokepoints[:10]],
-            "edges": list(snap.edges),
+            "edges": [dict(e) for e in snap.edges],
         }
 
     @router.post("/api/actions/audit/{slug}")

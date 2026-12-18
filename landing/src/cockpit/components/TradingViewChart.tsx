@@ -10,6 +10,7 @@ interface LwcChart {
   addCandlestickSeries: (opts: Record<string, unknown>) => LwcSeries;
   addHistogramSeries: (opts: Record<string, unknown>) => LwcSeries;
   addLineSeries: (opts: Record<string, unknown>) => LwcSeries;
+  removeSeries?: (series: LwcSeries) => void;
   timeScale: () => { fitContent: () => void };
   applyOptions: (opts: Record<string, unknown>) => void;
   remove: () => void;
@@ -50,10 +51,13 @@ export function TradingViewChart({
   targetPrice?: string | null;
   height?: number;
 }) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const chartInstanceRef = useRef<LwcChart | null>(null);
+  const overlaySeriesRef = useRef<LwcSeries[]>([]);
   const [lwcReady, setLwcReady] = useState<boolean>(
     () => typeof window !== 'undefined' && typeof window.LightweightCharts?.createChart === 'function'
   );
+  const [lwcFailed, setLwcFailed] = useState(false);
 
   useEffect(() => {
     if (lwcReady) return;
@@ -62,18 +66,40 @@ export function TradingViewChart({
       attempts += 1;
       if (typeof window.LightweightCharts?.createChart === 'function') {
         setLwcReady(true);
+        setLwcFailed(false);
         window.clearInterval(timer);
       } else if (attempts > 40) {
+        setLwcFailed(true);
         window.clearInterval(timer);
       }
     }, 80);
     return () => window.clearInterval(timer);
   }, [lwcReady]);
 
+  // Base chart creation + candles + volume + price lines (does NOT recreate on overlay toggle)
   useEffect(() => {
-    const el = containerRef.current;
+    const el = hostRef.current;
     const LWC = window.LightweightCharts;
     if (!el || !lwcReady || !LWC || !chart || !chart.candles.length) return;
+
+    const validCandles = chart.candles
+      .map((c) => ({
+        time: c.time,
+        open: Number(c.o),
+        high: Number(c.h),
+        low: Number(c.l),
+        close: Number(c.c),
+        vol: Number(c.v),
+      }))
+      .filter(
+        (c) =>
+          Number.isFinite(c.time) &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close)
+      );
+    if (!validCandles.length) return;
 
     el.innerHTML = '';
     const width = Math.max(280, el.clientWidth || 640);
@@ -103,6 +129,8 @@ export function TradingViewChart({
         secondsVisible: false,
       },
     });
+    chartInstanceRef.current = tv;
+    overlaySeriesRef.current = [];
 
     const candles = tv.addCandlestickSeries({
       upColor: '#10b981',
@@ -114,16 +142,16 @@ export function TradingViewChart({
     });
 
     candles.setData(
-      chart.candles.map((c) => ({
+      validCandles.map((c) => ({
         time: c.time,
-        open: Number(c.o),
-        high: Number(c.h),
-        low: Number(c.l),
-        close: Number(c.c),
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
       }))
     );
 
-    const hasVol = chart.candles.some((c) => Number(c.v) > 0);
+    const hasVol = validCandles.some((c) => Number.isFinite(c.vol) && c.vol > 0);
     if (hasVol) {
       const vol = tv.addHistogramSeries({
         priceFormat: { type: 'volume' },
@@ -131,33 +159,13 @@ export function TradingViewChart({
         scaleMargins: { top: 0.82, bottom: 0 },
       });
       vol.setData(
-        chart.candles.map((c) => ({
+        validCandles.map((c) => ({
           time: c.time,
-          value: Number(c.v),
-          color: Number(c.c) >= Number(c.o) ? 'rgba(16, 185, 129, 0.24)' : 'rgba(244, 63, 94, 0.24)',
+          value: Number.isFinite(c.vol) && c.vol >= 0 ? c.vol : 0,
+          color: c.close >= c.open ? 'rgba(16, 185, 129, 0.24)' : 'rgba(244, 63, 94, 0.24)',
         }))
       );
     }
-
-    const addOverlayLine = (
-      points: Array<{ time: number; value: string }> | undefined,
-      color: string,
-      title: string
-    ) => {
-      if (!points || !points.length) return;
-      const line = tv.addLineSeries({
-        color,
-        lineWidth: 1.5,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        title,
-      });
-      line.setData(points.map((pt) => ({ time: pt.time, value: Number(pt.value) })));
-    };
-
-    if (overlays.ema20) addOverlayLine(chart.indicators?.ema20, '#38bdf8', 'EMA20');
-    if (overlays.ema50) addOverlayLine(chart.indicators?.ema50, '#f59e0b', 'EMA50');
-    if (overlays.vwap) addOverlayLine(chart.indicators?.vwap, '#e2e8f0', 'VWAP');
 
     const dashed = LWC.LineStyle?.Dashed ?? 2;
     const addLevel = (raw: string | null | undefined, color: string, title: string) => {
@@ -191,20 +199,65 @@ export function TradingViewChart({
 
     return () => {
       ro.disconnect();
+      overlaySeriesRef.current = [];
+      chartInstanceRef.current = null;
       tv.remove();
     };
-  }, [chart, lwcReady, overlays.ema20, overlays.ema50, overlays.vwap, entryPrice, stopPrice, tp1Price, targetPrice, height]);
+  }, [chart, lwcReady, entryPrice, stopPrice, tp1Price, targetPrice, height]);
+
+  // Separate effect for EMA20 / EMA50 / VWAP overlays so toggling preserves user zoom/pan window
+  useEffect(() => {
+    const tv = chartInstanceRef.current;
+    if (!tv || !chart) return;
+
+    for (const s of overlaySeriesRef.current) {
+      try {
+        tv.removeSeries?.(s);
+      } catch {
+        // ignore already removed series
+      }
+    }
+    overlaySeriesRef.current = [];
+
+    const addOverlayLine = (
+      points: Array<{ time: number; value: string }> | undefined,
+      color: string,
+      title: string
+    ) => {
+      if (!points || !points.length) return;
+      const clean = points
+        .map((pt) => ({ time: pt.time, value: Number(pt.value) }))
+        .filter((pt) => Number.isFinite(pt.time) && Number.isFinite(pt.value));
+      if (!clean.length) return;
+      const line = tv.addLineSeries({
+        color,
+        lineWidth: 1.5,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        title,
+      });
+      line.setData(clean);
+      overlaySeriesRef.current.push(line);
+    };
+
+    if (overlays.ema20) addOverlayLine(chart.indicators?.ema20, '#38bdf8', 'EMA20');
+    if (overlays.ema50) addOverlayLine(chart.indicators?.ema50, '#f59e0b', 'EMA50');
+    if (overlays.vwap) addOverlayLine(chart.indicators?.vwap, '#e2e8f0', 'VWAP');
+  }, [chart, lwcReady, overlays.ema20, overlays.ema50, overlays.vwap]);
+
+  const showOverlay = lwcFailed || !chart || !chart.candles.length;
 
   return (
     <div
-      ref={containerRef}
       data-testid="spotlight-tv-chart"
       style={{ minHeight: `${height}px` }}
       className="relative w-full overflow-hidden rounded-lg border border-white/[0.08] bg-[#090d15]"
     >
-      {!chart || !chart.candles.length ? (
-        <div className="flex h-[310px] items-center justify-center font-mono text-xs text-[#8490a6]">
-          Loading market candles…
+      {/* Dedicated imperative mount node — never contains React children */}
+      <div ref={hostRef} className="h-full w-full" style={{ minHeight: `${height}px` }} />
+      {showOverlay ? (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#090d15] font-mono text-xs text-[#8490a6]">
+          {lwcFailed ? 'Chart library unavailable (check static vendor assets).' : 'Loading market candles…'}
         </div>
       ) : null}
     </div>
@@ -218,7 +271,12 @@ export function MiniSparkline({
   candles: Array<{ o: string; h: string; l: string; c: string }> | undefined;
   positive: boolean;
 }) {
-  if (!candles || candles.length < 2) {
+  const vals = (candles ?? [])
+    .slice(-24)
+    .map((c) => Number(c.c))
+    .filter((n) => Number.isFinite(n));
+
+  if (vals.length < 2) {
     return (
       <div
         data-testid="opp-mini-chart"
@@ -230,7 +288,6 @@ export function MiniSparkline({
       </div>
     );
   }
-  const vals = candles.slice(-24).map((c) => Number(c.c)).filter((n) => Number.isFinite(n));
   const min = Math.min(...vals);
   const max = Math.max(...vals);
   const span = max - min || 1;

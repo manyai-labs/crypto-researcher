@@ -79,20 +79,32 @@ def build_ws_router(ctx: DashboardContext) -> APIRouter:
                 include_private_journal = _can_read_private_journal(websocket)
                 store = ctx.get_store()
                 worker = await asyncio.to_thread(ctx.get_worker_health_snapshot)
-                # Prefer worker-populated live_mark_prices; fall back to 30s-cached REST when no external worker is writing marks
-                marks = await resolve_live_marks_for_dashboard(
-                    store,
-                    use_rest_fallback=not bool(worker.get("worker_alive")),
-                )
+                open_syms: set[str] = set()
+                if include_private_journal:
+                    raw_open = await asyncio.to_thread(store.list_journal_trades, status="OPEN", limit=0)
+                    open_syms = {str(t["asset_symbol"]).upper() for t in raw_open}
+
+                # Use worker-populated live marks, merging bounded-timeout REST fallback if worker is idle or missing an open symbol
+                try:
+                    marks = await asyncio.wait_for(
+                        resolve_live_marks_for_dashboard(
+                            store,
+                            use_rest_fallback=(not bool(worker.get("worker_alive"))) or bool(open_syms),
+                            required_symbols=open_syms or None,
+                        ),
+                        timeout=4.0,
+                    )
+                except Exception:
+                    marks = await asyncio.to_thread(store.get_live_mark_prices, max_age_sec=90)
+
                 journal_summary: dict[str, Any] | None = None
                 open_trades: list[dict[str, Any]] | None = None
-                open_syms: set[str] = set()
                 if include_private_journal:
                     journal = await build_journal_payload(
                         store=store,
                         status="OPEN",
                         live_prices=True,
-                        mark_overrides=marks if marks else None,
+                        mark_overrides=marks,
                     )
                     journal_summary = journal["summary"]
                     trades_list: list[dict[str, Any]] = list(journal["trades"])

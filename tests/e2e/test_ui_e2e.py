@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import uvicorn
-from playwright.sync_api import Route, sync_playwright
+from playwright.sync_api import Route, expect, sync_playwright
 
 from crux.dashboard.app import create_dashboard_app
 from crux.schemas.opportunity import (
@@ -479,14 +479,13 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         page.wait_for_selector("#hud-engines-body .hud-eng-row", timeout=10000)
         page.wait_for_selector("#hud-watchdog-meta:has-text('Scope:')", timeout=10000)
         page.keyboard.press("Escape")
-        page.wait_for_selector("[data-testid='alpha-hud-drawer']:not(.open)", state="hidden", timeout=5000)
-        assert page.locator("[data-testid='alpha-hud-drawer']").get_attribute("aria-hidden") == "true"
+        expect(page.locator("[data-testid='alpha-hud-drawer']")).to_have_attribute("aria-hidden", "true", timeout=5000)
 
         # Clicking Total Net PnL KPI also toggles Alpha HUD cleanly
         page.locator("[data-testid='kpi-journal-pnl']").click()
         page.wait_for_selector("[data-testid='alpha-hud-drawer'].open", timeout=5000)
         page.keyboard.press("Escape")
-        page.wait_for_selector("[data-testid='alpha-hud-drawer']:not(.open)", state="hidden", timeout=5000)
+        expect(page.locator("[data-testid='alpha-hud-drawer']")).to_have_attribute("aria-hidden", "true", timeout=5000)
 
         # 6. Surface 2 (Portfolio & Risk OS): Wallet Sync, Contagion SVG, Deep Protocol Forensics, Proof Drawer, Pin, Brief, Compare
         page.locator("[data-testid='nav-surface-portfolio']").click()
@@ -500,7 +499,7 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         page.wait_for_selector("#proof-drawer.open", timeout=5000)
         assert page.locator("#proof-drawer").get_attribute("aria-hidden") == "false"
         page.keyboard.press("Escape")
-        page.wait_for_selector("#proof-drawer:not(.open)", state="hidden", timeout=5000)
+        expect(page.locator("#proof-drawer")).to_have_attribute("aria-hidden", "true", timeout=5000)
 
         page.locator("#btn-pin-portfolio").click()
         page.wait_for_selector("#btn-pin-portfolio.pinned", timeout=5000)
@@ -526,7 +525,6 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
             page.set_viewport_size({"width": width, "height": height})
             for surf_id in ("trade", "portfolio", "lab"):
                 page.locator(f"[data-testid='nav-surface-{surf_id}']").click()
-                page.wait_for_timeout(200)
                 if surf_id == "trade":
                     page.wait_for_selector("#kpi-journal-val:has-text('+$33.78')", timeout=10000)
                     if width == 1440:
@@ -535,6 +533,10 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
                         topbar_top = page.evaluate("Math.round(document.querySelector('.topbar').getBoundingClientRect().top)")
                         assert abs(topbar_top) <= 2, f"Sticky topbar scrolled out of view at 1440px: top={topbar_top}"
                         page.evaluate("window.scrollTo(0, 0)")
+                elif surf_id == "portfolio":
+                    page.wait_for_selector("#contagion-svg g", timeout=10000)
+                else:
+                    page.wait_for_selector("[data-testid='engine-attribution-table'] tbody tr", timeout=10000)
                 ov = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
                 assert ov <= 2, f"Horizontal overflow detected at {width}x{height} ({surf_id}): {ov}px"
 

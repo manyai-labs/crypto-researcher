@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   FlaskConical,
   Play,
@@ -8,7 +9,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { apiFetch, fmtPrice, fmtSignedPct, fmtSignedUsd, isShortDir, timeAgo } from '../api';
+import { apiFetch, fmtPrice, fmtSignedPct, fmtSignedUsd, isShortDir, pnlTextColor, timeAgo } from '../api';
 import type {
   BacktestStatusResponse,
   EnginePerformanceResponse,
@@ -46,23 +47,32 @@ export function ProofStrategyLabSurface({
   const [btBusy, setBtBusy] = useState(false);
   const [btError, setBtError] = useState<string | null>(null);
   const [journalFilter, setJournalFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
-  const [sysMsg, setSysMsg] = useState<string | null>(null);
+  const [sysMsg, setSysMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [sysBusy, setSysBusy] = useState<string | null>(null);
-
-  const loadBacktest = async () => {
-    try {
-      const res = await apiFetch<BacktestStatusResponse>('/api/backtest');
-      setBacktestStatus(res);
-    } catch {
-      // readonly or unavailable
-    }
-  };
+  const btSeqRef = useRef(0);
+  const btMountAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    void loadBacktest();
+    const controller = new AbortController();
+    btMountAbortRef.current = controller;
+    const seq = ++btSeqRef.current;
+    apiFetch<BacktestStatusResponse>('/api/backtest', { signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted && btSeqRef.current === seq) {
+          setBacktestStatus(res);
+        }
+      })
+      .catch(() => {
+        // readonly or unavailable
+      });
+    return () => {
+      controller.abort();
+    };
   }, []);
 
   const handleRunBacktest = async () => {
+    btMountAbortRef.current?.abort();
+    const seq = ++btSeqRef.current;
     setBtBusy(true);
     setBtError(null);
     try {
@@ -76,6 +86,7 @@ export function ProofStrategyLabSurface({
           cooldown_hours: 24,
         }),
       });
+      if (btSeqRef.current !== seq) return;
       setBacktestStatus((prev) =>
         prev
           ? { ...prev, latest_report: res.report }
@@ -106,8 +117,16 @@ export function ProofStrategyLabSurface({
       <div id="scoreboard-kpis" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="kpi-card surface-obsidian rounded-xl p-4">
           <p className="font-mono text-[10.5px] uppercase tracking-wider text-[#8490a6]">SHA-256 Hash-Chain</p>
-          <p className={`mt-1.5 font-mono text-[20px] font-semibold ${overview?.ledger.intact ? 'text-emerald-400' : 'text-rose-400'}`}>
-            {overview?.ledger.intact ? 'INTACT ✓' : 'VERIFYING'}
+          <p
+            className={`mt-1.5 font-mono text-[20px] font-semibold ${
+              overview == null
+                ? 'text-[#8490a6]'
+                : overview.ledger.intact
+                  ? 'text-emerald-400'
+                  : 'text-rose-400'
+            }`}
+          >
+            {overview == null ? 'VERIFYING' : overview.ledger.intact ? 'INTACT ✓' : 'TAMPER ALERT'}
           </p>
           <p className="mt-0.5 font-mono text-[11px] text-[#8490a6]">
             {enginePerf?.total_locked_setups ?? 0} locked · {enginePerf?.total_resolved_setups ?? 0} graded
@@ -123,11 +142,7 @@ export function ProofStrategyLabSurface({
               journal?.summary.total_unrealized_pnl_usd ??
               null;
             return (
-              <p
-                className={`mt-1.5 font-mono text-[20px] font-semibold tabular-nums ${
-                  netPnl === null ? 'text-[#8490a6]' : Number(netPnl) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
+              <p className={`mt-1.5 font-mono text-[20px] font-semibold tabular-nums ${pnlTextColor(netPnl)}`}>
                 {netPnl !== null ? fmtSignedUsd(netPnl) : '—'}
               </p>
             );
@@ -188,9 +203,12 @@ export function ProofStrategyLabSurface({
             <tbody className="divide-y divide-white/[0.05] font-mono">
               {(enginePerf?.engine_legs?.length ? enginePerf.engine_legs : enginePerf?.engines ?? []).map((row) => {
                 const key = `${row.engine}-${row.direction ?? 'ALL'}`;
-                const policy = enginePerf?.leg_policies.find(
-                  (p) => p.engine === row.engine && (!row.direction || p.direction === row.direction) && p.mode === 'SHADOW_ONLY'
-                );
+                const policy = row.direction
+                  ? enginePerf?.leg_policies.find(
+                      (p) => p.engine === row.engine && p.direction === row.direction && p.mode === 'SHADOW_ONLY'
+                    )
+                  : undefined;
+                const execRet = row.avg_exec_return_pct ?? row.avg_raw_return_pct ?? null;
                 return (
                   <tr key={key} className="hover:bg-white/[0.02]">
                     <td className="px-5 py-2.5 font-semibold text-[#eef1f6]">
@@ -211,27 +229,21 @@ export function ProofStrategyLabSurface({
                     <td className="px-3 py-2.5 tabular-nums text-[#eef1f6]">
                       {row.exec_win_rate_pct ? `${row.exec_win_rate_pct}%` : row.win_rate_pct ? `${row.win_rate_pct}%` : '—'}
                     </td>
-                    <td
-                      className={`px-3 py-2.5 tabular-nums ${
-                        Number(row.avg_exec_return_pct ?? row.avg_raw_return_pct ?? 0) >= 0
-                          ? 'text-emerald-400'
-                          : 'text-rose-400'
-                      }`}
-                    >
-                      {row.avg_exec_return_pct
-                        ? fmtSignedPct(row.avg_exec_return_pct)
-                        : row.avg_raw_return_pct
-                          ? fmtSignedPct(row.avg_raw_return_pct)
-                          : '—'}
+                    <td className={`px-3 py-2.5 tabular-nums ${pnlTextColor(execRet)}`}>
+                      {execRet ? fmtSignedPct(execRet) : '—'}
                     </td>
                     <td className="px-3 py-2.5 tabular-nums text-sky-300">{row.profit_factor ?? '—'}</td>
                     <td className="px-3 py-2.5 tabular-nums text-[#8490a6]">
                       {row.avg_excess_vs_btc_pct ? fmtSignedPct(row.avg_excess_vs_btc_pct) : '—'}
                     </td>
                     <td className="px-5 py-2.5">
-                      {policy || row.status.includes('SHADOW') || row.status.includes('PROBATION') ? (
+                      {policy || row.status.includes('SHADOW') ? (
                         <span className="rounded border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 text-[10.5px] text-rose-300">
                           SHADOW_ONLY
+                        </span>
+                      ) : row.status.includes('PROBATION') ? (
+                        <span className="rounded border border-amber-400/35 bg-amber-400/15 px-2 py-0.5 text-[10.5px] text-amber-300">
+                          {row.status}
                         </span>
                       ) : (
                         <span className="rounded border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10.5px] text-emerald-300">
@@ -358,12 +370,12 @@ export function ProofStrategyLabSurface({
                       <tr key={ic.feature_name}>
                         <td className="px-3.5 py-2 text-[#eef1f6]">{ic.feature_name}</td>
                         <td className="px-3 py-2 text-[#8490a6]">{ic.sample_n}</td>
-                        <td className={`px-3 py-2 ${Number(ic.spearman_ic) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        <td className={`px-3 py-2 ${pnlTextColor(ic.spearman_ic)}`}>
                           {ic.spearman_ic}
                         </td>
                         <td className="px-3 py-2 text-[#eef1f6]">{fmtSignedPct(ic.top_half_avg_return_pct)}</td>
                         <td className="px-3 py-2 text-[#8490a6]">{fmtSignedPct(ic.bottom_half_avg_return_pct)}</td>
-                        <td className={`px-3.5 py-2 ${Number(ic.monotonic_spread_pct) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        <td className={`px-3.5 py-2 ${pnlTextColor(ic.monotonic_spread_pct)}`}>
                           {fmtSignedPct(ic.monotonic_spread_pct)}
                         </td>
                       </tr>
@@ -376,7 +388,7 @@ export function ProofStrategyLabSurface({
         ) : (
           <p className="mt-3 font-mono text-[12px] text-[#8490a6]">
             No backtest run persisted yet. Click <strong className="text-[#eef1f6]">Run Backtest</strong> to calibrate
-            scorer weights strictly out-of-sample with zero LLM replay.
+            scorer weights on purged training data and evaluate strictly out-of-sample with zero LLM replay.
           </p>
         )}
       </div>
@@ -434,7 +446,6 @@ export function ProofStrategyLabSurface({
                   const isOpen = t.status === 'OPEN';
                   const pnlUsd = isOpen ? t.unrealized_pnl_usd : t.realized_pnl_usd;
                   const pnlPct = isOpen ? t.unrealized_pnl_pct : t.realized_pnl_pct;
-                  const pnlNum = pnlUsd ? Number(pnlUsd) : null;
                   return (
                     <tr key={t.trade_id} className="hover:bg-white/[0.02]">
                       <td className="px-5 py-2.5 font-semibold text-[#eef1f6]">
@@ -467,11 +478,7 @@ export function ProofStrategyLabSurface({
                       <td className="px-3 py-2.5 text-[11px] text-[#8490a6]">
                         {fmtPrice(t.invalidation_price_usd)} / {fmtPrice(t.target_price_usd)}
                       </td>
-                      <td
-                        className={`px-3 py-2.5 font-semibold tabular-nums ${
-                          pnlNum === null ? 'text-[#8490a6]' : pnlNum >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        }`}
-                      >
+                      <td className={`px-3 py-2.5 font-semibold tabular-nums ${pnlTextColor(pnlUsd)}`}>
                         {pnlUsd ? fmtSignedUsd(pnlUsd) : '—'}{' '}
                         <span className="text-[11px] font-normal text-[#8490a6]">
                           ({pnlPct ? fmtSignedPct(pnlPct) : '—'})
@@ -544,9 +551,12 @@ export function ProofStrategyLabSurface({
                     '/api/actions/resolve?dry_run=true',
                     { method: 'POST' }
                   );
-                  setSysMsg(`Dry-run grader checked ${r.checked} forecasts, ${r.opportunities_graded} opportunities ready.`);
+                  setSysMsg({
+                    text: `Dry-run grader checked ${r.checked} forecasts, ${r.opportunities_graded} opportunities ready.`,
+                    ok: true,
+                  });
                 } catch (e) {
-                  setSysMsg(e instanceof Error ? e.message : 'Resolve failed');
+                  setSysMsg({ text: e instanceof Error ? e.message : 'Resolve failed', ok: false });
                 } finally {
                   setSysBusy(null);
                 }
@@ -587,10 +597,10 @@ export function ProofStrategyLabSurface({
                 setSysBusy('propose');
                 try {
                   await apiFetch('/api/actions/ratchet/propose', { method: 'POST', body: JSON.stringify({}) });
-                  setSysMsg('Proposed new Shadow Ratchet playbook candidate.');
+                  setSysMsg({ text: 'Proposed new Shadow Ratchet playbook candidate.', ok: true });
                   await onRefreshAll();
                 } catch (e) {
-                  setSysMsg(e instanceof Error ? e.message : 'Propose failed');
+                  setSysMsg({ text: e instanceof Error ? e.message : 'Propose failed', ok: false });
                 } finally {
                   setSysBusy(null);
                 }
@@ -607,9 +617,9 @@ export function ProofStrategyLabSurface({
                 setSysBusy('postmortem');
                 try {
                   await apiFetch('/api/actions/ratchet/postmortem', { method: 'POST' });
-                  setSysMsg('Drafted meta post-mortem PR summary.');
+                  setSysMsg({ text: 'Drafted meta post-mortem PR summary.', ok: true });
                 } catch (e) {
-                  setSysMsg(e instanceof Error ? e.message : 'Post-mortem failed');
+                  setSysMsg({ text: e instanceof Error ? e.message : 'Post-mortem failed', ok: false });
                 } finally {
                   setSysBusy(null);
                 }
@@ -620,9 +630,17 @@ export function ProofStrategyLabSurface({
             </button>
           </div>
           {sysMsg ? (
-            <p className="mt-3 flex items-center gap-1.5 font-mono text-[11.5px] text-emerald-300">
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{sysMsg}</span>
+            <p
+              className={`mt-3 flex items-center gap-1.5 font-mono text-[11.5px] ${
+                sysMsg.ok ? 'text-emerald-300' : 'text-rose-300'
+              }`}
+            >
+              {sysMsg.ok ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{sysMsg.text}</span>
             </p>
           ) : null}
           {watchdog?.last_run_utc ? (

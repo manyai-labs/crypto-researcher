@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, FileCheck2, Plus, RefreshCw, ShieldCheck, X } from 'lucide-react';
-import { apiFetch, fmtPrice, fmtSignedPct, fmtSignedUsd, isShortDir, timeAgo } from '../api';
+import { apiFetch, fmtPrice, fmtSignedPct, fmtSignedUsd, fmtUsd, isShortDir, pnlTextColor, timeAgo } from '../api';
 import type {
   EnginePerformanceResponse,
   EvidenceReceiptItem,
@@ -9,15 +9,45 @@ import type {
   WatchdogStatusResponse,
 } from '../types';
 
-function useEscapeClose(open: boolean, onClose: () => void) {
+function useDrawerDialogA11y(open: boolean, onClose: () => void, panelRef: React.RefObject<HTMLElement | null>) {
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panel = panelRef.current;
+    const focusables = panel
+      ? Array.from(
+          panel.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+          )
+        )
+      : [];
+    focusables[0]?.focus();
+
     const handler = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') onClose();
+      if (ev.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (ev.key === 'Tab' && focusables.length > 1) {
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener('keydown', handler);
+      prevFocusRef.current?.focus();
+    };
+  }, [open, onClose, panelRef]);
 }
 
 export function AlphaHudDrawer({
@@ -41,18 +71,14 @@ export function AlphaHudDrawer({
   onCloseTrade: (tradeId: string) => Promise<void>;
   syncingPaper: boolean;
 }) {
-  useEscapeClose(open, onClose);
+  const panelRef = useRef<HTMLElement | null>(null);
+  useDrawerDialogA11y(open, onClose, panelRef);
   const [closingId, setClosingId] = useState<string | null>(null);
 
   const totalCombined =
     summary?.total_pnl_usd ?? summary?.total_combined_pnl_usd ?? summary?.total_unrealized_pnl_usd ?? null;
   const realized = summary?.total_realized_pnl_usd ?? null;
   const openPnl = summary?.total_unrealized_pnl_usd ?? null;
-
-  const pnlColor = (val: string | null) => {
-    if (val === null || val === '') return 'text-[#8490a6]';
-    return Number(val) >= 0 ? 'text-emerald-400' : 'text-rose-400';
-  };
 
   return (
     <div
@@ -65,7 +91,9 @@ export function AlphaHudDrawer({
     >
       <div className="absolute inset-0 z-0 bg-black/65 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
       <aside
+        ref={panelRef}
         role="dialog"
+        aria-modal="true"
         aria-label="Live Alpha HUD"
         className={[
           'crux-scroll absolute right-0 top-0 z-10 flex h-full w-full max-w-[460px] flex-col overflow-y-auto border-l border-white/[0.12] bg-[#080b12] p-5 shadow-2xl transition-transform duration-150',
@@ -91,19 +119,19 @@ export function AlphaHudDrawer({
         <div className="mt-4 grid grid-cols-3 gap-2.5">
           <div className="surface-obsidian rounded-lg p-3">
             <p className="font-mono text-[10px] uppercase tracking-wider text-[#8490a6]">Total Net</p>
-            <p data-testid="hud-total-pnl" className={`mt-1 font-mono text-[15px] font-semibold tabular-nums ${pnlColor(totalCombined)}`}>
+            <p data-testid="hud-total-pnl" className={`mt-1 font-mono text-[15px] font-semibold tabular-nums ${pnlTextColor(totalCombined)}`}>
               {totalCombined !== null ? fmtSignedUsd(totalCombined) : '—'}
             </p>
           </div>
           <div className="surface-obsidian rounded-lg p-3">
             <p className="font-mono text-[10px] uppercase tracking-wider text-[#8490a6]">Realized</p>
-            <p data-testid="hud-realized-pnl" className={`mt-1 font-mono text-[15px] font-semibold tabular-nums ${pnlColor(realized)}`}>
+            <p data-testid="hud-realized-pnl" className={`mt-1 font-mono text-[15px] font-semibold tabular-nums ${pnlTextColor(realized)}`}>
               {realized !== null ? fmtSignedUsd(realized) : '—'}
             </p>
           </div>
           <div className="surface-obsidian rounded-lg p-3">
             <p className="font-mono text-[10px] uppercase tracking-wider text-[#8490a6]">Open Live</p>
-            <p data-testid="hud-open-pnl" className={`mt-1 font-mono text-[15px] font-semibold tabular-nums ${pnlColor(openPnl)}`}>
+            <p data-testid="hud-open-pnl" className={`mt-1 font-mono text-[15px] font-semibold tabular-nums ${pnlTextColor(openPnl)}`}>
               {openPnl !== null ? fmtSignedUsd(openPnl) : '—'}
             </p>
           </div>
@@ -135,7 +163,6 @@ export function AlphaHudDrawer({
           ) : (
             openTrades.map((t) => {
               const short = isShortDir(t.direction);
-              const uUsd = t.unrealized_pnl_usd ? Number(t.unrealized_pnl_usd) : null;
               return (
                 <div key={t.trade_id} className="surface-well rounded-lg p-3">
                   <div className="flex items-center justify-between gap-2">
@@ -160,7 +187,7 @@ export function AlphaHudDrawer({
                       ) : null}
                     </div>
                     <div className="text-right font-mono text-[12px] font-semibold tabular-nums">
-                      <span className={uUsd === null ? 'text-[#8490a6]' : uUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                      <span className={pnlTextColor(t.unrealized_pnl_usd)}>
                         {t.unrealized_pnl_usd ? fmtSignedUsd(t.unrealized_pnl_usd) : '—'}
                       </span>
                       {t.unrealized_pnl_pct ? (
@@ -191,7 +218,7 @@ export function AlphaHudDrawer({
                   <div className="mt-1 flex flex-wrap gap-3 font-mono text-[10.5px] text-[#6b768c]">
                     {t.invalidation_price_usd ? <span>Stop {fmtPrice(t.invalidation_price_usd)}</span> : null}
                     {t.target_price_usd ? <span>TP {fmtPrice(t.target_price_usd)}</span> : null}
-                    {t.size_usd ? <span>Size ${Number(t.size_usd).toLocaleString()}</span> : null}
+                    {t.size_usd ? <span>Size {fmtUsd(t.size_usd)}</span> : null}
                   </div>
                 </div>
               );
@@ -211,7 +238,9 @@ export function AlphaHudDrawer({
                 <span className="text-[#eef1f6]">{eng.engine}</span>
                 <span className="text-[#8490a6]">
                   {eng.resolved_calls}/{eng.total_calls} graded ·{' '}
-                  <strong className="text-[#eef1f6]">{eng.exec_win_rate_pct ?? eng.win_rate_pct ?? '—'}%</strong>
+                  <strong className="text-[#eef1f6]">
+                    {eng.exec_win_rate_pct ?? eng.win_rate_pct ? `${eng.exec_win_rate_pct ?? eng.win_rate_pct}%` : '—'}
+                  </strong>
                 </span>
               </div>
             ))}
@@ -247,7 +276,36 @@ export function ProofDrawer({
   receiptIdFallback: string | null;
   onClose: () => void;
 }) {
-  useEscapeClose(open, onClose);
+  const panelRef = useRef<HTMLElement | null>(null);
+  useDrawerDialogA11y(open, onClose, panelRef);
+  const [fetchedReceipt, setFetchedReceipt] = useState<EvidenceReceiptItem | null>(null);
+  const [loadingReceipt, setLoadingReceipt] = useState(false);
+
+  useEffect(() => {
+    if (!open || receipt || !receiptIdFallback) {
+      setFetchedReceipt(null);
+      setLoadingReceipt(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingReceipt(true);
+    setFetchedReceipt(null);
+    apiFetch<EvidenceReceiptItem>(`/api/receipts/${encodeURIComponent(receiptIdFallback)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted) setFetchedReceipt(res);
+      })
+      .catch(() => {
+        // receipt may live only in transient scan DB; keep fallback copy
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingReceipt(false);
+      });
+    return () => controller.abort();
+  }, [open, receipt, receiptIdFallback]);
+
+  const activeReceipt = receipt ?? fetchedReceipt;
 
   return (
     <div
@@ -261,7 +319,9 @@ export function ProofDrawer({
     >
       <div className="absolute inset-0 z-0 bg-black/65 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
       <aside
+        ref={panelRef}
         role="dialog"
+        aria-modal="true"
         aria-label="Cryptographic Proof Inspector"
         className={[
           'crux-scroll absolute right-0 top-0 z-10 flex h-full w-full max-w-[500px] flex-col overflow-y-auto border-l border-white/[0.12] bg-[#080b12] p-5 shadow-2xl transition-transform duration-150',
@@ -274,7 +334,7 @@ export function ProofDrawer({
             <div>
               <p className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-sky-400">Gate D2 Evidence Receipt</p>
               <h2 className="font-mono text-[14px] font-semibold text-[#eef1f6]">
-                {receipt?.receipt_id ?? receiptIdFallback ?? 'Evidence Receipt'}
+                {activeReceipt?.receipt_id ?? receiptIdFallback ?? 'Evidence Receipt'}
               </h2>
             </div>
           </div>
@@ -288,30 +348,34 @@ export function ProofDrawer({
           </button>
         </div>
 
-        {receipt ? (
+        {loadingReceipt ? (
+          <div className="mt-6 surface-well rounded-lg p-4 font-mono text-[12px] text-[#8490a6]">
+            Loading cryptographic receipt {receiptIdFallback}…
+          </div>
+        ) : activeReceipt ? (
           <div className="mt-4 space-y-4">
             <div className="surface-obsidian rounded-lg p-3.5 font-mono text-[11.5px] space-y-1.5">
               <div className="flex justify-between gap-2">
                 <span className="text-[#8490a6]">Status</span>
-                <span className={receipt.status === 'VERIFIED' ? 'text-emerald-400' : 'text-amber-400'}>
-                  {receipt.status}
+                <span className={activeReceipt.status === 'VERIFIED' ? 'text-emerald-400' : 'text-amber-400'}>
+                  {activeReceipt.status}
                 </span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-[#8490a6]">Verifier</span>
-                <span className="text-[#eef1f6]">{receipt.verifier_name}</span>
+                <span className="text-[#eef1f6]">{activeReceipt.verifier_name}</span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-[#8490a6]">Source</span>
-                <span className="truncate text-[#eef1f6]">{receipt.source_id}</span>
+                <span className="truncate text-[#eef1f6]">{activeReceipt.source_id}</span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-[#8490a6]">Block / Bar</span>
-                <span className="text-[#eef1f6]">{receipt.block_or_bar_ts}</span>
+                <span className="text-[#eef1f6]">{activeReceipt.block_or_bar_ts}</span>
               </div>
               <div className="pt-1 border-t border-white/[0.06]">
                 <span className="block text-[#8490a6]">SHA-256 Raw Payload Digest</span>
-                <code className="mt-0.5 block break-all text-[10.5px] text-sky-300">{receipt.raw_payload_sha256}</code>
+                <code className="mt-0.5 block break-all text-[10.5px] text-sky-300">{activeReceipt.raw_payload_sha256}</code>
               </div>
             </div>
 
@@ -320,7 +384,7 @@ export function ProofDrawer({
                 Extracted Exact-Decimal Metrics
               </h3>
               <div className="surface-well divide-y divide-white/[0.06] rounded-lg">
-                {Object.entries(receipt.extracted_metrics).map(([k, v]) => (
+                {Object.entries(activeReceipt.extracted_metrics).map(([k, v]) => (
                   <div key={k} className="flex items-center justify-between gap-3 px-3 py-2 font-mono text-[11.5px]">
                     <span className="text-[#8490a6]">{k}</span>
                     <span className="text-right text-[#eef1f6]">{v}</span>
@@ -355,7 +419,8 @@ export function AddProtocolDrawer({
   onClose: () => void;
   onAdded: (slug: string) => void;
 }) {
-  useEscapeClose(open, onClose);
+  const panelRef = useRef<HTMLElement | null>(null);
+  useDrawerDialogA11y(open, onClose, panelRef);
   const [slug, setSlug] = useState('');
   const [name, setName] = useState('');
   const [chainId, setChainId] = useState('eip155:1');
@@ -402,17 +467,19 @@ export function AddProtocolDrawer({
       data-testid="add-proto-drawer"
       aria-hidden={open ? 'false' : 'true'}
       className={[
-        'fixed inset-0 z-50 transition-opacity duration-200',
-        open ? 'open pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
+        'fixed inset-0 z-50 transition-opacity duration-150',
+        open ? 'open visible pointer-events-auto opacity-100' : 'invisible pointer-events-none opacity-0',
       ].join(' ')}
     >
-      <div className="absolute inset-0 bg-black/65 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
+      <div className="absolute inset-0 z-0 bg-black/65 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
       <aside
+        ref={panelRef}
         role="dialog"
+        aria-modal="true"
         aria-label="Register Custom Protocol"
         className={[
-          'crux-scroll absolute right-0 top-0 flex h-full w-full max-w-[440px] flex-col overflow-y-auto border-l border-white/[0.12] bg-[#080b12] p-5 shadow-2xl transition-transform duration-200',
-          open ? 'translate-x-0' : 'translate-x-full',
+          'crux-scroll absolute right-0 top-0 z-10 flex h-full w-full max-w-[440px] flex-col overflow-y-auto border-l border-white/[0.12] bg-[#080b12] p-5 shadow-2xl transition-transform duration-150',
+          open ? 'translate-x-0' : 'translate-x-3',
         ].join(' ')}
       >
         <div className="flex items-center justify-between border-b border-white/[0.08] pb-3.5">

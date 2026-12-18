@@ -3,16 +3,17 @@ export type ChartInterval = '15m' | '1h' | '4h';
 
 export interface OverviewData {
   protocols_total: number;
-  verified_receipts_total: number;
+  verified_receipts: number;
+  total_receipts?: number;
   gate_d2_passed: number;
   auth_enabled: boolean;
-  public_readonly?: boolean;
+  storage_backend?: string;
   ledger: {
     intact: boolean;
-    commits_count: number;
-    resolutions_count: number;
+    commits: number;
+    resolved: number;
     brier_model?: string | null;
-    brier_skill_score?: string | null;
+    bss?: string | null;
     kish_n_eff?: string | null;
   };
   budget: {
@@ -133,11 +134,11 @@ export interface ChartPayload {
   source: string;
   interval: ChartInterval;
   hours: number;
-  latest_price: string;
-  change_period_pct: string;
+  latest_price: string | null;
+  change_period_pct: string | null;
   change_since_ref_pct: string | null;
-  high_period: string;
-  low_period: string;
+  high_period: string | null;
+  low_period: string | null;
   invalidation_price_usd: string | null;
   candles: ChartCandle[];
   indicators?: {
@@ -173,9 +174,9 @@ export interface JournalTrade {
   realized_pnl_pct: string | null;
   realized_pnl_usd: string | null;
   tp1_hit_at_utc?: string | null;
-  tp1_realized_pnl_usd?: string | null;
-  fees_paid_usd?: string | null;
-  funding_pnl_usd?: string | null;
+  tp1_realized_usd?: string | null;
+  fee_usd?: string | null;
+  funding_usd?: string | null;
   exit_reason?: string | null;
 }
 
@@ -195,9 +196,11 @@ export interface JournalSummary {
 }
 
 export interface JournalResponse {
+  as_of_utc?: string;
   trades: JournalTrade[];
+  taken_setup_ids?: string[];
+  auto_paper_enabled?: boolean;
   summary: JournalSummary;
-  live_marks_available: boolean;
 }
 
 export interface WsLiveTick {
@@ -521,9 +524,10 @@ export interface PortfolioResponse {
     chain_label: string;
   }>;
   shared_domino_risks: Array<{
-    origin: string;
-    affected_slugs: string[];
+    chokepoint: string;
+    affected_protocols: string[];
     affected_count: number;
+    max_exposure_pct?: string;
   }>;
 }
 
@@ -550,17 +554,16 @@ export interface WatchdogStatusResponse {
   running: boolean;
   scope: string;
   interval_sec: number;
-  notify: boolean;
-  runs_completed: number;
+  cycles_completed: number;
   last_run_utc: string | null;
   last_error: string | null;
-  recent_events: Array<{
-    event_id?: string;
-    protocol_slug?: string;
-    metric_name?: string;
-    pct_change?: string;
-    admitted?: boolean;
-    created_at_utc?: string;
+  activity: Array<{
+    source?: string;
+    scope?: string;
+    protocols?: number;
+    admitted?: number;
+    alerts_sent?: number;
+    ts_utc?: string;
   }>;
   worker?: WorkerHealth;
 }
