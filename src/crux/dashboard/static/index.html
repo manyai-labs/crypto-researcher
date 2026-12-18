@@ -1785,6 +1785,37 @@
       text-transform: uppercase;
       color: var(--text-muted);
     }
+    .hud-pnl-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .hud-pnl-cell {
+      padding: 8px 9px;
+      border-radius: var(--radius-md);
+      background: var(--bg-well);
+      border: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .hud-pnl-k {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+    .hud-pnl-v {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .hud-trade-row {
       padding: 10px;
       border-radius: var(--radius-md);
@@ -2481,8 +2512,22 @@
       <!-- Panel 1: My Open Journal Trades -->
       <section class="hud-panel" aria-label="My Open Journal Trades">
         <div class="hud-panel-head">
-          <span class="hud-panel-title">My Open Journal Trades</span>
+          <span class="hud-panel-title">My Journal PnL &amp; Open Trades</span>
           <span class="mono num" id="hud-journal-pnl" style="font-size:12px;font-weight:600;color:var(--text-secondary);">—</span>
+        </div>
+        <div id="hud-journal-pnl-strip" class="hud-pnl-strip" aria-label="Total, realized, and open PnL breakdown">
+          <div class="hud-pnl-cell">
+            <span class="hud-pnl-k">Total Net</span>
+            <span class="hud-pnl-v num" id="hud-total-pnl" data-testid="hud-total-pnl">—</span>
+          </div>
+          <div class="hud-pnl-cell">
+            <span class="hud-pnl-k">Realized</span>
+            <span class="hud-pnl-v num" id="hud-realized-pnl" data-testid="hud-realized-pnl">—</span>
+          </div>
+          <div class="hud-pnl-cell">
+            <span class="hud-pnl-k">Open Live</span>
+            <span class="hud-pnl-v num" id="hud-open-pnl" data-testid="hud-open-pnl">—</span>
+          </div>
         </div>
         <div id="hud-journal-body" style="display:flex;flex-direction:column;gap:8px;">
           <div style="font-size:12px;color:var(--text-muted);">Loading live journal...</div>
@@ -4033,6 +4078,14 @@
       return '';
     }
 
+    function decimalSignClass(rawVal) {
+      if (rawVal === null || rawVal === undefined) return '';
+      const s = String(rawVal).trim();
+      if (!s || !/^[+-]?\d+(?:\.\d+)?$/.test(s)) return '';
+      const isNeg = s.startsWith('-') && /[1-9]/.test(s);
+      return isNeg ? 'pnl-neg' : 'pnl-pos';
+    }
+
     function getJournalKpiDisplay() {
       const syncBtn = document.getElementById('btn-sync-paper');
       if (syncBtn) {
@@ -4052,23 +4105,36 @@
       const openCount = sum.open_count || 0;
       const closedCount = sum.closed_count || 0;
       const partialSuffix = getJournalPartialMarkSuffix(state.journalData);
+      const totalRaw = sum.total_pnl_usd;
       const unrlRaw = sum.total_unrealized_pnl_usd;
       const rlRaw = sum.total_realized_pnl_usd;
+      const rlStr = fmtSignedUsd(rlRaw);
+      const unrlStr = fmtSignedUsd(unrlRaw);
       let val = '$0.00';
       let cls = '';
-      if (unrlRaw !== null && unrlRaw !== undefined) {
-        val = fmtSignedUsd(unrlRaw) || '$0.00';
-        cls = Number(unrlRaw) >= 0 ? 'pnl-pos' : 'pnl-neg';
+      if (totalRaw !== null && totalRaw !== undefined) {
+        val = fmtSignedUsd(totalRaw) || '$0.00';
+        cls = decimalSignClass(totalRaw);
+      } else if (unrlRaw !== null && unrlRaw !== undefined) {
+        val = unrlStr || '$0.00';
+        cls = decimalSignClass(unrlRaw);
       } else if (rlRaw !== null && rlRaw !== undefined) {
-        val = fmtSignedUsd(rlRaw) || '$0.00';
-        cls = Number(rlRaw) >= 0 ? 'pnl-pos' : 'pnl-neg';
+        val = rlStr || '$0.00';
+        cls = decimalSignClass(rlRaw);
       } else if (openCount > 0) {
         val = `${openCount} Open`;
         cls = '';
       }
-      const meta = state.journalError
-        ? `${openCount} open${partialSuffix} · Stale (${state.journalError})`
-        : `${openCount} open${partialSuffix} · ${closedCount} closed · Alpha HUD ↗`;
+      let meta;
+      if (state.journalError) {
+        meta = `${openCount} open${partialSuffix} · Stale (${state.journalError})`;
+      } else if (rlStr && unrlStr) {
+        meta = `Realized ${rlStr} · Open ${unrlStr}${partialSuffix}`;
+      } else if (rlStr) {
+        meta = `Realized ${rlStr} · ${openCount} open · ${closedCount} closed`;
+      } else {
+        meta = `${openCount} open${partialSuffix} · ${closedCount} closed · Alpha HUD ↗`;
+      }
       return { val, cls, meta };
     }
 
@@ -5098,13 +5164,17 @@
         const avg = sum.avg_realized_pnl_pct !== null && sum.avg_realized_pnl_pct !== undefined
           ? `${Number(sum.avg_realized_pnl_pct) > 0 ? '+' : ''}${sum.avg_realized_pnl_pct}%`
           : '—';
-        const unrl = fmtSignedUsd(sum.total_unrealized_pnl_usd) || '—';
+        const totalStr = fmtSignedUsd(sum.total_pnl_usd) || '—';
+        const totalCls = decimalSignClass(sum.total_pnl_usd);
         const rl = fmtSignedUsd(sum.total_realized_pnl_usd) || '—';
+        const rlCls = decimalSignClass(sum.total_realized_pnl_usd);
+        const unrl = fmtSignedUsd(sum.total_unrealized_pnl_usd) || '—';
+        const unrlCls = decimalSignClass(sum.total_unrealized_pnl_usd);
         kpiEl.innerHTML = `
-          <div class="kpi-card"><div class="kpi-label">Open Trades</div><div class="kpi-val num">${sum.open_count || 0}</div><div class="kpi-meta">Marked live via Hyperliquid</div></div>
-          <div class="kpi-card"><div class="kpi-label">Personal Win Rate</div><div class="kpi-val num">${esc(wr)}</div><div class="kpi-meta">${sum.wins || 0} / ${sum.closed_count || 0} closed wins</div></div>
-          <div class="kpi-card"><div class="kpi-label">Avg Closed Return</div><div class="kpi-val num">${esc(avg)}</div><div class="kpi-meta">Realized USD: ${esc(rl)}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Open Unrealized PnL</div><div class="kpi-val num">${esc(unrl)}</div><div class="kpi-meta">Enter Size $ to track USD PnL</div></div>
+          <div class="kpi-card"><div class="kpi-label">Total Net PnL</div><div class="kpi-val num ${totalCls}" data-testid="journal-total-pnl">${esc(totalStr)}</div><div class="kpi-meta">Realized ${esc(rl)} · Open ${esc(unrl)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Personal Win Rate</div><div class="kpi-val num">${esc(wr)}</div><div class="kpi-meta">${sum.wins || 0} / ${sum.closed_count || 0} wins · Avg ${esc(avg)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Realized PnL (Closed)</div><div class="kpi-val num ${rlCls}">${esc(rl)}</div><div class="kpi-meta">${sum.closed_count || 0} closed trades</div></div>
+          <div class="kpi-card"><div class="kpi-label">Open Unrealized PnL</div><div class="kpi-val num ${unrlCls}">${esc(unrl)}</div><div class="kpi-meta">${sum.open_count || 0} open · Marked live</div></div>
         `;
       }
 
@@ -5239,7 +5309,23 @@
       const body = document.getElementById('hud-journal-body');
       const pnlEl = document.getElementById('hud-journal-pnl');
       const metaEl = document.getElementById('hud-journal-meta');
+      const stripEl = document.getElementById('hud-journal-pnl-strip');
+      const totalEl = document.getElementById('hud-total-pnl');
+      const realizedEl = document.getElementById('hud-realized-pnl');
+      const openEl = document.getElementById('hud-open-pnl');
       if (!body) return;
+
+      const setMetricCell = (el, rawVal) => {
+        if (!el) return;
+        const formatted = fmtSignedUsd(rawVal);
+        if (formatted) {
+          el.textContent = formatted;
+          el.className = `hud-pnl-v num ${decimalSignClass(rawVal)}`;
+        } else {
+          el.textContent = '—';
+          el.className = 'hud-pnl-v num';
+        }
+      };
 
       const syncBtn = document.getElementById('btn-sync-paper');
       if (syncBtn) {
@@ -5247,14 +5333,19 @@
       }
 
       if (state.journalPublicHidden) {
+        if (stripEl) stripEl.style.display = 'none';
         if (pnlEl) { pnlEl.textContent = 'Private'; pnlEl.className = 'mono num'; }
         if (metaEl) metaEl.textContent = 'Hidden in public read-only mode';
         body.innerHTML = '<div style="font-size:12px;color:var(--text-muted);">Personal Trade Journal is hidden in read-only mode.</div>';
         return;
       }
+      if (stripEl) stripEl.style.display = '';
 
       const data = state.journalData;
       if (!data) {
+        setMetricCell(totalEl, null);
+        setMetricCell(realizedEl, null);
+        setMetricCell(openEl, null);
         if (pnlEl) { pnlEl.textContent = state.journalError ? 'Stale' : '—'; pnlEl.className = 'mono num'; }
         if (metaEl) metaEl.textContent = state.journalError ? `Stale: ${state.journalError}` : 'Loading...';
         body.innerHTML = `<div style="font-size:12px;color:${state.journalError ? 'var(--state-warn)' : 'var(--text-muted)'};">${state.journalError ? esc(state.journalError) : 'Loading journal...'}</div>`;
@@ -5262,11 +5353,15 @@
       }
 
       const sum = data.summary || {};
-      const unrlStr = fmtSignedUsd(sum.total_unrealized_pnl_usd);
+      const totalStr = fmtSignedUsd(sum.total_pnl_usd);
+      setMetricCell(totalEl, sum.total_pnl_usd);
+      setMetricCell(realizedEl, sum.total_realized_pnl_usd);
+      setMetricCell(openEl, sum.total_unrealized_pnl_usd);
+
       if (pnlEl) {
-        if (unrlStr) {
-          pnlEl.textContent = state.journalError ? `${unrlStr} (stale)` : unrlStr;
-          pnlEl.className = `mono num ${Number(sum.total_unrealized_pnl_usd) >= 0 ? 'pnl-pos' : 'pnl-neg'}`;
+        if (totalStr) {
+          pnlEl.textContent = state.journalError ? `Total ${totalStr} (stale)` : `Total ${totalStr}`;
+          pnlEl.className = `mono num ${decimalSignClass(sum.total_pnl_usd)}`;
         } else {
           pnlEl.textContent = state.journalError ? `${sum.open_count || 0} open (stale)` : `${sum.open_count || 0} open`;
           pnlEl.className = 'mono num';

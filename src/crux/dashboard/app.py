@@ -1952,6 +1952,11 @@ def create_dashboard_app(
             if status == "ALL"
             else [item for item in enriched_all if item["status"] == status]
         )
+        has_total_usd = has_realized_usd or has_unrealized_usd
+        total_combined_usd = (
+            (total_realized_usd if has_realized_usd else Decimal("0.00"))
+            + (total_unrealized_usd if has_unrealized_usd else Decimal("0.00"))
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
         return {
             "trades": filtered,
             "taken_setup_ids": list(dict.fromkeys(taken_setup_ids)),
@@ -1968,6 +1973,7 @@ def create_dashboard_app(
                 "total_unrealized_pnl_usd": str(total_unrealized_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
                 if has_unrealized_usd
                 else None,
+                "total_pnl_usd": str(total_combined_usd) if has_total_usd else None,
             },
         }
 

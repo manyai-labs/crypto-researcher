@@ -1163,3 +1163,48 @@ def test_auto_paper_alert_grade_priority_slots_never_starved(tmp_path: Path) -> 
 
     # Hard ceiling (max_open + alert_reserve = 4) strictly respected on re-run
     assert auto_log_paper_trades(store=store, max_open=2, alert_reserve=2, now=now) == []
+
+
+def test_journal_summary_total_combined_pnl_decimal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify /api/journal summary reports exact Decimal total_pnl_usd = realized + unrealized."""
+    from crux.storage.bitemporal import BiTemporalStore
+
+    store = BiTemporalStore(tmp_path / "crux.db")
+    # Closed trade: SHORT ETH $1000 @ $2000 -> closed @ $2400 = -20.00% (-$200.00)
+    t_closed = store.open_journal_trade(
+        asset_symbol="ETH",
+        direction="SHORT",
+        entry_price_usd=Decimal("2000.00"),
+        size_usd=Decimal("1000.00"),
+        trade_mode="paper_auto",
+    )
+    store.close_journal_trade(t_closed["trade_id"], exit_price_usd=Decimal("2400.00"))
+
+    # Open trade: LONG HYPE $1000 @ $50.00 -> live mark $52.50 = +5.00% (+$50.00)
+    store.open_journal_trade(
+        asset_symbol="HYPE",
+        direction="LONG",
+        entry_price_usd=Decimal("50.00"),
+        size_usd=Decimal("1000.00"),
+        trade_mode="paper_auto",
+    )
+
+    async def _fake_marks(*, use_cache: bool = True) -> dict[str, Decimal]:
+        _ = use_cache
+        return {"HYPE": Decimal("52.50")}
+
+    monkeypatch.setattr("crux.dashboard.app.fetch_live_hl_mark_prices", _fake_marks)
+
+    app = create_dashboard_app(
+        vault_dir=Path("crux-vault"),
+        ledger_path=tmp_path / "ledger.jsonl",
+        db_path=tmp_path / "crux.db",
+        shadow_db_path=tmp_path / "shadow.db",
+    )
+    client = TestClient(app)
+    resp = client.get("/api/journal?status=ALL&live_prices=true")
+    assert resp.status_code == 200
+    summary = resp.json()["summary"]
+    assert summary["total_realized_pnl_usd"] == "-200.00"
+    assert summary["total_unrealized_pnl_usd"] == "50.00"
+    assert summary["total_pnl_usd"] == "-150.00"
