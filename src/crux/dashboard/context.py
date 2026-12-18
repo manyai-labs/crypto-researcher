@@ -358,16 +358,27 @@ def enrich_setup_invalidation(setup: dict[str, Any]) -> dict[str, Any]:
     return enriched
 
 
-async def resolve_live_marks_for_dashboard(store: CruxStore, *, use_rest_fallback: bool = True) -> dict[str, Decimal]:
-    """Read sub-second marks persisted by `crux-worker` WS feed, falling back to cached REST when running standalone."""
+async def resolve_live_marks_for_dashboard(
+    store: CruxStore,
+    *,
+    use_rest_fallback: bool = True,
+    required_symbols: set[str] | None = None,
+) -> dict[str, Decimal]:
+    """Read sub-second marks persisted by `crux-worker` WS feed, merging REST fallback for any missing open symbols (#10)."""
     ws_marks = store.get_live_mark_prices(max_age_sec=90)
-    if ws_marks:
+    missing_required = bool(required_symbols and any(sym not in ws_marks for sym in required_symbols))
+    if ws_marks and not missing_required:
         return ws_marks
     if not use_rest_fallback:
-        return {}
+        return ws_marks
     from . import app as _dash_app
 
-    return await _dash_app.fetch_live_hl_mark_prices(use_cache=True)
+    rest_marks = await _dash_app.fetch_live_hl_mark_prices(use_cache=True)
+    if not ws_marks:
+        return rest_marks
+    merged = dict(rest_marks)
+    merged.update(ws_marks)
+    return merged
 
 
 async def build_journal_payload(
@@ -380,11 +391,13 @@ async def build_journal_payload(
     """Compute 100% Decimal Trade Journal trades + combined summary (shared by REST `/api/journal` and `/ws/live`)."""
     all_trades = store.list_journal_trades(status=None, limit=0)
     mark_map: dict[str, Decimal] = {}
-    has_open = any(t["status"] == "OPEN" for t in all_trades)
+    open_syms = {str(t["asset_symbol"]).upper() for t in all_trades if t["status"] == "OPEN"}
     if mark_overrides is not None:
         mark_map = mark_overrides
-    elif live_prices and has_open:
-        mark_map = await resolve_live_marks_for_dashboard(store, use_rest_fallback=True)
+    elif live_prices and open_syms:
+        mark_map = await resolve_live_marks_for_dashboard(
+            store, use_rest_fallback=True, required_symbols=open_syms
+        )
 
     enriched_all: list[dict[str, Any]] = []
     open_count = 0
@@ -490,12 +503,12 @@ class AddProtocolRequest(BaseModel):
     tier: str = Field(default="custom", min_length=2, max_length=40)
     chain_id: str = Field(..., min_length=3, max_length=40)
     token_address: str = Field(..., min_length=4, max_length=128)
-    defillama_slug: str | None = None
-    github_repo: str | None = None
-    snapshot_space: str | None = None
-    cex_symbol: str | None = None
+    defillama_slug: str | None = Field(default=None, pattern=r"^[a-z0-9-]+$")
+    github_repo: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    snapshot_space: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]+$")
+    cex_symbol: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
     tradoor_market: str | None = None
-    hyperliquid_coin: str | None = None
+    hyperliquid_coin: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,24}$")
     expected_decimals: int | None = Field(default=None, ge=0, le=36)
     run_audit: bool = False
 
@@ -592,6 +605,7 @@ class WatchdogLoopController:
         self._task: asyncio.Task[None] | None = None
         self._cycle_feed: deque[dict[str, Any]] = deque(maxlen=25)
         self.scan_lock: asyncio.Lock = asyncio.Lock()
+        self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
 
     def _store(self) -> CruxStore:
         return get_store(self.db_path, database_url=self.database_url)
@@ -689,6 +703,7 @@ class WatchdogLoopController:
                             ledger_path=self.ledger_path,
                             db_path=self.db_path,
                             shadow_db_path=self.shadow_db_path,
+                            database_url=self.database_url,
                             send_telegram=self.notify,
                             commit_resolutions=True,
                         )
@@ -713,6 +728,7 @@ class WatchdogLoopController:
                                 vault_dir=self.vault_dir,
                                 ledger_path=self.ledger_path,
                                 db_path=self.db_path,
+                                database_url=self.database_url,
                                 use_llm_bear=True,
                                 notify=self.notify,
                                 dry_run_notify=not self.notify,
@@ -755,6 +771,16 @@ class WatchdogLoopController:
         except asyncio.CancelledError:
             return
 
+    async def _stop_unlocked(self) -> None:
+        self.running = False
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+
     async def start(
         self,
         *,
@@ -764,26 +790,21 @@ class WatchdogLoopController:
         selected_slug: str | None = None,
         notify: bool = True,
     ) -> None:
-        self.interval_sec = interval_sec
-        self.slugs = slugs
-        self.scope = scope
-        self.selected_slug = selected_slug
-        self.notify = notify
-        if self.running and self._task and not self._task.done():
-            await self.stop()
-        self.running = True
-        self.last_error = None
-        self._task = asyncio.create_task(self._loop())
+        async with self._lifecycle_lock:
+            self.interval_sec = interval_sec
+            self.slugs = slugs
+            self.scope = scope
+            self.selected_slug = selected_slug
+            self.notify = notify
+            if self.running and self._task and not self._task.done():
+                await self._stop_unlocked()
+            self.running = True
+            self.last_error = None
+            self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> None:
-        self.running = False
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        self._task = None
+        async with self._lifecycle_lock:
+            await self._stop_unlocked()
 
     def snapshot(self, store: CruxStore, *, limit: int = 20) -> dict[str, Any]:
         db_items = store.list_recent_activity(limit=limit)
@@ -818,7 +839,9 @@ class DashboardContext:
     showcase_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     showcase_build_lock: threading.Lock = field(default_factory=threading.Lock)
     showcase_cache: dict[str, Any] = field(default_factory=lambda: {"key": None, "expires_at": 0.0, "payload": None})
+    vault_overview_lock: threading.Lock = field(default_factory=threading.Lock)
     vault_overview_cache: dict[str, Any] = field(default_factory=lambda: {"expires_at": 0.0, "stats": None})
+    contagion_lock: threading.Lock = field(default_factory=threading.Lock)
     contagion_cache: dict[str, Any] = field(
         default_factory=lambda: {"expires_at": 0.0, "edges": None, "chokepoints": None}
     )
@@ -863,8 +886,10 @@ class DashboardContext:
                 hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
                 if hb_dt.tzinfo is None:
                     hb_dt = hb_dt.replace(tzinfo=timezone.utc)
-                heartbeat_age_sec = round(max(0.0, (datetime.now(timezone.utc) - hb_dt).total_seconds()), 1)
-                worker_alive = heartbeat_age_sec <= 90.0
+                raw_age = (datetime.now(timezone.utc) - hb_dt).total_seconds()
+                heartbeat_age_sec = round(raw_age, 1)
+                # Reject stale (>90s) AND far-future (>30s clock skew) heartbeats (#8)
+                worker_alive = -30.0 <= raw_age <= 90.0
             except ValueError:
                 heartbeat_age_sec = None
         return {

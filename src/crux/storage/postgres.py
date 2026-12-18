@@ -28,7 +28,9 @@ from .bitemporal import WatchdogTelemetry, compute_trade_pnl_decimal
 
 _PG_POOL_LOCK = threading.Lock()
 _PG_POOLS: dict[str, ConnectionPool[psycopg.Connection[DictRow]]] = {}
-_PG_SCHEMA_INIT_DONE: set[str] = set()
+_PG_SCHEMA_INIT_DONE: dict[str, bool] = {}
+_PG_DDL_ADVISORY_LOCK_KEY = 7102938411
+_PG_PRUNE_ADVISORY_LOCK_KEY = 7102938412
 
 POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
     """
@@ -59,6 +61,7 @@ POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_claims_active ON bitemporal_claims(protocol_slug, claim_key, valid_to_utc)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_claims_active_key ON bitemporal_claims(protocol_slug, claim_key) WHERE valid_to_utc IS NULL",
     """
     CREATE TABLE IF NOT EXISTS event_log (
         event_id TEXT PRIMARY KEY,
@@ -93,10 +96,10 @@ POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
         day_utc TEXT PRIMARY KEY,
         prompt_tokens INTEGER NOT NULL DEFAULT 0,
         completion_tokens INTEGER NOT NULL DEFAULT 0,
-        estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        reserved_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        estimated_cost_usd NUMERIC(18, 6) NOT NULL DEFAULT 0.000000,
+        reserved_cost_usd NUMERIC(18, 6) NOT NULL DEFAULT 0.000000,
         calls_count INTEGER NOT NULL DEFAULT 0,
-        hard_cap_usd DOUBLE PRECISION NOT NULL DEFAULT 10.0
+        hard_cap_usd NUMERIC(18, 6) NOT NULL DEFAULT 10.000000
     )
     """,
     """
@@ -199,6 +202,8 @@ POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_journal_status_opened ON trade_journal(status, opened_at_utc DESC)",
     "CREATE INDEX IF NOT EXISTS idx_journal_setup ON trade_journal(setup_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_journal_paper_setup_id ON trade_journal(setup_id) WHERE setup_id IS NOT NULL AND trade_mode = 'paper_auto'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_journal_open_paper_sym_dir ON trade_journal(UPPER(asset_symbol), direction) WHERE status = 'OPEN' AND trade_mode = 'paper_auto'",
     """
     CREATE TABLE IF NOT EXISTS whale_position_snapshots (
         snapshot_ts_utc TIMESTAMPTZ NOT NULL,
@@ -306,6 +311,12 @@ def close_all_postgres_pools() -> None:
                 pass
         _PG_POOLS.clear()
         _PG_SCHEMA_INIT_DONE.clear()
+    try:
+        from .factory import clear_postgres_store_cache
+
+        clear_postgres_store_cache()
+    except Exception:
+        pass
 
 
 class PostgresStore:
@@ -318,9 +329,11 @@ class PostgresStore:
         self._pool = _get_or_create_pool(self.database_url, min_size=min_size, max_size=max_size)
         self.timescaledb_enabled: bool = False
         with _PG_POOL_LOCK:
-            if self.database_url not in _PG_SCHEMA_INIT_DONE:
+            if self.database_url in _PG_SCHEMA_INIT_DONE:
+                self.timescaledb_enabled = _PG_SCHEMA_INIT_DONE[self.database_url]
+            else:
                 self._init_schema()
-                _PG_SCHEMA_INIT_DONE.add(self.database_url)
+                _PG_SCHEMA_INIT_DONE[self.database_url] = self.timescaledb_enabled
 
     @property
     def backend_name(self) -> str:
@@ -328,11 +341,14 @@ class PostgresStore:
 
     def _init_schema(self) -> None:
         with self._pool.connection() as conn:
+            # Cross-process advisory lock prevents concurrent CREATE TABLE IF NOT EXISTS catalog races (#39)
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (_PG_DDL_ADVISORY_LOCK_KEY,))
             for stmt in POSTGRES_DDL_STATEMENTS:
                 conn.execute(stmt)
             conn.commit()
-            # Enable TimescaleDB hypertables gracefully if extension is available
+            # Enable TimescaleDB hypertables gracefully under advisory lock if extension is available
             try:
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (_PG_DDL_ADVISORY_LOCK_KEY,))
                 conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE")
                 conn.execute(
                     "SELECT create_hypertable('whale_position_snapshots', 'snapshot_ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
@@ -414,36 +430,54 @@ class PostgresStore:
         return [self._row_to_claim(r) for r in rows]
 
     def record_claim(self, claim: BiTemporalClaim) -> BiTemporalClaim | None:
-        prior = self.get_active_claim(claim.protocol_slug, claim.claim_key)
         with self._pool.connection() as conn:
-            if prior is not None:
-                if prior.claim_value == claim.claim_value:
-                    return prior
+            try:
+                # Serialize concurrent claim updates per (protocol_slug, claim_key) & coordinate with pruning (#31,#36,#29)
+                conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", (_PG_PRUNE_ADVISORY_LOCK_KEY,))
                 conn.execute(
-                    "UPDATE bitemporal_claims SET valid_to_utc = %s, superseded_by = %s WHERE claim_id = %s",
-                    (claim.valid_from_utc.isoformat(), claim.claim_id, prior.claim_id),
+                    "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                    (claim.protocol_slug, claim.claim_key),
                 )
-            conn.execute(
-                """
-                INSERT INTO bitemporal_claims
-                (claim_id, protocol_slug, claim_key, claim_value, receipt_ids_json, valid_from_utc, valid_to_utc, ingested_at_utc, superseded_by)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT(claim_id) DO NOTHING
-                """,
-                (
-                    claim.claim_id,
-                    claim.protocol_slug,
-                    claim.claim_key,
-                    claim.claim_value,
-                    json.dumps(claim.receipt_ids),
-                    claim.valid_from_utc.isoformat(),
-                    claim.valid_to_utc.isoformat() if claim.valid_to_utc else None,
-                    claim.ingested_at_utc.isoformat(),
-                    claim.superseded_by,
-                ),
-            )
-            conn.commit()
-        return prior
+                prior_row = conn.execute(
+                    """
+                    SELECT * FROM bitemporal_claims
+                    WHERE protocol_slug = %s AND claim_key = %s AND valid_to_utc IS NULL
+                    ORDER BY ingested_at_utc DESC LIMIT 1
+                    """,
+                    (claim.protocol_slug, claim.claim_key),
+                ).fetchone()
+                prior = self._row_to_claim(prior_row) if prior_row is not None else None
+                if prior is not None:
+                    if prior.claim_value == claim.claim_value:
+                        conn.rollback()
+                        return prior
+                    conn.execute(
+                        "UPDATE bitemporal_claims SET valid_to_utc = %s, superseded_by = %s WHERE claim_id = %s",
+                        (claim.valid_from_utc.isoformat(), claim.claim_id, prior.claim_id),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO bitemporal_claims
+                    (claim_id, protocol_slug, claim_key, claim_value, receipt_ids_json, valid_from_utc, valid_to_utc, ingested_at_utc, superseded_by)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        claim.claim_id,
+                        claim.protocol_slug,
+                        claim.claim_key,
+                        claim.claim_value,
+                        json.dumps(claim.receipt_ids),
+                        claim.valid_from_utc.isoformat(),
+                        claim.valid_to_utc.isoformat() if claim.valid_to_utc else None,
+                        claim.ingested_at_utc.isoformat(),
+                        claim.superseded_by,
+                    ),
+                )
+                conn.commit()
+                return prior
+            except Exception:
+                conn.rollback()
+                raise
 
     def log_event(
         self,
@@ -610,6 +644,7 @@ class PostgresStore:
 
     def get_daily_budget(self, *, day_utc: str | None = None, default_cap_usd: float = 10.0) -> dict[str, object]:
         day = day_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cap_default = Decimal(str(default_cap_usd)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
         with self._pool.connection() as conn:
             row = conn.execute("SELECT * FROM budget_ledger WHERE day_utc = %s", (day,)).fetchone()
         if row is None:
@@ -620,23 +655,24 @@ class PostgresStore:
                 "estimated_cost_usd": 0.0,
                 "reserved_cost_usd": 0.0,
                 "calls_count": 0,
-                "hard_cap_usd": round(float(default_cap_usd), 4),
-                "remaining_usd": round(float(default_cap_usd), 4),
+                "hard_cap_usd": float(cap_default),
+                "remaining_usd": float(cap_default),
                 "exceeded": False,
             }
-        spent = float(row["estimated_cost_usd"])
-        reserved = float(row.get("reserved_cost_usd", 0.0))
-        cap = float(row["hard_cap_usd"])
-        effective = spent + max(0.0, reserved)
+        spent = Decimal(str(row["estimated_cost_usd"]))
+        reserved = max(Decimal("0"), Decimal(str(row.get("reserved_cost_usd", "0"))))
+        cap = Decimal(str(row["hard_cap_usd"]))
+        effective = spent + reserved
+        remaining = max(Decimal("0"), cap - effective)
         return {
             "day_utc": row["day_utc"],
             "prompt_tokens": int(row["prompt_tokens"]),
             "completion_tokens": int(row["completion_tokens"]),
-            "estimated_cost_usd": round(spent, 6),
-            "reserved_cost_usd": round(max(0.0, reserved), 6),
+            "estimated_cost_usd": float(spent.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)),
+            "reserved_cost_usd": float(reserved.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)),
             "calls_count": int(row["calls_count"]),
-            "hard_cap_usd": round(cap, 4),
-            "remaining_usd": round(max(0.0, cap - effective), 6),
+            "hard_cap_usd": float(cap.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)),
+            "remaining_usd": float(remaining.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)),
             "exceeded": effective >= cap,
         }
 
@@ -648,14 +684,14 @@ class PostgresStore:
         day_utc: str | None = None,
     ) -> tuple[str, float]:
         day = day_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        req_cost = max(0.0, float(projected_cost_usd))
-        cap_in = float(hard_cap_usd)
+        req_cost = max(Decimal("0"), Decimal(str(projected_cost_usd)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN))
+        cap_in = Decimal(str(hard_cap_usd)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
         with self._pool.connection() as conn:
             try:
                 conn.execute(
                     """
                     INSERT INTO budget_ledger (day_utc, prompt_tokens, completion_tokens, estimated_cost_usd, reserved_cost_usd, calls_count, hard_cap_usd)
-                    VALUES (%s, 0, 0, 0.0, 0.0, 0, %s)
+                    VALUES (%s, 0, 0, 0, 0, 0, %s)
                     ON CONFLICT(day_utc) DO NOTHING
                     """,
                     (day, cap_in),
@@ -665,10 +701,10 @@ class PostgresStore:
                     (day,),
                 ).fetchone()
                 assert row is not None
-                spent = float(row["estimated_cost_usd"])
-                reserved = max(0.0, float(row["reserved_cost_usd"]))
-                effective_cap = min(float(row["hard_cap_usd"]), cap_in)
-                if effective_cap <= 0.0 or spent + reserved >= effective_cap or (spent + reserved + req_cost) > effective_cap:
+                spent = Decimal(str(row["estimated_cost_usd"]))
+                reserved = max(Decimal("0"), Decimal(str(row["reserved_cost_usd"])))
+                effective_cap = min(Decimal(str(row["hard_cap_usd"])), cap_in)
+                if effective_cap <= Decimal("0") or spent + reserved >= effective_cap or (spent + reserved + req_cost) > effective_cap:
                     conn.rollback()
                     raise PermissionError(
                         f"Daily LLM budget cap reached (${spent + reserved:.4f} committed/in-flight + ${req_cost:.4f} > ${effective_cap:.2f} UTC)"
@@ -683,7 +719,7 @@ class PostgresStore:
                     (req_cost, cap_in, day),
                 )
                 conn.commit()
-                return day, req_cost
+                return day, float(req_cost)
             except Exception:
                 conn.rollback()
                 raise
@@ -699,11 +735,14 @@ class PostgresStore:
         hard_cap_usd: float = 10.0,
         count_call: bool = True,
     ) -> dict[str, object]:
+        res_d = max(Decimal("0"), Decimal(str(reserved_cost_usd)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN))
+        act_d = max(Decimal("0"), Decimal(str(actual_cost_usd)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN))
+        cap_d = Decimal(str(hard_cap_usd)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
         with self._pool.connection() as conn:
             conn.execute(
                 """
                 UPDATE budget_ledger
-                SET reserved_cost_usd = GREATEST(0.0, reserved_cost_usd - %s),
+                SET reserved_cost_usd = GREATEST(0, reserved_cost_usd - %s),
                     prompt_tokens = prompt_tokens + %s,
                     completion_tokens = completion_tokens + %s,
                     estimated_cost_usd = estimated_cost_usd + %s,
@@ -711,15 +750,7 @@ class PostgresStore:
                     hard_cap_usd = LEAST(hard_cap_usd, %s)
                 WHERE day_utc = %s
                 """,
-                (
-                    max(0.0, float(reserved_cost_usd)),
-                    int(prompt_tokens),
-                    int(completion_tokens),
-                    max(0.0, float(actual_cost_usd)),
-                    1 if count_call else 0,
-                    float(hard_cap_usd),
-                    day_utc,
-                ),
+                (res_d, int(prompt_tokens), int(completion_tokens), act_d, 1 if count_call else 0, cap_d, day_utc),
             )
             conn.commit()
         return self.get_daily_budget(day_utc=day_utc, default_cap_usd=hard_cap_usd)
@@ -734,6 +765,8 @@ class PostgresStore:
         day_utc: str | None = None,
     ) -> dict[str, object]:
         day = day_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cost_d = max(Decimal("0"), Decimal(str(estimated_cost_usd)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN))
+        cap_d = Decimal(str(hard_cap_usd)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
         with self._pool.connection() as conn:
             conn.execute(
                 """
@@ -746,7 +779,7 @@ class PostgresStore:
                     calls_count = budget_ledger.calls_count + 1,
                     hard_cap_usd = LEAST(budget_ledger.hard_cap_usd, EXCLUDED.hard_cap_usd)
                 """,
-                (day, int(prompt_tokens), int(completion_tokens), float(estimated_cost_usd), float(hard_cap_usd)),
+                (day, int(prompt_tokens), int(completion_tokens), cost_d, cap_d),
             )
             conn.commit()
         return self.get_daily_budget(day_utc=day, default_cap_usd=hard_cap_usd)
@@ -839,6 +872,7 @@ class PostgresStore:
 
     def upsert_opportunity_setup(self, setup: OpportunitySetup) -> None:
         with self._pool.connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", (_PG_PRUNE_ADVISORY_LOCK_KEY,))
             conn.execute(
                 """
                 INSERT INTO opportunity_setups (
@@ -1597,6 +1631,7 @@ class PostgresStore:
                         primary_engine, score, btc_regime, reference_price_usd, features_json
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT(snapshot_id) DO UPDATE SET
+                        captured_at_utc = EXCLUDED.captured_at_utc,
                         score = EXCLUDED.score,
                         btc_regime = EXCLUDED.btc_regime,
                         reference_price_usd = EXCLUDED.reference_price_usd,
@@ -1748,9 +1783,12 @@ class PostgresStore:
     ) -> int:
         if not marks:
             return 0
-        now_dt = updated_at_utc or datetime.now(timezone.utc)
-        ts_iso = now_dt.isoformat()
-        valid_rows = [(sym.strip().upper(), str(px), source, ts_iso) for sym, px in marks.items() if px > Decimal("0")]
+        now_dt = (updated_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ts_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        valid_rows: list[tuple[str, str, str, str]] = []
+        for sym, px in marks.items():
+            if isinstance(px, Decimal) and px.is_finite() and px > Decimal("0"):
+                valid_rows.append((sym.strip().upper(), str(px), source, ts_iso))
         if not valid_rows:
             return 0
         with self._pool.connection() as conn:
@@ -1763,6 +1801,7 @@ class PostgresStore:
                         price_usd = EXCLUDED.price_usd,
                         source = EXCLUDED.source,
                         updated_at_utc = EXCLUDED.updated_at_utc
+                    WHERE EXCLUDED.updated_at_utc >= live_mark_prices.updated_at_utc
                     """,
                     valid_rows,
                 )
@@ -1784,8 +1823,8 @@ class PostgresStore:
         max_age_sec: int = 120,
         now: datetime | None = None,
     ) -> dict[str, Decimal]:
-        ref = now or datetime.now(timezone.utc)
-        cutoff = (ref - timedelta(seconds=max(1, max_age_sec))).isoformat()
+        ref_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = (ref_utc - timedelta(seconds=max(1, max_age_sec))).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         with self._pool.connection() as conn:
             rows = conn.execute(
                 "SELECT symbol, price_usd FROM live_mark_prices WHERE updated_at_utc >= %s",
@@ -1795,7 +1834,7 @@ class PostgresStore:
         for r in rows:
             try:
                 px = Decimal(str(r["price_usd"]))
-                if px > Decimal("0"):
+                if px.is_finite() and px > Decimal("0"):
                     out[str(r["symbol"]).upper()] = px
             except InvalidOperation:
                 continue
@@ -1808,13 +1847,15 @@ class PostgresStore:
         whale_retention_days: int = 90,
         now: datetime | None = None,
     ) -> dict[str, int]:
-        ref_now = now or datetime.now(timezone.utc)
+        ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         cutoff_iso = (ref_now - timedelta(days=max(1, retention_days))).isoformat()
         whale_cutoff_dt = ref_now - timedelta(days=max(7, whale_retention_days))
         ticks_cutoff_dt = ref_now - timedelta(days=7)
 
         with self._pool.connection() as conn:
             try:
+                # Exclusive advisory lock coordinates with record_claim & upsert_opportunity_setup shared locks (#29)
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (_PG_PRUNE_ADVISORY_LOCK_KEY,))
                 referenced_rids: set[str] = set()
                 for r in conn.execute("SELECT receipt_ids_json FROM opportunity_setups WHERE status = 'OPEN'").fetchall():
                     try:

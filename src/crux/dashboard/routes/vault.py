@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from decimal import Decimal
@@ -39,15 +40,19 @@ from ..analytics import (
 from ..auth import is_auth_enabled
 from ..context import AddProtocolRequest, DashboardContext, _dossier_eval_timestamp
 
+logger = logging.getLogger(__name__)
+
 
 def build_vault_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter(tags=["vault-and-forensics"])
 
     @router.get("/api/overview")
-    async def api_overview() -> dict[str, Any]:
+    def api_overview() -> dict[str, Any]:
         now_mono = time.monotonic()
-        cached_stats = ctx.vault_overview_cache.get("stats")
-        if cached_stats is not None and now_mono < float(ctx.vault_overview_cache["expires_at"]):
+        with ctx.vault_overview_lock:
+            cached_stats = ctx.vault_overview_cache.get("stats")
+            cache_valid = cached_stats is not None and now_mono < float(ctx.vault_overview_cache["expires_at"])
+        if cache_valid and cached_stats is not None:
             protocols_total, dossiers_passed, total_receipts, verified_receipts, court_verdicts = cached_stats
         else:
             reg = load_registry(ctx.vault_dir)
@@ -68,14 +73,15 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
                 if (ctx.vault_dir / "protocols" / slug / "court_verdict.md").exists():
                     court_verdicts += 1
             protocols_total = len(reg)
-            ctx.vault_overview_cache["stats"] = (
-                protocols_total,
-                dossiers_passed,
-                total_receipts,
-                verified_receipts,
-                court_verdicts,
-            )
-            ctx.vault_overview_cache["expires_at"] = now_mono + 30.0
+            with ctx.vault_overview_lock:
+                ctx.vault_overview_cache["stats"] = (
+                    protocols_total,
+                    dossiers_passed,
+                    total_receipts,
+                    verified_receipts,
+                    court_verdicts,
+                )
+                ctx.vault_overview_cache["expires_at"] = now_mono + 30.0
 
         ledger = HashChainLedger(ctx.ledger_path)
         ledger_intact = True
@@ -151,7 +157,7 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
         }
 
     @router.get("/api/protocols")
-    async def api_protocols() -> list[dict[str, Any]]:
+    def api_protocols() -> list[dict[str, Any]]:
         reg = load_registry(ctx.vault_dir)
         store = ctx.get_store()
         portfolio_map = {item["protocol_slug"]: item["status"] for item in store.list_portfolio()}
@@ -194,7 +200,7 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
         return items
 
     @router.get("/api/protocols/{slug}")
-    async def api_protocol_detail(slug: str, monthly_unlock_usd: str = Query("5000000")) -> dict[str, Any]:
+    def api_protocol_detail(slug: str, monthly_unlock_usd: str = Query("5000000")) -> dict[str, Any]:
         reg = load_registry(ctx.vault_dir)
         if slug not in reg:
             raise HTTPException(status_code=404, detail=f"Unknown protocol: {slug}")
@@ -280,11 +286,11 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
         }
 
     @router.get("/api/radar")
-    async def api_radar() -> dict[str, Any]:
+    def api_radar() -> dict[str, Any]:
         return build_market_radar(ctx.vault_dir)
 
     @router.get("/api/compare")
-    async def api_compare(slugs: str = Query("aave,compound,morpho")) -> dict[str, Any]:
+    def api_compare(slugs: str = Query("aave,compound,morpho")) -> dict[str, Any]:
         slug_list = [s.strip().lower() for s in slugs.split(",") if s.strip()]
         try:
             return build_comparison_matrix(slug_list, ctx.vault_dir)
@@ -292,37 +298,38 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/contagion")
-    async def api_contagion(origin: str = Query("oracle:chainlink")) -> dict[str, Any]:
+    def api_contagion(origin: str = Query("oracle:chainlink")) -> dict[str, Any]:
         now_mono = time.monotonic()
-        if ctx.contagion_cache["edges"] is None or now_mono >= float(ctx.contagion_cache["expires_at"]):
-            g_build = ContagionGraph()
-            try:
-                g_build.ingest_vault_shared_admins(ctx.vault_dir)
-                g_build.ingest_registry_dependencies(ctx.vault_dir)
-                ctx.contagion_cache["chokepoints"] = g_build.top_systemic_chokepoints(limit=10)
-                ctx.contagion_cache["edges"] = [
-                    {"source": r[0], "target": r[1], "type": r[2], "weight": float(r[3]), "note": r[4]}
-                    for r in g_build.conn.execute(
-                        "SELECT source_node, target_protocol, dependency_type, exposure_weight, evidence_note FROM contagion_edges"
-                    ).fetchall()
-                ]
-                ctx.contagion_cache["expires_at"] = now_mono + 30.0
-            finally:
-                g_build.conn.close()
+        with ctx.contagion_lock:
+            if ctx.contagion_cache["edges"] is None or now_mono >= float(ctx.contagion_cache["expires_at"]):
+                g_build = ContagionGraph()
+                try:
+                    g_build.ingest_vault_shared_admins(ctx.vault_dir)
+                    g_build.ingest_registry_dependencies(ctx.vault_dir)
+                    ctx.contagion_cache["chokepoints"] = g_build.top_systemic_chokepoints(limit=10)
+                    ctx.contagion_cache["edges"] = [
+                        {"source": r[0], "target": r[1], "type": r[2], "weight": float(r[3]), "note": r[4]}
+                        for r in g_build.conn.execute(
+                            "SELECT source_node, target_protocol, dependency_type, exposure_weight, evidence_note FROM contagion_edges"
+                        ).fetchall()
+                    ]
+                    ctx.contagion_cache["expires_at"] = now_mono + 30.0
+                finally:
+                    g_build.conn.close()
+            chokepoints = list(ctx.contagion_cache["chokepoints"] or [])
+            all_edges = list(ctx.contagion_cache["edges"] or [])
 
         g = ContagionGraph(seed_defaults=False)
         try:
             g.add_edges(
                 [
                     ContagionEdge(e["source"], e["target"], e["type"], float(e["weight"]), e["note"])
-                    for e in ctx.contagion_cache["edges"]
+                    for e in all_edges
                 ]
             )
             hits, elapsed_ms = g.query_blast_radius(origin)
         finally:
             g.conn.close()
-        chokepoints = ctx.contagion_cache["chokepoints"]
-        all_edges = ctx.contagion_cache["edges"]
         return {
             "origin": origin,
             "elapsed_ms": elapsed_ms,
@@ -392,14 +399,18 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
         discs: list[DiscrepancyRecord] = []
         disc_file = proto_dir / "discrepancies.jsonl"
         if disc_file.exists():
-            for line in disc_file.read_text(encoding="utf-8").splitlines():
+            for line_no, line in enumerate(disc_file.read_text(encoding="utf-8").splitlines(), start=1):
                 if line.strip():
                     try:
                         d_obj = DiscrepancyRecord.model_validate_json(line)
                         if not d_obj.receipt_ids or any(rid in selected_ids for rid in d_obj.receipt_ids):
                             discs.append(d_obj)
-                    except Exception:
-                        continue
+                    except Exception as exc:
+                        logger.error("Corrupted discrepancy record in %s line %d: %s", disc_file, line_no, exc)
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Fail-closed: corrupted discrepancy record in {disc_file.name} line {line_no}",
+                        ) from exc
         narratives: list[QuarantinedNarrative] = []
         narr_file = proto_dir / "narratives.json"
         if narr_file.exists():
@@ -408,8 +419,12 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
                     QuarantinedNarrative.model_validate(item)
                     for item in json.loads(narr_file.read_text(encoding="utf-8"))
                 ]
-            except Exception:
-                narratives = []
+            except Exception as exc:
+                logger.error("Corrupted narratives bundle in %s: %s", narr_file, exc)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Fail-closed: corrupted narratives file {narr_file.name}",
+                ) from exc
 
         masked = mask_user_query(protocol_slug=slug, canonical_asset=entry.to_canonical_asset())
         res = await run_crux_court(
@@ -420,9 +435,11 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
             narratives=narratives,
         )
         ledger_committed = False
+        shadow_recorded = False
         if res.passed_gate_d2:
             (proto_dir / "court_verdict.md").write_text(res.full_report_markdown, encoding="utf-8")
-            ctx.vault_overview_cache["expires_at"] = 0.0
+            with ctx.vault_overview_lock:
+                ctx.vault_overview_cache["expires_at"] = 0.0
             if res.forecast_contract is not None:
                 cdir = proto_dir / "contracts"
                 cdir.mkdir(parents=True, exist_ok=True)
@@ -443,8 +460,9 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
                             p_champion=pred.p_model,
                             p_baseline=pred.p_baseline,
                         )
+                    shadow_recorded = True
                 except Exception:
-                    pass
+                    logger.exception("Shadow Ratchet recording failed for contract %s", res.forecast_contract.contract_id)
         return {
             "status": "ok",
             "blue_d1": res.blue.passed_gate_d1,
@@ -452,6 +470,7 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
             "judge_model": res.judge_model,
             "judge_d2": res.passed_gate_d2,
             "ledger_committed": ledger_committed,
+            "shadow_recorded": shadow_recorded,
             "elapsed_sec": res.elapsed_sec,
             "estimated_cost_usd": res.estimated_cost_usd,
             "quant_calc_id": res.quant_calc_receipt.calc_receipt_id if res.quant_calc_receipt else None,

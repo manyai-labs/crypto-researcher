@@ -29,7 +29,7 @@ def build_opportunities_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter(tags=["opportunities"])
 
     @router.get("/api/opportunities")
-    async def api_opportunities(
+    def api_opportunities(
         min_score: float = Query(0.0, ge=0.0, le=100.0),
         engine: str | None = Query(None),
         horizon: str | None = Query(None),
@@ -46,7 +46,20 @@ def build_opportunities_router(ctx: DashboardContext) -> APIRouter:
             limit=0,
         )
         returned_raw = all_matching[:limit]
-        top_70_raw = [s for s in all_matching if Decimal(str(s["score"])) >= Decimal("70")][:5]
+        top_70_raw: list[dict[str, Any]] = []
+        actionable_count = 0
+        alert_grade_count = 0
+        locked_count = 0
+        for s in all_matching:
+            sc = Decimal(str(s["score"]))
+            if sc >= Decimal("70"):
+                actionable_count += 1
+                if len(top_70_raw) < 5:
+                    top_70_raw.append(s)
+            if sc >= Decimal("80"):
+                alert_grade_count += 1
+            if s.get("locked_in_ledger"):
+                locked_count += 1
         top_raw = top_70_raw if top_70_raw else returned_raw[:5]
 
         enriched_by_id: dict[str, dict[str, Any]] = {}
@@ -69,9 +82,9 @@ def build_opportunities_router(ctx: DashboardContext) -> APIRouter:
             "daily_alerts_cap": MAX_DAILY_OPPORTUNITY_ALERTS,
             "total_setups": len(all_matching),
             "returned_setups": len(returned),
-            "actionable_count": sum(1 for s in all_matching if Decimal(str(s["score"])) >= Decimal("70")),
-            "alert_grade_count": sum(1 for s in all_matching if Decimal(str(s["score"])) >= Decimal("80")),
-            "locked_count": sum(1 for s in all_matching if s.get("locked_in_ledger")),
+            "actionable_count": actionable_count,
+            "alert_grade_count": alert_grade_count,
+            "locked_count": locked_count,
             "top_setups": top_setups,
             "setups": returned,
         }
@@ -87,6 +100,7 @@ def build_opportunities_router(ctx: DashboardContext) -> APIRouter:
                 vault_dir=ctx.vault_dir,
                 ledger_path=ctx.ledger_path,
                 db_path=ctx.db_path,
+                database_url=ctx.database_url,
                 use_llm_bear=use_llm,
                 notify=notify,
                 dry_run_notify=not notify,
@@ -105,7 +119,7 @@ def build_opportunities_router(ctx: DashboardContext) -> APIRouter:
         }
 
     @router.get("/api/engine-performance")
-    async def api_engine_performance() -> dict[str, Any]:
+    def api_engine_performance() -> dict[str, Any]:
         ledger = HashChainLedger(ctx.ledger_path)
         store = ctx.get_store()
         intact = True

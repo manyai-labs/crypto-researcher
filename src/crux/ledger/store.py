@@ -254,6 +254,61 @@ class HashChainLedger:
         payload["contract_commit_sha256"] = contract.compute_commit_sha256()
         return self._append("FORECAST_COMMIT", payload)
 
+    def _append_if_absent(
+        self,
+        record_type: str,
+        payload: dict[str, Any],
+        *,
+        duplicate_predicate: Any | None = None,
+    ) -> dict[str, Any]:
+        """Atomically append under cross-process lock, returning existing matching record if already committed."""
+        resolved = self.path.resolve()
+        payload_copy = copy.deepcopy(payload)
+        with _cross_process_ledger_lock(self.path):
+            entries = self._load_verified_entries_internal(force_full=False)
+            if duplicate_predicate is not None:
+                for existing in entries:
+                    if existing.get("record_type") == record_type and duplicate_predicate(existing.get("payload") or {}):
+                        return copy.deepcopy(existing)
+            prev_hash = entries[-1]["entry_hash"] if entries else GENESIS_HASH
+            committed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            entry_hash = self._compute_entry_hash(prev_hash, record_type, committed_at, payload_copy)
+            record = {
+                "seq": len(entries) + 1,
+                "prev_hash": prev_hash,
+                "record_type": record_type,
+                "committed_at_utc": committed_at,
+                "payload": payload_copy,
+                "entry_hash": entry_hash,
+            }
+            line_bytes = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+            with self.path.open("ab") as fh:
+                pre_size = os.fstat(fh.fileno()).st_size
+                fh.write(line_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+                st = os.fstat(fh.fileno())
+            if st.st_size == pre_size + len(line_bytes):
+                entries.append(record)
+                _LEDGER_CACHE[resolved] = {
+                    "ino": st.st_ino,
+                    "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns,
+                    "file_sha256": _compute_file_sha256(self.path),
+                    "tail_hash": entry_hash,
+                    "entries": entries,
+                }
+            else:
+                _LEDGER_CACHE.pop(resolved, None)
+                self._load_verified_entries_internal(force_full=True)
+            try:
+                self._sync_mirror()
+            except ValueError:
+                raise
+            except Exception as exc:
+                warnings.warn(f"Ledger mirror sync failed ({self.mirror_dir}): {type(exc).__name__}: {exc}", stacklevel=2)
+            return copy.deepcopy(record)
+
     def commit_resolution(
         self,
         *,
@@ -264,7 +319,7 @@ class HashChainLedger:
     ) -> dict[str, Any]:
         if isinstance(outcome, bool) or outcome not in (0, 1):
             raise ValueError(f"Unconditional Brier resolution requires outcome in {{0, 1}}, got {outcome}")
-        return self._append(
+        return self._append_if_absent(
             "PREDICTION_RESOLUTION",
             {
                 "contract_id": contract_id,
@@ -272,6 +327,7 @@ class HashChainLedger:
                 "outcome": outcome,
                 "evidence_receipt_id": evidence_receipt_id,
             },
+            duplicate_predicate=lambda p: p.get("contract_id") == contract_id and p.get("pred_id") == pred_id,
         )
 
     def list_commits_and_resolutions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -336,7 +392,11 @@ class HashChainLedger:
             payload["fee_bps"] = fee_bps
         if funding_pct is not None:
             payload["funding_pct"] = funding_pct
-        return self._append("OPPORTUNITY_RESOLUTION", payload)
+        return self._append_if_absent(
+            "OPPORTUNITY_RESOLUTION",
+            payload,
+            duplicate_predicate=lambda p: p.get("setup_id") == setup_id,
+        )
 
     def list_opportunity_commits_and_resolutions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         entries = self._load_verified_entries_cached(force_full=False)

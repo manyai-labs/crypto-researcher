@@ -60,12 +60,14 @@ class HyperliquidMarkStream:
         on_ticks: Callable[[dict[str, Decimal], datetime], Awaitable[None]] | None = None,
         callback_min_interval_sec: float = 2.0,
         ping_interval_sec: float = 25.0,
+        stale_timeout_sec: float = 60.0,
         max_backoff_sec: float = 30.0,
     ) -> None:
         self.ws_url = ws_url
         self.on_ticks = on_ticks
         self.callback_min_interval_sec = max(0.2, float(callback_min_interval_sec))
         self.ping_interval_sec = max(5.0, float(ping_interval_sec))
+        self.stale_timeout_sec = max(10.0, float(stale_timeout_sec))
         self.max_backoff_sec = max(2.0, float(max_backoff_sec))
 
         self.latest_mids: dict[str, Decimal] = {}
@@ -75,7 +77,7 @@ class HyperliquidMarkStream:
         self.last_tick_utc: datetime | None = None
         self.last_error: str | None = None
         self._stop_event = asyncio.Event()
-        self._last_callback_mono: float = 0.0
+        self._last_callback_mono: float | None = None
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -100,7 +102,7 @@ class HyperliquidMarkStream:
         if self.on_ticks is None:
             return
         mono = time.monotonic()
-        if (mono - self._last_callback_mono) >= self.callback_min_interval_sec:
+        if self._last_callback_mono is None or (mono - self._last_callback_mono) >= self.callback_min_interval_sec:
             self._last_callback_mono = mono
             try:
                 await self.on_ticks(dict(self.latest_mids), now)
@@ -129,17 +131,26 @@ class HyperliquidMarkStream:
                     await ws.send(_SUBSCRIBE_ALL_MIDS)
 
                     last_ping = time.monotonic()
+                    last_parsed_mono = time.monotonic()
                     while not self._stop_event.is_set():
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
                         except asyncio.TimeoutError:
-                            if (time.monotonic() - last_ping) >= self.ping_interval_sec:
+                            now_m = time.monotonic()
+                            if (now_m - last_parsed_mono) >= self.stale_timeout_sec:
+                                raise TimeoutError(
+                                    f"Hyperliquid WS feed stale for {int(now_m - last_parsed_mono)}s without allMids ticks"
+                                ) from None
+                            if (now_m - last_ping) >= self.ping_interval_sec:
                                 await ws.send(_PING_PAYLOAD)
-                                last_ping = time.monotonic()
+                                last_ping = now_m
                             continue
                         parsed = parse_all_mids_message(raw)
                         if parsed:
+                            last_parsed_mono = time.monotonic()
                             await self._dispatch_ticks(parsed, datetime.now(timezone.utc))
+                        elif (time.monotonic() - last_parsed_mono) >= self.stale_timeout_sec:
+                            raise TimeoutError("Hyperliquid WS frames received without valid allMids ticks")
             except asyncio.CancelledError:
                 self.connected = False
                 raise

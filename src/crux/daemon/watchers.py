@@ -392,7 +392,8 @@ async def execute_watch_sweep_with_actions(
                 include_governance=include_governance,
             )
 
-    outcomes = list(await asyncio.gather(*(_guarded(e) for e in targets)))
+    raw_outcomes = await asyncio.gather(*(_guarded(e) for e in targets), return_exceptions=True)
+    outcomes: list[WatchCycleOutcome] = [o for o in raw_outcomes if isinstance(o, WatchCycleOutcome)]
     patches_committed = 0
     alerts_sent = 0
 

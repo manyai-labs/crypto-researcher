@@ -392,22 +392,28 @@ def auto_log_paper_trades(
                 tp1_px = _format_level_decimal(cand_tp1)
 
         horizon = str(setup.get("horizon") or "3d")
-        trade = store.open_journal_trade(
-            asset_symbol=sym,
-            direction=direction,
-            entry_price_usd=entry_px,
-            display_name=str(setup.get("display_name") or sym),
-            setup_id=setup_id or None,
-            protocol_slug=setup.get("protocol_slug"),
-            invalidation_price_usd=stop_px,
-            target_price_usd=target_px,
-            tp1_price_usd=tp1_px,
-            size_usd=pos_size,
-            trade_mode="paper_auto",
-            primary_engine=engine,
-            notes=f"Auto-paper · {engine} · score {score_d} · {horizon}",
-            opened_at_utc=ref_now,
-        )
+        try:
+            trade = store.open_journal_trade(
+                asset_symbol=sym,
+                direction=direction,
+                entry_price_usd=entry_px,
+                display_name=str(setup.get("display_name") or sym),
+                setup_id=setup_id or None,
+                protocol_slug=setup.get("protocol_slug"),
+                invalidation_price_usd=stop_px,
+                target_price_usd=target_px,
+                tp1_price_usd=tp1_px,
+                size_usd=pos_size,
+                trade_mode="paper_auto",
+                primary_engine=engine,
+                notes=f"Auto-paper · {engine} · score {score_d} · {horizon}",
+                opened_at_utc=ref_now,
+            )
+        except Exception as exc:
+            # Cross-process partial unique index prevented duplicate open trade; skip cleanly (#38)
+            if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                continue
+            raise
         opened.append(trade)
         open_paper_count += 1
         open_dir_counts[norm_dir] = open_dir_counts.get(norm_dir, 0) + 1

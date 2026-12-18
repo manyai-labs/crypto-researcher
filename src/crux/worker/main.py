@@ -68,8 +68,10 @@ class CruxWorker:
         self.started_at_utc = datetime.now(timezone.utc)
         self.scan_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
-        self._last_tick_persist_mono: float = 0.0
-        self._last_trigger_mono: float = 0.0
+        self._last_tick_persist_mono: float | None = None
+        self._last_trigger_mono: float | None = None
+        self._scan_backoff_sec: float = 0.0
+        self._brief_backoff_until_mono: float = 0.0
         self.watchdog_cycles: int = 0
         self.scan_cycles: int = 0
         self.trigger_checks: int = 0
@@ -91,7 +93,7 @@ class CruxWorker:
     async def _on_ws_ticks(self, mids: dict[str, Decimal], now: datetime) -> None:
         store = self._store()
         mono = time.monotonic()
-        record_ticks = (mono - self._last_tick_persist_mono) >= 30.0
+        record_ticks = self._last_tick_persist_mono is None or (mono - self._last_tick_persist_mono) >= 30.0
         if record_ticks:
             self._last_tick_persist_mono = mono
         # Run synchronous DB write off the asyncio event loop
@@ -112,7 +114,7 @@ class CruxWorker:
             )
 
         # Near-real-time open journal stop/TP1/TP2 evaluation using live WS marks (<=5s reaction!)
-        if (mono - self._last_trigger_mono) >= self.trigger_check_interval_sec:
+        if self._last_trigger_mono is None or (mono - self._last_trigger_mono) >= self.trigger_check_interval_sec:
             self._last_trigger_mono = mono
             try:
                 await evaluate_open_journal_triggers(
@@ -170,7 +172,7 @@ class CruxWorker:
             try:
                 store = self._store()
                 pipe = MaterialityFilterPipeline(store)
-                slugs = self._resolve_target_slugs(store)
+                slugs = await asyncio.to_thread(self._resolve_target_slugs, store)
                 await execute_watch_sweep_with_actions(
                     store=store,
                     pipeline=pipe,
@@ -186,24 +188,30 @@ class CruxWorker:
             except Exception as exc:
                 self.last_errors["watchdog"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
-            # Daily Morning Brief + forecast/opportunity resolution + retention pruning
-            try:
-                store = self._store()
-                today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                if store.get_state("last_daily_brief_day_utc") != today_utc:
-                    await run_daily_autopilot(
-                        vault_dir=self.vault_dir,
-                        ledger_path=self.ledger_path,
-                        db_path=self.db_path,
-                        shadow_db_path=self.shadow_db_path,
-                        send_telegram=self.notify,
-                        commit_resolutions=True,
-                    )
-                self.last_errors.pop("daily_brief", None)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.last_errors["daily_brief"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+            # Daily Morning Brief + forecast/opportunity resolution + retention pruning (with failure backoff)
+            if time.monotonic() >= self._brief_backoff_until_mono:
+                try:
+                    store = self._store()
+                    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    last_brief_day = await asyncio.to_thread(store.get_state, "last_daily_brief_day_utc")
+                    if last_brief_day != today_utc:
+                        res = await run_daily_autopilot(
+                            vault_dir=self.vault_dir,
+                            ledger_path=self.ledger_path,
+                            db_path=self.db_path,
+                            shadow_db_path=self.shadow_db_path,
+                            database_url=self.database_url,
+                            send_telegram=self.notify,
+                            commit_resolutions=True,
+                        )
+                        if self.notify and not res.get("gate_d2_passed"):
+                            self._brief_backoff_until_mono = time.monotonic() + 1800.0
+                    self.last_errors.pop("daily_brief", None)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.last_errors["daily_brief"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+                    self._brief_backoff_until_mono = time.monotonic() + 1800.0
 
             # Fallback trigger check when WebSocket is disabled or temporarily disconnected
             if not self.enable_ws or not self.ws_stream.connected:
@@ -228,13 +236,16 @@ class CruxWorker:
         while not self._stop_event.is_set():
             try:
                 store = self._store()
-                last_scan_raw = store.get_state("last_opportunity_scan_utc")
+                last_scan_raw = await asyncio.to_thread(store.get_state, "last_opportunity_scan_utc")
                 now_dt = datetime.now(timezone.utc)
                 due = True
                 if last_scan_raw:
                     try:
-                        due = (now_dt - datetime.fromisoformat(last_scan_raw)) >= timedelta(seconds=self.scan_interval_sec)
-                    except ValueError:
+                        parsed_dt = datetime.fromisoformat(last_scan_raw.replace("Z", "+00:00"))
+                        if parsed_dt.tzinfo is None:
+                            parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                        due = (now_dt - parsed_dt) >= timedelta(seconds=self.scan_interval_sec)
+                    except (ValueError, TypeError):
                         due = True
                 if due:
                     async with self.scan_lock:
@@ -242,20 +253,24 @@ class CruxWorker:
                             vault_dir=self.vault_dir,
                             ledger_path=self.ledger_path,
                             db_path=self.db_path,
+                            database_url=self.database_url,
                             use_llm_bear=True,
                             notify=self.notify,
                             dry_run_notify=not self.notify,
                             use_whale_cache=True,
                         )
                         self.scan_cycles += 1
+                        self._scan_backoff_sec = 0.0
                         self.last_errors.pop("opportunity_scan", None)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.last_errors["opportunity_scan"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+                self._scan_backoff_sec = 60.0 if self._scan_backoff_sec <= 0.0 else min(600.0, self._scan_backoff_sec * 2.0)
 
+            wait_s = self._scan_backoff_sec if self._scan_backoff_sec > 0.0 else 30.0
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
             except asyncio.TimeoutError:
                 pass
 
@@ -292,7 +307,7 @@ class CruxWorker:
             except (NotImplementedError, RuntimeError):
                 pass
 
-        self.publish_heartbeat()
+        await asyncio.to_thread(self.publish_heartbeat)
         tasks: list[asyncio.Task[None]] = [
             asyncio.create_task(self._heartbeat_loop(), name="crux-heartbeat"),
             asyncio.create_task(self._watchdog_and_brief_loop(), name="crux-watchdog"),

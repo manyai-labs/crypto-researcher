@@ -15,8 +15,8 @@ def build_portfolio_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter(tags=["portfolio"])
 
     @router.get("/api/portfolio")
-    async def api_portfolio() -> dict[str, Any]:
-        return analyze_portfolio(vault_dir=ctx.vault_dir, db_path=ctx.db_path)
+    def api_portfolio() -> dict[str, Any]:
+        return analyze_portfolio(vault_dir=ctx.vault_dir, db_path=ctx.db_path, database_url=ctx.database_url)
 
     @router.put("/api/portfolio/{slug}")
     async def api_portfolio_upsert(slug: str, req: PortfolioItemRequest) -> dict[str, Any]:
@@ -35,13 +35,25 @@ def build_portfolio_router(ctx: DashboardContext) -> APIRouter:
 
     @router.post("/api/actions/daily-brief")
     async def api_daily_brief(send_telegram: bool = Query(False)) -> dict[str, Any]:
+        if send_telegram:
+            async with ctx.watchdog_ctrl.scan_lock:
+                return await run_daily_autopilot(
+                    vault_dir=ctx.vault_dir,
+                    ledger_path=ctx.ledger_path,
+                    db_path=ctx.db_path,
+                    shadow_db_path=ctx.shadow_db_path,
+                    database_url=ctx.database_url,
+                    send_telegram=True,
+                    commit_resolutions=True,
+                )
         return await run_daily_autopilot(
             vault_dir=ctx.vault_dir,
             ledger_path=ctx.ledger_path,
             db_path=ctx.db_path,
             shadow_db_path=ctx.shadow_db_path,
-            send_telegram=send_telegram,
-            commit_resolutions=send_telegram,
+            database_url=ctx.database_url,
+            send_telegram=False,
+            commit_resolutions=False,
         )
 
     return router

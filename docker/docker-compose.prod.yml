@@ -23,7 +23,7 @@ services:
     environment:
       - POSTGRES_DB=${CRUX_POSTGRES_DB:-crux}
       - POSTGRES_USER=${CRUX_POSTGRES_USER:-crux}
-      - POSTGRES_PASSWORD=${CRUX_POSTGRES_PASSWORD:-crux_change_me_local}
+      - POSTGRES_PASSWORD=${CRUX_POSTGRES_PASSWORD:?CRUX_POSTGRES_PASSWORD must be set in .env}
     volumes:
       - crux_pgdata:/var/lib/postgresql/data
     networks:

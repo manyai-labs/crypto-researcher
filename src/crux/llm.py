@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,7 +77,8 @@ async def chat_completion(
     db_file = Path(budget_db_path) if budget_db_path is not None else Path(os.getenv("CRUX_BUDGET_DB_PATH", ".crux-runtime/crux.db"))
     budget_store: CruxStore | None = None
     if os.getenv("CRUX_DISABLE_BUDGET_LEDGER", "").strip() != "1":
-        budget_store = get_store(db_file)
+        # Honor explicit budget_db_path file override on SQLite instead of routing to shared Postgres (#24)
+        budget_store = get_store(db_file, database_url="" if budget_db_path is not None else None)
 
     if use_litellm_gateway:
         base_url = os.getenv("LITELLM_BASE_URL", "http://127.0.0.1:4000").rstrip("/") + "/v1"
@@ -95,7 +97,8 @@ async def chat_completion(
         projected_prompt_toks = max(1, (len(system_prompt) + len(user_prompt)) // 4)
         projected_usd = estimate_llm_cost_usd(chosen_model, projected_prompt_toks, max(1, int(max_tokens)))
         try:
-            reserved_day, reserved_usd = budget_store.reserve_llm_budget(
+            reserved_day, reserved_usd = await asyncio.to_thread(
+                budget_store.reserve_llm_budget,
                 projected_cost_usd=projected_usd,
                 hard_cap_usd=daily_cap,
             )
@@ -104,7 +107,8 @@ async def chat_completion(
 
     if not api_key:
         if budget_store is not None and reserved_day is not None:
-            budget_store.reconcile_llm_budget(
+            await asyncio.to_thread(
+                budget_store.reconcile_llm_budget,
                 day_utc=reserved_day,
                 reserved_cost_usd=reserved_usd,
                 actual_cost_usd=0.0,
@@ -121,7 +125,8 @@ async def chat_completion(
             )
         except Exception:
             if budget_store is not None and reserved_day is not None:
-                budget_store.reconcile_llm_budget(
+                await asyncio.to_thread(
+                    budget_store.reconcile_llm_budget,
                     day_utc=reserved_day,
                     reserved_cost_usd=reserved_usd,
                     actual_cost_usd=0.0,
@@ -154,7 +159,8 @@ async def chat_completion(
     except Exception:
         if budget_store is not None and reserved_day is not None:
             try:
-                budget_store.reconcile_llm_budget(
+                await asyncio.to_thread(
+                    budget_store.reconcile_llm_budget,
                     day_utc=reserved_day,
                     reserved_cost_usd=reserved_usd,
                     actual_cost_usd=0.0,
@@ -178,7 +184,8 @@ async def chat_completion(
     est_cost = estimate_llm_cost_usd(used_model, p_toks, c_toks)
     if budget_store is not None and reserved_day is not None:
         try:
-            budget_store.reconcile_llm_budget(
+            await asyncio.to_thread(
+                budget_store.reconcile_llm_budget,
                 day_utc=reserved_day,
                 reserved_cost_usd=reserved_usd,
                 prompt_tokens=p_toks,

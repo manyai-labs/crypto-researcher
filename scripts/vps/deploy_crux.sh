@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Safe Crux v3 VPS Deploy Script (Multi-Site Edge-Proxy Safe)
 # - Pulls origin/main cleanly without ever touching standalone /opt/edge-caddy or ports 80/443
-# - Starts TimescaleDB (postgres), runs idempotent SQLite->Postgres migration if CRUX_DATABASE_URL is set,
+# - Starts TimescaleDB (postgres), runs ONE-SHOT quiesced SQLite->Postgres cutover if needed,
 #   and rebuilds ONLY Crux app services (crux-dashboard + crux-worker)
 # - Waits for healthy status, refreshes health_monitor baseline, and verifies all hosted websites stay up
 set -euo pipefail
@@ -37,11 +37,25 @@ fi
 # 2. Rebuild ONLY Crux app containers (NEVER pass --profile standalone-https on multi-site VPS!)
 "${COMPOSE[@]}" build crux-dashboard crux-worker
 
-# 3. If CRUX_DATABASE_URL is configured, run idempotent SQLite -> Postgres migration + Decimal parity check
-if grep -Eq '^CRUX_DATABASE_URL=postgres' "${CRUX_DIR}/.env"; then
-  echo "Running idempotent SQLite -> PostgreSQL/TimescaleDB migration check..."
+# 3. Check container-resolved CRUX_DATABASE_URL & cutover marker; only quiesce + migrate on first cutover
+needs_cutover="$("${COMPOSE[@]}" run --rm --no-deps --entrypoint python crux-dashboard -c "
+import os
+from pathlib import Path
+from crux.storage.factory import is_postgres_dsn
+from crux.storage.postgres import PostgresStore
+dsn = os.getenv('CRUX_DATABASE_URL', '').strip()
+if is_postgres_dsn(dsn) and Path('/runtime/crux.db').is_file():
+    pg = PostgresStore(dsn)
+    print('YES' if not pg.get_state('sqlite_cutover_completed_utc') else 'NO')
+else:
+    print('NO')
+" | tr -d '\r\n')"
+
+if [[ "$needs_cutover" == "YES" ]]; then
+  echo "First-time SQLite -> PostgreSQL/TimescaleDB cutover detected; quiescing app containers..."
+  "${COMPOSE[@]}" stop crux-dashboard crux-worker || true
   "${COMPOSE[@]}" run --rm --no-deps --entrypoint python crux-dashboard \
-    -c "from pathlib import Path; import os, subprocess, sys; p = Path('/runtime/crux.db'); sys.exit(0) if not p.is_file() else sys.exit(subprocess.call(['python', 'scripts/migrate_sqlite_to_postgres.py', '--sqlite', '/runtime/crux.db', '--postgres', os.environ['CRUX_DATABASE_URL']]))"
+    scripts/migrate_sqlite_to_postgres.py --sqlite /runtime/crux.db --archive-sqlite
 fi
 
 # 4. Recreate stateless API + dedicated WS/scanner worker

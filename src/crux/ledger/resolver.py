@@ -660,6 +660,7 @@ async def resolve_open_opportunities(
     *,
     ledger_path: Path,
     db_path: Path = Path(".crux-runtime/crux.db"),
+    database_url: str | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
     price_overrides: dict[str, Decimal] | None = None,
@@ -673,7 +674,7 @@ async def resolve_open_opportunities(
 
     ref_now = now or datetime.now(timezone.utc)
     now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    store = get_store(db_path)
+    store = get_store(db_path, database_url=database_url)
     ledger = HashChainLedger(ledger_path)
 
     # Fetch ALL due locked setups oldest-due first (never truncated by a 200-row cap)

@@ -95,6 +95,11 @@ def build_system_router(ctx: DashboardContext) -> APIRouter:
 
     @router.post("/api/actions/watchdog/toggle")
     async def api_watchdog_toggle(req: WatchdogToggleRequest) -> dict[str, Any]:
+        if req.enabled and os.getenv("CRUX_EXTERNAL_WORKER", "").strip() == "1":
+            raise HTTPException(
+                status_code=409,
+                detail="Dedicated crux-worker manages background sweeps when CRUX_EXTERNAL_WORKER=1; cannot start duplicate in-process watchdog.",
+            )
         if req.enabled:
             await ctx.watchdog_ctrl.start(
                 interval_sec=req.interval_sec,
@@ -119,6 +124,7 @@ def build_system_router(ctx: DashboardContext) -> APIRouter:
             opp_graded = await resolve_open_opportunities(
                 ledger_path=ctx.ledger_path,
                 db_path=ctx.db_path,
+                database_url=ctx.database_url,
                 dry_run=dry_run,
             )
         due_count = sum(1 for p in previews if p.due)
