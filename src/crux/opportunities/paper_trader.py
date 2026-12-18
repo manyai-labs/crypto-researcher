@@ -22,7 +22,8 @@ from typing import Any
 from ..daemon.notifier import deliver_delta_brief
 from ..gates.citation_linter import lint_markdown_output
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
-from ..storage.bitemporal import BiTemporalStore, compute_trade_pnl_decimal
+from ..storage.bitemporal import compute_trade_pnl_decimal
+from ..storage.factory import CruxStore
 from .charts import fetch_live_hl_mark_prices, parse_invalidation_price_decimal
 from .universe import make_canonical_asset_for_signal, to_decimal
 
@@ -200,7 +201,7 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
 
 
 def sync_journal_leg_quarantine(
-    store: BiTemporalStore,
+    store: CruxStore,
     *,
     min_closed_trades: int = 8,
     max_win_rate_pct: Decimal = Decimal("45.0"),
@@ -265,7 +266,7 @@ def sync_journal_leg_quarantine(
 
 def auto_log_paper_trades(
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     setups: list[dict[str, Any]] | None = None,
     live_mark_prices: dict[str, Decimal] | None = None,
     min_score: Decimal | None = None,
@@ -391,22 +392,28 @@ def auto_log_paper_trades(
                 tp1_px = _format_level_decimal(cand_tp1)
 
         horizon = str(setup.get("horizon") or "3d")
-        trade = store.open_journal_trade(
-            asset_symbol=sym,
-            direction=direction,
-            entry_price_usd=entry_px,
-            display_name=str(setup.get("display_name") or sym),
-            setup_id=setup_id or None,
-            protocol_slug=setup.get("protocol_slug"),
-            invalidation_price_usd=stop_px,
-            target_price_usd=target_px,
-            tp1_price_usd=tp1_px,
-            size_usd=pos_size,
-            trade_mode="paper_auto",
-            primary_engine=engine,
-            notes=f"Auto-paper · {engine} · score {score_d} · {horizon}",
-            opened_at_utc=ref_now,
-        )
+        try:
+            trade = store.open_journal_trade(
+                asset_symbol=sym,
+                direction=direction,
+                entry_price_usd=entry_px,
+                display_name=str(setup.get("display_name") or sym),
+                setup_id=setup_id or None,
+                protocol_slug=setup.get("protocol_slug"),
+                invalidation_price_usd=stop_px,
+                target_price_usd=target_px,
+                tp1_price_usd=tp1_px,
+                size_usd=pos_size,
+                trade_mode="paper_auto",
+                primary_engine=engine,
+                notes=f"Auto-paper · {engine} · score {score_d} · {horizon}",
+                opened_at_utc=ref_now,
+            )
+        except Exception as exc:
+            # Cross-process partial unique index prevented duplicate open trade; skip cleanly (#38)
+            if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                continue
+            raise
         opened.append(trade)
         open_paper_count += 1
         open_dir_counts[norm_dir] = open_dir_counts.get(norm_dir, 0) + 1
@@ -520,7 +527,7 @@ def _format_journal_trigger_brief(
 
 async def evaluate_open_journal_triggers(
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     mark_prices: dict[str, Decimal] | None = None,
     notify: bool = True,
     dry_run: bool = False,

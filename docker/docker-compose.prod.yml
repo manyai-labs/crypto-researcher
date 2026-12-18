@@ -1,4 +1,4 @@
-# Crux v2 Production VPS Deployment (24/7 Opportunities Engine & Track Record)
+# Crux v3 Production VPS Deployment (Stateless API + Dedicated Worker + TimescaleDB)
 #
 # Multi-site VPS (Hostinger with /opt/edge-caddy owning ports 80/443):
 #   /opt/crux/scripts/vps/deploy_crux.sh
@@ -8,6 +8,9 @@
 #   docker compose -p crux --profile standalone-https -f docker/docker-compose.prod.yml up -d --build
 #
 # Recommended .env overrides for a public VPS:
+#   CRUX_POSTGRES_PASSWORD=<random-32hex>
+#   CRUX_DATABASE_URL=postgresql://crux:<CRUX_POSTGRES_PASSWORD>@postgres:5432/crux
+#   CRUX_EXTERNAL_WORKER=1
 #   CRUX_PUBLIC_READONLY=1          # Blocks POST/PUT/DELETE with HTTP 403 unless Bearer token provided
 #   CRUX_ADMIN_TOKEN=<random-64hex> # Required in Authorization: Bearer header for admin scans/mutations
 #   TELEGRAM_BOT_TOKEN=...
@@ -15,6 +18,26 @@
 #   VENICE_API_KEY=...
 
 services:
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      - POSTGRES_DB=${CRUX_POSTGRES_DB:-crux}
+      - POSTGRES_USER=${CRUX_POSTGRES_USER:-crux}
+      - POSTGRES_PASSWORD=${CRUX_POSTGRES_PASSWORD:?CRUX_POSTGRES_PASSWORD must be set in .env}
+    volumes:
+      - crux_pgdata:/var/lib/postgresql/data
+    networks:
+      - crux_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CRUX_POSTGRES_USER:-crux} -d ${CRUX_POSTGRES_DB:-crux}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
   data-proxy:
     profiles: ["sandbox"]
     build:
@@ -47,6 +70,9 @@ services:
     build:
       context: ..
       dockerfile: docker/sandbox.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
     entrypoint:
       [
         "crux",
@@ -71,6 +97,8 @@ services:
       - CRUX_PUBLIC_READONLY=${CRUX_PUBLIC_READONLY:-1}
       - CRUX_ADMIN_TOKEN=${CRUX_ADMIN_TOKEN:-}
       - CRUX_BUDGET_DB_PATH=/runtime/crux.db
+      - CRUX_DATABASE_URL=${CRUX_DATABASE_URL:-}
+      - CRUX_EXTERNAL_WORKER=${CRUX_EXTERNAL_WORKER:-1}
       - CRUX_AUTOSTART_WATCHDOG=${CRUX_AUTOSTART_WATCHDOG:-1}
       - CRUX_WATCHDOG_SCOPE=${CRUX_WATCHDOG_SCOPE:-portfolio}
       - CRUX_WATCHDOG_INTERVAL_SEC=${CRUX_WATCHDOG_INTERVAL_SEC:-300}
@@ -96,6 +124,66 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  crux-worker:
+    build:
+      context: ..
+      dockerfile: docker/sandbox.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint:
+      [
+        "crux",
+        "worker",
+        "--vault-dir",
+        "/vault",
+        "--ledger-path",
+        "/runtime/ledger/ledger.jsonl",
+        "--db-path",
+        "/runtime/crux.db",
+        "--shadow-db-path",
+        "/runtime/shadow_ratchet.db",
+      ]
+    env_file:
+      - ../.env
+    environment:
+      - CRUX_SANDBOX_MODE=0
+      - CRUX_BUDGET_DB_PATH=/runtime/crux.db
+      - CRUX_DATABASE_URL=${CRUX_DATABASE_URL:-}
+      - CRUX_WATCHDOG_SCOPE=${CRUX_WATCHDOG_SCOPE:-portfolio}
+      - CRUX_WATCHDOG_INTERVAL_SEC=${CRUX_WATCHDOG_INTERVAL_SEC:-300}
+      - CRUX_WATCHDOG_NOTIFY=${CRUX_WATCHDOG_NOTIFY:-1}
+      - CRUX_AUTO_PAPER_TRADE=${CRUX_AUTO_PAPER_TRADE:-1}
+      - CRUX_PAPER_SIZE_USD=${CRUX_PAPER_SIZE_USD:-1000}
+      - CRUX_PAPER_MIN_SCORE=${CRUX_PAPER_MIN_SCORE:-75}
+      - CRUX_PAPER_MAX_OPEN=${CRUX_PAPER_MAX_OPEN:-12}
+      - CRUX_PAPER_ALERT_RESERVE=${CRUX_PAPER_ALERT_RESERVE:-6}
+      - CRUX_PAPER_MAX_SAME_DIR=${CRUX_PAPER_MAX_SAME_DIR:-4}
+      - CRUX_PAPER_INCLUDE_FEES=${CRUX_PAPER_INCLUDE_FEES:-1}
+    volumes:
+      - ../crux-vault:/vault:${CRUX_VAULT_MOUNT_MODE:-rw}
+      - crux_runtime:/runtime
+    networks:
+      - crux_egress
+      - crux_internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from datetime import datetime, timezone; from crux.storage.factory import get_store; s = get_store('/runtime/crux.db'); hb = s.get_state('worker_heartbeat_utc'); assert hb; age = (datetime.now(timezone.utc) - datetime.fromisoformat(hb)).total_seconds(); assert age <= 120, f'stale heartbeat {age}s'",
+        ]
+      interval: 20s
+      timeout: 8s
+      retries: 6
+      start_period: 20s
     cap_drop:
       - ALL
     security_opt:
@@ -135,5 +223,6 @@ networks:
 
 volumes:
   crux_runtime:
+  crux_pgdata:
   caddy_data:
   caddy_config:

@@ -29,7 +29,7 @@ from ..ratchet.contagion_graph import ContagionGraph
 from ..registry import load_registry
 from ..schemas.identity import CanonicalAsset
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import get_store
 from .notifier import AlertDeliveryResult, deliver_delta_brief
 
 _AUTOPILOT_LOCK = asyncio.Lock()
@@ -40,10 +40,11 @@ def analyze_portfolio(
     *,
     vault_dir: Path = Path("crux-vault"),
     db_path: Path = Path(".crux-runtime/crux.db"),
+    database_url: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate all user-pinned holdings/watch items plus shared Portfolio Domino Risk chokepoints."""
     reg = load_registry(vault_dir)
-    store = BiTemporalStore(db_path)
+    store = get_store(db_path, database_url=database_url)
     pinned = store.list_portfolio()
 
     holdings: list[dict[str, Any]] = []
@@ -114,14 +115,15 @@ def build_daily_morning_brief(
     vault_dir: Path = Path("crux-vault"),
     ledger_path: Path = Path(".crux-runtime/ledger/ledger.jsonl"),
     db_path: Path = Path(".crux-runtime/crux.db"),
+    database_url: str | None = None,
     graded_count: int = 0,
     checked_count: int = 0,
     graded_opp_count: int = 0,
 ) -> tuple[str, list[str], dict[str, Any]]:
     """Build a crisp <=120-word Telegram Morning Brief + structured metadata (deterministic, zero LLM)."""
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    portfolio = analyze_portfolio(vault_dir=vault_dir, db_path=db_path)
-    store = BiTemporalStore(db_path)
+    portfolio = analyze_portfolio(vault_dir=vault_dir, db_path=db_path, database_url=database_url)
+    store = get_store(db_path, database_url=database_url)
     budget = store.get_daily_budget()
 
     # Read ledger calibration + opportunity engine attribution cleanly
@@ -318,6 +320,7 @@ async def run_daily_autopilot(
     ledger_path: Path = Path(".crux-runtime/ledger/ledger.jsonl"),
     db_path: Path = Path(".crux-runtime/crux.db"),
     shadow_db_path: Path = Path(".crux-runtime/shadow_ratchet.db"),
+    database_url: str | None = None,
     send_telegram: bool = True,
     commit_resolutions: bool = True,
 ) -> dict[str, Any]:
@@ -342,6 +345,7 @@ async def run_daily_autopilot(
             graded_opps = await resolve_open_opportunities(
                 ledger_path=ledger_path,
                 db_path=db_path,
+                database_url=database_url,
                 dry_run=False,
             )
             graded_opp_count = len(graded_opps)
@@ -349,12 +353,13 @@ async def run_daily_autopilot(
             vault_dir=vault_dir,
             ledger_path=ledger_path,
             db_path=db_path,
+            database_url=database_url,
             graded_count=graded_count,
             checked_count=checked_count,
             graded_opp_count=graded_opp_count,
         )
 
-        store = BiTemporalStore(db_path)
+        store = get_store(db_path, database_url=database_url)
         if commit_resolutions:
             try:
                 meta["retention_pruned"] = store.prune_old_runtime_rows(retention_days=30)
@@ -372,10 +377,11 @@ async def run_daily_autopilot(
                 dry_run=False,
             )
             tg_configured = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
-            # Only stamp today's completion marker when delivery succeeded (or Telegram isn't configured),
-            # so a transient Telegram outage cleanly retries on the next watchdog cycle without duplicate grading.
             if (not tg_configured) or ("telegram" in delivery.channels_sent):
                 store.set_state("last_daily_brief_day_utc", meta["date_utc"])
+        elif not send_telegram and commit_resolutions:
+            # Running in --no-notify mode still completes daily resolution/pruning once per UTC day (#50)
+            store.set_state("last_daily_brief_day_utc", meta["date_utc"])
 
         return {
             "status": "ok" if gate_passed else "gate_d2_blocked",

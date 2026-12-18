@@ -236,6 +236,11 @@ class BiTemporalStore:
                     ON trade_journal(status, opened_at_utc DESC);
                 CREATE INDEX IF NOT EXISTS idx_journal_setup
                     ON trade_journal(setup_id);
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_journal_paper_setup_id
+                    ON trade_journal(setup_id) WHERE setup_id IS NOT NULL AND trade_mode = 'paper_auto';
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_journal_open_paper_sym_dir
+                    ON trade_journal(UPPER(asset_symbol), direction)
+                    WHERE status = 'OPEN' AND trade_mode = 'paper_auto';
 
                 CREATE TABLE IF NOT EXISTS whale_position_snapshots (
                     snapshot_ts_utc TEXT NOT NULL,
@@ -293,6 +298,13 @@ class BiTemporalStore:
                     reason TEXT NOT NULL DEFAULT '',
                     updated_at_utc TEXT NOT NULL,
                     PRIMARY KEY (engine, direction, source)
+                );
+
+                CREATE TABLE IF NOT EXISTS live_mark_prices (
+                    symbol TEXT PRIMARY KEY,
+                    price_usd TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'hl_ws',
+                    updated_at_utc TEXT NOT NULL
                 );
                 """
             )
@@ -1931,6 +1943,67 @@ class BiTemporalStore:
             "event_log_pruned": pruned_events,
             "whale_snapshots_pruned": pruned_whales,
         }
+
+    @property
+    def backend_name(self) -> str:
+        return "sqlite"
+
+    def upsert_live_mark_prices(
+        self,
+        marks: dict[str, Decimal],
+        *,
+        source: str = "hl_ws",
+        updated_at_utc: datetime | None = None,
+        record_ticks: bool = False,
+    ) -> int:
+        _ = record_ticks
+        if not marks:
+            return 0
+        dt_utc = (updated_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ts = dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        valid_rows: list[tuple[str, str, str, str]] = []
+        for sym, px in marks.items():
+            if isinstance(px, Decimal) and px.is_finite() and px > Decimal("0"):
+                valid_rows.append((sym.strip().upper(), str(px), source, ts))
+        if not valid_rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO live_mark_prices (symbol, price_usd, source, updated_at_utc)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    price_usd = excluded.price_usd,
+                    source = excluded.source,
+                    updated_at_utc = excluded.updated_at_utc
+                WHERE excluded.updated_at_utc >= live_mark_prices.updated_at_utc
+                """,
+                valid_rows,
+            )
+        return len(valid_rows)
+
+    def get_live_mark_prices(
+        self,
+        *,
+        max_age_sec: int = 120,
+        now: datetime | None = None,
+    ) -> dict[str, Decimal]:
+        ref_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = (ref_utc - timedelta(seconds=max(1, max_age_sec))).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT symbol, price_usd FROM live_mark_prices WHERE updated_at_utc >= ?",
+                (cutoff,),
+            ).fetchall()
+        out: dict[str, Decimal] = {}
+        for r in rows:
+            try:
+                px = Decimal(str(r["price_usd"]))
+                if px.is_finite() and px > Decimal("0"):
+                    out[str(r["symbol"]).upper()] = px
+            except InvalidOperation:
+                continue
+        return out
 
     @staticmethod
     def _row_to_claim(row: sqlite3.Row) -> BiTemporalClaim:

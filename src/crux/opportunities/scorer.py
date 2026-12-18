@@ -37,7 +37,7 @@ from ..schemas.opportunity import (
     SignalEngine,
 )
 from ..schemas.receipts import EvidenceReceipt
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import get_store
 from .bear_check import run_blind_bear_check
 from .fee_breakouts import scan_fee_breakouts
 from .gov_catalysts import scan_governance_catalysts
@@ -323,6 +323,7 @@ async def run_opportunity_scan(
     vault_dir: Path = Path("crux-vault"),
     ledger_path: Path = Path(".crux-runtime/ledger/ledger.jsonl"),
     db_path: Path = Path(".crux-runtime/crux.db"),
+    database_url: str | None = None,
     use_llm_bear: bool = True,
     notify: bool = False,
     dry_run_notify: bool = False,
@@ -335,7 +336,7 @@ async def run_opportunity_scan(
     now = datetime.now(timezone.utc)
     reg = load_registry(vault_dir)
     bridge = RegistryBridge.from_registry(reg)
-    store = BiTemporalStore(db_path)
+    store = get_store(db_path, database_url=database_url)
     ledger = HashChainLedger(ledger_path)
 
     # 1. Fetch universes + 24h-cached DefiLlama protocol catalog in parallel (235 perps + 3,450+ protocols)
@@ -569,6 +570,25 @@ async def run_opportunity_scan(
                 within_hours=24,
                 now=now,
             )
+            if existing_lock is None:
+                # Authoritative fallback: check immutable ledger commits in case prior DB upsert failed (#30)
+                try:
+                    cutoff_dt = now - timedelta(hours=24)
+                    led_commits, _ = ledger.list_opportunity_commits_and_resolutions()
+                    for c in reversed(led_commits):
+                        if (
+                            str(c.get("asset_symbol") or "").upper() == updated.asset_symbol.upper()
+                            and str(c.get("direction") or "") == updated.direction.value
+                            and str(c.get("horizon") or "") == updated.horizon.value
+                        ):
+                            c_dt = datetime.fromisoformat(str(c["created_at_utc"]).replace("Z", "+00:00"))
+                            if c_dt.tzinfo is None:
+                                c_dt = c_dt.replace(tzinfo=timezone.utc)
+                            if c_dt >= cutoff_dt:
+                                existing_lock = c
+                                break
+                except Exception:
+                    existing_lock = None
             if existing_lock is not None:
                 # Preserve original forward-only entry price, invalidation, execution levels, timestamps & ledger hash!
                 locked_inv_raw = existing_lock.get("invalidation")

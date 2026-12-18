@@ -23,7 +23,7 @@ from ..proxy.clients.markets import fetch_btc_24h_delta_pct
 from ..registry import ProtocolEntry, load_registry
 from ..schemas.claims import BiTemporalClaim
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import CruxStore
 from ..verifiers.evm_proxy_admin_audit import run_evm_proxy_admin_audit
 from ..verifiers.exit_liquidity_audit import run_exit_liquidity_audit
 from ..verifiers.github_governance_audit import run_github_governance_audit
@@ -114,7 +114,7 @@ def _is_material_directional_change(
     return True
 
 
-def _rolling_sigma_pct(store: BiTemporalStore, slug: str, claim_key: str, *, default_sigma: float) -> float:
+def _rolling_sigma_pct(store: CruxStore, slug: str, claim_key: str, *, default_sigma: float) -> float:
     """Compute empirical rolling standard deviation of % moves from bi-temporal claim history."""
     hist = store.list_claim_history(slug, claim_key)
     vals: list[float] = []
@@ -140,7 +140,7 @@ def _rolling_sigma_pct(store: BiTemporalStore, slug: str, claim_key: str, *, def
 def _compare_and_build_events(
     entry: ProtocolEntry,
     receipt: EvidenceReceipt,
-    store: BiTemporalStore,
+    store: CruxStore,
     *,
     btc_delta_pct: float | None = None,
 ) -> tuple[int, list[WatchEvent]]:
@@ -264,7 +264,7 @@ def _compare_and_build_events(
 async def poll_protocol_once(
     entry: ProtocolEntry,
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     pipeline: MaterialityFilterPipeline,
     vault_dir: Path = Path("crux-vault"),
     btc_delta_pct: float | None = None,
@@ -325,7 +325,7 @@ async def poll_protocol_once(
 
 async def run_watch_cycle(
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     pipeline: MaterialityFilterPipeline,
     vault_dir: Path = Path("crux-vault"),
     slugs: list[str] | None = None,
@@ -355,7 +355,7 @@ async def run_watch_cycle(
 
 async def execute_watch_sweep_with_actions(
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     pipeline: MaterialityFilterPipeline,
     vault_dir: Path = Path("crux-vault"),
     slugs: list[str] | None = None,
@@ -392,7 +392,8 @@ async def execute_watch_sweep_with_actions(
                 include_governance=include_governance,
             )
 
-    outcomes = list(await asyncio.gather(*(_guarded(e) for e in targets)))
+    raw_outcomes = await asyncio.gather(*(_guarded(e) for e in targets), return_exceptions=True)
+    outcomes: list[WatchCycleOutcome] = [o for o in raw_outcomes if isinstance(o, WatchCycleOutcome)]
     patches_committed = 0
     alerts_sent = 0
 

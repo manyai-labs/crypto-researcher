@@ -22,7 +22,7 @@ from ..schemas.claims import BiTemporalClaim
 from ..schemas.identity import build_tradoor_deep_link
 from ..schemas.receipts import EvidenceReceipt
 from ..security.doom_loop import DoomLoopBreaker
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import CruxStore
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -157,7 +157,7 @@ async def apply_surgical_wiki_patch(
     *,
     entry: ProtocolEntry,
     event: WatchEvent,
-    store: BiTemporalStore,
+    store: CruxStore,
     vault_dir: Path = Path("crux-vault"),
     use_llm: bool = False,
     custom_draft_override: str | None = None,

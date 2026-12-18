@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .schemas.identity import CanonicalAsset, build_tradoor_deep_link, to_checksum_address
 
@@ -39,18 +39,32 @@ class ProtocolEntry(BaseModel):
     token_address: str
     proxy_contracts: list[ProxyContractSpec] = Field(default_factory=list)
     solana_program_id: str | None = None
-    defillama_slug: str | None = None
-    coingecko_id: str | None = None
-    github_repo: str | None = None
-    snapshot_space: str | None = None
+    defillama_slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    coingecko_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    github_repo: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    snapshot_space: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]+$")
     discourse_url: str | None = None
-    tally_slug: str | None = None
+    tally_slug: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]+$")
     tradoor_market: str | None = None
-    cex_symbol: str | None = None
-    hyperliquid_coin: str | None = None
+    cex_symbol: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+    hyperliquid_coin: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,24}$")
     expected_decimals: int | None = None
     is_lst_lrt: bool = False
     dependencies: list[ProtocolDependencySpec] = Field(default_factory=list)
+
+    @field_validator(
+        "defillama_slug",
+        "coingecko_id",
+        "github_repo",
+        "snapshot_space",
+        "tally_slug",
+        "cex_symbol",
+    )
+    @classmethod
+    def _reject_path_traversal(cls, value: str | None) -> str | None:
+        if value is not None and ".." in value:
+            raise ValueError("Path traversal sequence '..' is not allowed")
+        return value
 
     def to_canonical_asset(self, decimals_override: int | None = None) -> CanonicalAsset:
         return CanonicalAsset(

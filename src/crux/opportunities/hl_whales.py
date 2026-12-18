@@ -27,7 +27,7 @@ from ..schemas.opportunity import (
     SignalEngine,
 )
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import CruxStore
 from ..verifiers.exit_liquidity_audit import compute_plus_minus_2pct_depth
 from .universe import (
     DEFAULT_MIN_HL_DAY_VOL_USD,
@@ -300,7 +300,7 @@ async def _fetch_whale_clearinghouse_states(
 
 
 def _load_cached_whale_aggregates(
-    store: BiTemporalStore | None, *, now: datetime
+    store: CruxStore | None, *, now: datetime
 ) -> tuple[dict[str, WhaleCohortAggregate], int, int] | None:
     if store is None:
         return None
@@ -335,7 +335,7 @@ def _load_cached_whale_aggregates(
 
 
 def _save_cached_whale_aggregates(
-    store: BiTemporalStore | None,
+    store: CruxStore | None,
     aggs: dict[str, WhaleCohortAggregate],
     traders_polled: int,
     *,
@@ -738,7 +738,7 @@ def evaluate_hl_whale_and_squeeze_signals(
 async def scan_hyperliquid_whales(
     *,
     bridge: RegistryBridge,
-    store: BiTemporalStore | None = None,
+    store: CruxStore | None = None,
     liquid_markets: list[HyperliquidPerpMarket] | None = None,
     top_n_traders: int = 50,
     min_day_vol_usd: Decimal = DEFAULT_MIN_HL_DAY_VOL_USD,

@@ -660,6 +660,7 @@ async def resolve_open_opportunities(
     *,
     ledger_path: Path,
     db_path: Path = Path(".crux-runtime/crux.db"),
+    database_url: str | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
     price_overrides: dict[str, Decimal] | None = None,
@@ -669,11 +670,11 @@ async def resolve_open_opportunities(
     """Grade all due locked OpportunitySetups idempotently on execution-realistic path PnL + BTC excess."""
     from ..opportunities.charts import parse_invalidation_price_decimal
     from ..opportunities.universe import fetch_hyperliquid_perp_universe, to_decimal
-    from ..storage.bitemporal import BiTemporalStore
+    from ..storage.factory import get_store
 
     ref_now = now or datetime.now(timezone.utc)
     now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    store = BiTemporalStore(db_path)
+    store = get_store(db_path, database_url=database_url)
     ledger = HashChainLedger(ledger_path)
 
     # Fetch ALL due locked setups oldest-due first (never truncated by a 200-row cap)
