@@ -16,7 +16,7 @@ from ..llm import load_local_env
 from ..schemas.opportunity import OpportunitySetup
 from ..schemas.receipts import EvidenceReceipt
 from ..security.ssrf import safe_http_post
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import CruxStore
 
 MAX_DAILY_OPPORTUNITY_ALERTS = 3
 MIN_INSTANT_ALERT_SCORE = Decimal("80")
@@ -45,7 +45,7 @@ async def deliver_delta_brief(
     domain: str,
     brief_text: str,
     receipt_ids: list[str],
-    store: BiTemporalStore,
+    store: CruxStore,
     dry_run: bool = False,
     reply_markup: dict[str, Any] | None = None,
 ) -> AlertDeliveryResult:
@@ -172,7 +172,7 @@ def format_opportunity_alert_brief(setup: OpportunitySetup) -> str:
 async def deliver_opportunity_alert(
     *,
     setup: OpportunitySetup,
-    store: BiTemporalStore,
+    store: CruxStore,
     receipt_store: dict[str, EvidenceReceipt] | None = None,
     dry_run: bool = False,
     now: datetime | None = None,

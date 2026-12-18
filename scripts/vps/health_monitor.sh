@@ -62,6 +62,12 @@ CONTAINERS=(
   "${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
   "$(resolve_caddy_container)"
 )
+if docker inspect "${CRUX_WORKER_CONTAINER:-crux-crux-worker-1}" >/dev/null 2>&1; then
+  CONTAINERS=("${CRUX_WORKER_CONTAINER:-crux-crux-worker-1}" "${CONTAINERS[@]}")
+fi
+if docker inspect "${CRUX_POSTGRES_CONTAINER:-crux-postgres-1}" >/dev/null 2>&1; then
+  CONTAINERS=("${CRUX_POSTGRES_CONTAINER:-crux-postgres-1}" "${CONTAINERS[@]}")
+fi
 if docker inspect "${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}" >/dev/null 2>&1; then
   CONTAINERS=("${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}" "${CONTAINERS[@]}")
 fi

@@ -37,7 +37,7 @@ from ..schemas.opportunity import (
     SignalEngine,
 )
 from ..schemas.receipts import EvidenceReceipt
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import get_store
 from .bear_check import run_blind_bear_check
 from .fee_breakouts import scan_fee_breakouts
 from .gov_catalysts import scan_governance_catalysts
@@ -335,7 +335,7 @@ async def run_opportunity_scan(
     now = datetime.now(timezone.utc)
     reg = load_registry(vault_dir)
     bridge = RegistryBridge.from_registry(reg)
-    store = BiTemporalStore(db_path)
+    store = get_store(db_path)
     ledger = HashChainLedger(ledger_path)
 
     # 1. Fetch universes + 24h-cached DefiLlama protocol catalog in parallel (235 perps + 3,450+ protocols)

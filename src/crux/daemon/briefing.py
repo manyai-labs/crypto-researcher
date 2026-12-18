@@ -29,7 +29,7 @@ from ..ratchet.contagion_graph import ContagionGraph
 from ..registry import load_registry
 from ..schemas.identity import CanonicalAsset
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import get_store
 from .notifier import AlertDeliveryResult, deliver_delta_brief
 
 _AUTOPILOT_LOCK = asyncio.Lock()
@@ -43,7 +43,7 @@ def analyze_portfolio(
 ) -> dict[str, Any]:
     """Evaluate all user-pinned holdings/watch items plus shared Portfolio Domino Risk chokepoints."""
     reg = load_registry(vault_dir)
-    store = BiTemporalStore(db_path)
+    store = get_store(db_path)
     pinned = store.list_portfolio()
 
     holdings: list[dict[str, Any]] = []
@@ -121,7 +121,7 @@ def build_daily_morning_brief(
     """Build a crisp <=120-word Telegram Morning Brief + structured metadata (deterministic, zero LLM)."""
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     portfolio = analyze_portfolio(vault_dir=vault_dir, db_path=db_path)
-    store = BiTemporalStore(db_path)
+    store = get_store(db_path)
     budget = store.get_daily_budget()
 
     # Read ledger calibration + opportunity engine attribution cleanly
@@ -354,7 +354,7 @@ async def run_daily_autopilot(
             graded_opp_count=graded_opp_count,
         )
 
-        store = BiTemporalStore(db_path)
+        store = get_store(db_path)
         if commit_resolutions:
             try:
                 meta["retention_pruned"] = store.prune_old_runtime_rows(retention_days=30)

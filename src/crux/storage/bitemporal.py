@@ -294,6 +294,13 @@ class BiTemporalStore:
                     updated_at_utc TEXT NOT NULL,
                     PRIMARY KEY (engine, direction, source)
                 );
+
+                CREATE TABLE IF NOT EXISTS live_mark_prices (
+                    symbol TEXT PRIMARY KEY,
+                    price_usd TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'hl_ws',
+                    updated_at_utc TEXT NOT NULL
+                );
                 """
             )
             # Non-destructive serialized schema migrations for existing runtime DBs
@@ -1931,6 +1938,57 @@ class BiTemporalStore:
             "event_log_pruned": pruned_events,
             "whale_snapshots_pruned": pruned_whales,
         }
+
+    @property
+    def backend_name(self) -> str:
+        return "sqlite"
+
+    def upsert_live_mark_prices(
+        self,
+        marks: dict[str, Decimal],
+        *,
+        source: str = "hl_ws",
+        updated_at_utc: datetime | None = None,
+    ) -> int:
+        if not marks:
+            return 0
+        ts = (updated_at_utc or datetime.now(timezone.utc)).isoformat()
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO live_mark_prices (symbol, price_usd, source, updated_at_utc)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    price_usd = excluded.price_usd,
+                    source = excluded.source,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                [(sym.strip().upper(), str(px), source, ts) for sym, px in marks.items() if px > Decimal("0")],
+            )
+        return len(marks)
+
+    def get_live_mark_prices(
+        self,
+        *,
+        max_age_sec: int = 120,
+        now: datetime | None = None,
+    ) -> dict[str, Decimal]:
+        ref = now or datetime.now(timezone.utc)
+        cutoff = (ref - timedelta(seconds=max(1, max_age_sec))).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT symbol, price_usd FROM live_mark_prices WHERE updated_at_utc >= ?",
+                (cutoff,),
+            ).fetchall()
+        out: dict[str, Decimal] = {}
+        for r in rows:
+            try:
+                px = Decimal(str(r["price_usd"]))
+                if px > Decimal("0"):
+                    out[str(r["symbol"]).upper()] = px
+            except InvalidOperation:
+                continue
+        return out
 
     @staticmethod
     def _row_to_claim(row: sqlite3.Row) -> BiTemporalClaim:

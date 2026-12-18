@@ -956,3 +956,38 @@ def dashboard_command(
     )
     console.print(f"[green]Crux Intelligence Console running at[/green] http://{host}:{port}")
     uvicorn.run(dash_app, host=host, port=port, log_level="info")
+
+
+@app.command("worker")
+def worker_command(
+    vault_dir: Path = typer.Option(Path("crux-vault"), help="Path to crux-vault"),
+    ledger_path: Path = typer.Option(Path(".crux-runtime/ledger/ledger.jsonl")),
+    db_path: Path = typer.Option(Path(".crux-runtime/crux.db")),
+    shadow_db_path: Path = typer.Option(Path(".crux-runtime/shadow_ratchet.db")),
+    database_url: str | None = typer.Option(None, "--database-url", help="Optional PostgreSQL/TimescaleDB DSN (defaults to CRUX_DATABASE_URL)"),
+    interval_sec: int = typer.Option(300, "--interval-sec", help="Tier-0 watchdog sweep interval in seconds"),
+    scan_interval_sec: int = typer.Option(900, "--scan-interval-sec", help="Opportunities scan interval in seconds"),
+    scope: str = typer.Option("portfolio", "--scope", help="Watchdog scope: portfolio | all"),
+    notify: bool = typer.Option(True, "--notify/--no-notify", help="Enable live Telegram/Discord alert delivery"),
+    ws: bool = typer.Option(True, "--ws/--no-ws", help="Enable persistent Hyperliquid WebSocket allMids streaming"),
+) -> None:
+    """Run the dedicated Crux background worker (Hyperliquid WS, scanner, triggers, watchdog, Telegram poller)."""
+    from .worker.main import CruxWorker
+
+    worker = CruxWorker(
+        vault_dir=vault_dir,
+        ledger_path=ledger_path,
+        db_path=db_path,
+        shadow_db_path=shadow_db_path,
+        database_url=database_url,
+        watchdog_interval_sec=interval_sec,
+        scan_interval_sec=scan_interval_sec,
+        scope=scope,
+        notify=notify,
+        enable_ws=ws,
+    )
+    console.print(
+        f"[green]Crux Dedicated Worker starting[/green] (ws={ws}, notify={notify}, scope={scope}, "
+        f"scan={scan_interval_sec}s, watchdog={interval_sec}s)"
+    )
+    asyncio.run(worker.run())

@@ -24,7 +24,8 @@ from ..opportunities.universe import make_canonical_asset_for_signal, to_decimal
 from ..schemas.identity import CanonicalAsset
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
 from ..security.ssrf import safe_http_get, safe_http_post
-from ..storage.bitemporal import BiTemporalStore, compute_trade_pnl_decimal
+from ..storage.bitemporal import compute_trade_pnl_decimal
+from ..storage.factory import CruxStore
 
 _SCRIPT_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).exists() else "0" * 64
 
@@ -36,7 +37,7 @@ def _authorized_chat_id() -> str:
 
 def _make_copilot_receipt(
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     slug: str,
     source_id: str,
     metrics: dict[str, str],
@@ -63,7 +64,7 @@ def _make_copilot_receipt(
     return rcpt
 
 
-def _hydrate_stored_receipts(store: BiTemporalStore, receipt_ids: list[str], *, now: datetime) -> dict[str, EvidenceReceipt]:
+def _hydrate_stored_receipts(store: CruxStore, receipt_ids: list[str], *, now: datetime) -> dict[str, EvidenceReceipt]:
     """Load persisted EvidenceReceipts from SQLite for Gate D2 verification of cited setup critiques."""
     out: dict[str, EvidenceReceipt] = {}
     for rid in receipt_ids:
@@ -159,7 +160,7 @@ async def _answer_callback_query(callback_id: str, text: str, *, dry_run: bool =
 
 
 async def _build_pnl_summary_text(
-    store: BiTemporalStore, *, now: datetime
+    store: CruxStore, *, now: datetime
 ) -> tuple[str, dict[str, EvidenceReceipt]]:
     trades = store.list_journal_trades(status=None, limit=0)
     open_trades = [t for t in trades if t["status"] == "OPEN"]
@@ -237,7 +238,7 @@ async def _build_pnl_summary_text(
 async def handle_telegram_update(
     update: dict[str, Any],
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -440,7 +441,7 @@ async def handle_telegram_update(
 
 async def poll_telegram_updates_once(
     *,
-    store: BiTemporalStore,
+    store: CruxStore,
     dry_run: bool = False,
 ) -> int:
     """Non-blocking single poll of Telegram `getUpdates` for interactive buttons when webhook isn't set."""

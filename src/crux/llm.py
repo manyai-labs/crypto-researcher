@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from .security.doom_loop import DoomLoopBreaker
-from .storage.bitemporal import BiTemporalStore
+from .storage.factory import CruxStore, get_store
 
 
 class BudgetExceededError(RuntimeError):
@@ -74,9 +74,9 @@ async def chat_completion(
 
     daily_cap = float(os.getenv("CRUX_DAILY_BUDGET_USD", "10.0"))
     db_file = Path(budget_db_path) if budget_db_path is not None else Path(os.getenv("CRUX_BUDGET_DB_PATH", ".crux-runtime/crux.db"))
-    budget_store: BiTemporalStore | None = None
+    budget_store: CruxStore | None = None
     if os.getenv("CRUX_DISABLE_BUDGET_LEDGER", "").strip() != "1":
-        budget_store = BiTemporalStore(db_file)
+        budget_store = get_store(db_file)
 
     if use_litellm_gateway:
         base_url = os.getenv("LITELLM_BASE_URL", "http://127.0.0.1:4000").rstrip("/") + "/v1"

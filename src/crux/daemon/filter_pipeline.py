@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..schemas.receipts import EvidenceReceipt
-from ..storage.bitemporal import BiTemporalStore
+from ..storage.factory import CruxStore
 
 _CUSTODIAN_TOKENS = (
     "coinbase prime",
@@ -85,7 +85,7 @@ class MaterialityFilterPipeline:
 
     def __init__(
         self,
-        store: BiTemporalStore,
+        store: CruxStore,
         *,
         coalesce_window_sec: int = 900,
         min_materiality_z: float = 3.0,
