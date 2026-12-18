@@ -39,9 +39,10 @@ def test_landing_routes_fallback_built_bundle_and_asset_traversal_protection(tmp
 
     r_app = client_fb.get("/app")
     assert r_app.status_code == 200
-    assert "CRUX — Autonomous Crypto Forensic Console" in r_app.text
-    assert 'href="/"' in r_app.text
-    assert 'data-testid="link-back-overview"' in r_app.text
+    assert "CRUX v3 — Autonomous Crypto Intelligence Cockpit" in r_app.text
+    assert "/cockpit-assets/assets/" in r_app.text
+    assert "/static/vendor/lightweight-charts.standalone.production.js" in r_app.text
+    assert client_fb.get("/cockpit-assets/%2e%2e/index.html").status_code == 404
 
     # 3. Built landing bundle serves index.html at / and assets at /landing-assets/*
     built_landing = tmp_path / "static" / "landing"

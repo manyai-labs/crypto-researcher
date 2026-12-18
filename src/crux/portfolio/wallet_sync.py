@@ -27,7 +27,7 @@ from ..proxy.clients.evm_rpc import (
 )
 from ..proxy.clients.solana_rpc import _solana_rpc_with_fallback
 from ..proxy.clients.transport import proxy_aware_post
-from ..ratchet.contagion_graph import ContagionGraph
+from ..ratchet.contagion_graph import get_cached_contagion_snapshot
 from ..registry import ProtocolEntry, load_registry
 from ..schemas.identity import to_checksum_address
 from ..storage.factory import CruxStore
@@ -661,18 +661,9 @@ def compute_portfolio_risk_summary(
     held_slugs = set(exposure_by_slug.keys()) | set(pinned_slugs or [])
     contagion_blast: list[dict[str, Any]] = []
     if held_slugs:
-        graph: ContagionGraph | None = None
         try:
-            graph = ContagionGraph(":memory:")
-            graph.ingest_vault_shared_admins(vault_dir)
-            origin_candidates = [
-                str(r[0])
-                for r in graph.conn.execute(
-                    "SELECT DISTINCT source_node FROM contagion_edges ORDER BY source_node"
-                ).fetchall()
-            ]
-            for origin in origin_candidates:
-                hits, _ = graph.query_blast_radius(origin, max_hops=3)
+            snap = get_cached_contagion_snapshot(vault_dir, max_hops=3)
+            for origin, hits in snap.blast_by_origin.items():
                 affected = [h for h in hits if h.target_protocol in held_slugs]
                 if not affected:
                     continue
@@ -695,9 +686,6 @@ def compute_portfolio_risk_summary(
             )
         except Exception:
             contagion_blast = []
-        finally:
-            if graph is not None:
-                graph.conn.close()
 
     all_positions.sort(key=lambda p: _d(p.get("notional_usd")), reverse=True)
     liquidation_alerts.sort(key=lambda a: _d(a["liquidation_distance_pct"]))

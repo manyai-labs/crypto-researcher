@@ -25,7 +25,7 @@ from ..ledger.scoring import (
     compute_engine_attribution,
 )
 from ..ledger.store import HashChainLedger, LedgerTamperError
-from ..ratchet.contagion_graph import ContagionGraph
+from ..ratchet.contagion_graph import get_cached_contagion_snapshot
 from ..registry import load_registry
 from ..schemas.identity import CanonicalAsset
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
@@ -76,13 +76,10 @@ def analyze_portfolio(
     # Compute shared Domino Risk chokepoints affecting 2+ pinned tokens (or 1+ if only 1 pinned)
     shared_risks: list[dict[str, Any]] = []
     if pinned_slugs:
-        g = ContagionGraph()
-        g.ingest_vault_shared_admins(vault_dir)
-        g.ingest_registry_dependencies(vault_dir)
-        chokepoints = g.top_systemic_chokepoints(limit=20)
+        snap = get_cached_contagion_snapshot(vault_dir, max_hops=4)
         min_hits = 2 if len(pinned_slugs) >= 2 else 1
-        for node, _total_exposed, _cum in chokepoints:
-            hits, _ = g.query_blast_radius(node)
+        for node, _total_exposed, _cum in snap.chokepoints[:20]:
+            hits = snap.blast_by_origin.get(node, ())
             affected = [h for h in hits if h.target_protocol in pinned_slugs]
             if len(affected) >= min_hits:
                 max_exp = max(h.compounded_exposure for h in affected)

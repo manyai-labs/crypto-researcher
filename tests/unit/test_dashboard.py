@@ -32,13 +32,18 @@ def test_dashboard_html_and_core_api_endpoints(tmp_path: Path) -> None:
 
     r_html = client.get("/app")
     assert r_html.status_code == 200
-    assert "CRUX — Autonomous Crypto Forensic Console" in r_html.text
-    assert 'data-testid="link-back-overview"' in r_html.text
-    assert "contagion-svg" in r_html.text
-    assert "add-proto-drawer" in r_html.text
-    assert "btn-watchdog-nav" in r_html.text
-    assert "btn-propose-shadow" in r_html.text
-    assert "btn-draft-postmortem" in r_html.text
+    assert "CRUX v3 — Autonomous Crypto Intelligence Cockpit" in r_html.text
+    assert "/cockpit-assets/assets/" in r_html.text
+    assert "/static/vendor/lightweight-charts.standalone.production.js" in r_html.text
+    # Verify compiled cockpit JS/CSS assets serve cleanly from /cockpit-assets/
+    import re as _re
+
+    asset_matches = _re.findall(r'/cockpit-assets/(assets/[^"\']+)', r_html.text)
+    assert len(asset_matches) >= 2
+    for asset_rel in asset_matches[:2]:
+        r_asset = client.get(f"/cockpit-assets/{asset_rel}")
+        assert r_asset.status_code == 200
+        assert "immutable" in r_asset.headers.get("cache-control", "")
 
     # 2. Overview returns 50 protocols, intact ledger, and auth_enabled=False locally
     r_ov = client.get("/api/overview")
@@ -376,7 +381,7 @@ def test_dashboard_cookie_session_auth_flow_and_healthz(tmp_path: Path, monkeypa
     assert "crux_session" in r_ok.cookies
     r_app_ok = client.get("/app")
     assert r_app_ok.status_code == 200
-    assert "CRUX — Autonomous Crypto Forensic Console" in r_app_ok.text
+    assert "CRUX v3 — Autonomous Crypto Intelligence Cockpit" in r_app_ok.text
     r_login_redir = client.get("/login", follow_redirects=False)
     assert r_login_redir.status_code == 303 and r_login_redir.headers["location"] == "/app"
     r_open_redir = client.get("/login?next=https://evil.example/steal", follow_redirects=False)

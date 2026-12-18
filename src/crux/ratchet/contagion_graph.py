@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import duckdb
 
@@ -277,3 +279,94 @@ class ContagionGraph:
             scored.append((src, len(hits), total_exp))
         scored.sort(key=lambda x: (x[2], x[1]), reverse=True)
         return scored[:limit]
+
+
+@dataclass(frozen=True)
+class ContagionSnapshot:
+    edges: tuple[dict[str, Any], ...]
+    chokepoints: tuple[tuple[str, int, float], ...]
+    blast_by_origin: dict[str, tuple[ContagionHit, ...]]
+
+
+_CONTAGION_SNAPSHOT_LOCK = threading.Lock()
+_CONTAGION_SNAPSHOT_CACHE: dict[tuple[str, int], tuple[tuple[int, int, int], float, ContagionSnapshot]] = {}
+
+
+def _vault_contagion_fingerprint(vault_dir: Path) -> tuple[int, int, int]:
+    """Fast O(stat) fingerprint of registry.yaml + receipt files so cache auto-invalidates on any write."""
+    reg_path = vault_dir / "registry.yaml"
+    try:
+        reg_mtime = reg_path.stat().st_mtime_ns
+    except OSError:
+        reg_mtime = 0
+    proto_root = vault_dir / "protocols"
+    rcpt_count = 0
+    max_rcpt_mtime = 0
+    if proto_root.exists():
+        for rf in proto_root.glob("*/receipts/E-*.json"):
+            rcpt_count += 1
+            try:
+                mt = rf.stat().st_mtime_ns
+                if mt > max_rcpt_mtime:
+                    max_rcpt_mtime = mt
+            except OSError:
+                continue
+    return (reg_mtime, rcpt_count, max_rcpt_mtime)
+
+
+def get_cached_contagion_snapshot(
+    vault_dir: Path = Path("crux-vault"),
+    *,
+    max_hops: int = 4,
+    ttl_sec: float = 60.0,
+) -> ContagionSnapshot:
+    """Return a thread-safe, auto-invalidating ContagionSnapshot without redundant DuckDB/vault scans."""
+    resolved = Path(vault_dir).resolve()
+    cache_key = (str(resolved), max_hops)
+    fingerprint = _vault_contagion_fingerprint(resolved)
+    now_mono = time.monotonic()
+
+    with _CONTAGION_SNAPSHOT_LOCK:
+        cached = _CONTAGION_SNAPSHOT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == fingerprint and now_mono < cached[1]:
+            return cached[2]
+
+        g = ContagionGraph(":memory:")
+        try:
+            g.ingest_vault_shared_admins(resolved)
+            edge_rows = g.conn.execute(
+                "SELECT source_node, target_protocol, dependency_type, exposure_weight, evidence_note "
+                "FROM contagion_edges ORDER BY source_node, target_protocol, dependency_type"
+            ).fetchall()
+            edges = tuple(
+                {
+                    "source": str(r[0]),
+                    "target": str(r[1]),
+                    "type": str(r[2]),
+                    "weight": float(r[3]),
+                    "note": str(r[4]),
+                }
+                for r in edge_rows
+            )
+            sources = sorted({str(r[0]) for r in edge_rows})
+            blast_by_origin: dict[str, tuple[ContagionHit, ...]] = {}
+            scored: list[tuple[str, int, float]] = []
+            for src in sources:
+                hits, _ = g.query_blast_radius(src, max_hops=max_hops)
+                blast_by_origin[src] = tuple(hits)
+                total_exp = round(sum(h.compounded_exposure for h in hits), 3)
+                scored.append((src, len(hits), total_exp))
+            scored.sort(key=lambda x: (x[2], x[1]), reverse=True)
+            snap = ContagionSnapshot(
+                edges=edges,
+                chokepoints=tuple(scored),
+                blast_by_origin=blast_by_origin,
+            )
+        finally:
+            g.conn.close()
+
+        # Re-read fingerprint after build? Keep bounded cache size (at most 16 entries)
+        if len(_CONTAGION_SNAPSHOT_CACHE) >= 16:
+            _CONTAGION_SNAPSHOT_CACHE.clear()
+        _CONTAGION_SNAPSHOT_CACHE[cache_key] = (fingerprint, now_mono + ttl_sec, snap)
+        return snap

@@ -17,7 +17,7 @@ from ...cli import _run_audit_async
 from ...gates.citation_linter import lint_markdown_output
 from ...ledger.scoring import ResolvedForecast, compute_calibration_report
 from ...ledger.store import HashChainLedger, LedgerTamperError
-from ...ratchet.contagion_graph import ContagionEdge, ContagionGraph
+from ...ratchet.contagion_graph import get_cached_contagion_snapshot
 from ...ratchet.shadow_runner import ShadowRatchetStore
 from ...ratchet.simulator import run_mechanism_stress_simulation
 from ...registry import ProtocolEntry, append_protocol_to_registry, load_registry
@@ -299,37 +299,10 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
 
     @router.get("/api/contagion")
     def api_contagion(origin: str = Query("oracle:chainlink")) -> dict[str, Any]:
-        now_mono = time.monotonic()
-        with ctx.contagion_lock:
-            if ctx.contagion_cache["edges"] is None or now_mono >= float(ctx.contagion_cache["expires_at"]):
-                g_build = ContagionGraph()
-                try:
-                    g_build.ingest_vault_shared_admins(ctx.vault_dir)
-                    g_build.ingest_registry_dependencies(ctx.vault_dir)
-                    ctx.contagion_cache["chokepoints"] = g_build.top_systemic_chokepoints(limit=10)
-                    ctx.contagion_cache["edges"] = [
-                        {"source": r[0], "target": r[1], "type": r[2], "weight": float(r[3]), "note": r[4]}
-                        for r in g_build.conn.execute(
-                            "SELECT source_node, target_protocol, dependency_type, exposure_weight, evidence_note FROM contagion_edges"
-                        ).fetchall()
-                    ]
-                    ctx.contagion_cache["expires_at"] = now_mono + 30.0
-                finally:
-                    g_build.conn.close()
-            chokepoints = list(ctx.contagion_cache["chokepoints"] or [])
-            all_edges = list(ctx.contagion_cache["edges"] or [])
-
-        g = ContagionGraph(seed_defaults=False)
-        try:
-            g.add_edges(
-                [
-                    ContagionEdge(e["source"], e["target"], e["type"], float(e["weight"]), e["note"])
-                    for e in all_edges
-                ]
-            )
-            hits, elapsed_ms = g.query_blast_radius(origin)
-        finally:
-            g.conn.close()
+        t0 = time.perf_counter()
+        snap = get_cached_contagion_snapshot(ctx.vault_dir, max_hops=4)
+        hits = snap.blast_by_origin.get(origin, ())
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "origin": origin,
             "elapsed_ms": elapsed_ms,
@@ -343,8 +316,8 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
                 }
                 for h in hits
             ],
-            "chokepoints": [{"node": c[0], "exposed_count": c[1], "cumulative_exposure": c[2]} for c in chokepoints],
-            "edges": all_edges,
+            "chokepoints": [{"node": c[0], "exposed_count": c[1], "cumulative_exposure": c[2]} for c in snap.chokepoints[:10]],
+            "edges": list(snap.edges),
         }
 
     @router.post("/api/actions/audit/{slug}")

@@ -78,7 +78,12 @@ def build_ws_router(ctx: DashboardContext) -> APIRouter:
 
                 include_private_journal = _can_read_private_journal(websocket)
                 store = ctx.get_store()
-                marks = await resolve_live_marks_for_dashboard(store, use_rest_fallback=False)
+                worker = await asyncio.to_thread(ctx.get_worker_health_snapshot)
+                # Prefer worker-populated live_mark_prices; fall back to 30s-cached REST when no external worker is writing marks
+                marks = await resolve_live_marks_for_dashboard(
+                    store,
+                    use_rest_fallback=not bool(worker.get("worker_alive")),
+                )
                 journal_summary: dict[str, Any] | None = None
                 open_trades: list[dict[str, Any]] | None = None
                 open_syms: set[str] = set()
@@ -87,14 +92,13 @@ def build_ws_router(ctx: DashboardContext) -> APIRouter:
                         store=store,
                         status="OPEN",
                         live_prices=True,
-                        mark_overrides=marks,
+                        mark_overrides=marks if marks else None,
                     )
                     journal_summary = journal["summary"]
                     trades_list: list[dict[str, Any]] = list(journal["trades"])
                     open_trades = trades_list
                     open_syms = {str(t["asset_symbol"]).upper() for t in trades_list}
 
-                worker = await asyncio.to_thread(ctx.get_worker_health_snapshot)
                 featured_syms = open_syms | {"BTC", "ETH", "SOL", "HYPE", "TAO", "AAVE"}
                 filtered_marks: dict[str, str] = {
                     sym: str(px) for sym, px in marks.items() if sym in featured_syms

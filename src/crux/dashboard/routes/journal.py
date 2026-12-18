@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 
-from ...opportunities.charts import fetch_live_hl_mark_prices, parse_invalidation_price_decimal
+from ...opportunities.charts import parse_invalidation_price_decimal
 from ...opportunities.paper_trader import auto_log_paper_trades
 from ...opportunities.universe import to_decimal
 from ..context import (
@@ -95,9 +95,9 @@ def build_journal_router(ctx: DashboardContext) -> APIRouter:
     ) -> dict[str, Any]:
         parsed_size = parse_optional_positive_decimal(size_usd, field_name="size_usd")
         parsed_score = Decimal(str(min_score)) if min_score is not None else None
-        live_marks = await fetch_live_hl_mark_prices(use_cache=False)
+        store = ctx.get_store()
+        live_marks = await resolve_live_marks_for_dashboard(store, use_rest_fallback=True)
         async with ctx.watchdog_ctrl.scan_lock:
-            store = ctx.get_store()
             opened = auto_log_paper_trades(
                 store=store,
                 live_mark_prices=live_marks,
@@ -126,8 +126,13 @@ def build_journal_router(ctx: DashboardContext) -> APIRouter:
         if explicit_exit is not None:
             exit_px = explicit_exit
         else:
-            live_map = await fetch_live_hl_mark_prices(use_cache=False)
-            exit_px = live_map.get(str(existing["asset_symbol"]).upper(), Decimal("0"))
+            sym_upper = str(existing["asset_symbol"]).upper()
+            live_map = await resolve_live_marks_for_dashboard(
+                store,
+                use_rest_fallback=True,
+                required_symbols={sym_upper},
+            )
+            exit_px = live_map.get(sym_upper, Decimal("0"))
         if exit_px <= Decimal("0") or exit_px > _MAX_JOURNAL_USD:
             raise HTTPException(status_code=400, detail="Could not fetch live exit price; pass explicit exit_price_usd")
         try:
