@@ -40,6 +40,7 @@ TABLES_AND_PKS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("market_feature_snapshots", ("snapshot_id",)),
     ("engine_leg_policy", ("engine", "direction", "source")),
     ("live_mark_prices", ("symbol",)),
+    ("wallet_links", ("wallet_id",)),
 )
 
 
@@ -87,7 +88,7 @@ def migrate_sqlite_to_postgres(
 
     try:
         with pg_store._pool.connection() as pg_conn:
-            for table, pks in TABLES_AND_PKS:
+            for table, _pks in TABLES_AND_PKS:
                 exists = src_conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
                 ).fetchone()
@@ -115,8 +116,8 @@ def migrate_sqlite_to_postgres(
 
                 col_sql = ", ".join(cols)
                 ph_sql = ", ".join("%s" for _ in cols)
-                pk_sql = ", ".join(pks)
-                insert_sql = f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql}) ON CONFLICT ({pk_sql}) DO NOTHING"
+                # Omit target column list so secondary UNIQUE constraints (e.g. wallet_links(chain_type, address)) never abort cutover
+                insert_sql = f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql}) ON CONFLICT DO NOTHING"
                 values_batch: list[tuple[Any, ...]] = []
                 for row in src_rows:
                     vals: list[Any] = []

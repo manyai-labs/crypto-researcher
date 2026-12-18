@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..schemas.claims import BiTemporalClaim
+from ..schemas.identity import to_checksum_address
 from ..schemas.opportunity import OpportunitySetup
 from ..schemas.receipts import EvidenceReceipt
 
@@ -306,6 +308,19 @@ class BiTemporalStore:
                     source TEXT NOT NULL DEFAULT 'hl_ws',
                     updated_at_utc TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS wallet_links (
+                    wallet_id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    chain_type TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    last_synced_utc TEXT,
+                    last_snapshot_json TEXT,
+                    UNIQUE(chain_type, address)
+                );
+                CREATE INDEX IF NOT EXISTS idx_wallet_links_chain
+                    ON wallet_links(chain_type, created_at_utc DESC);
                 """
             )
             # Non-destructive serialized schema migrations for existing runtime DBs
@@ -1785,10 +1800,15 @@ class BiTemporalStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim_sql = f"LIMIT {int(limit)}" if limit > 0 else ""
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM market_feature_snapshots {where_sql} ORDER BY captured_at_utc ASC {lim_sql}",
-                tuple(params),
-            ).fetchall()
+            # Select the newest `limit` rows so production >2000 rows never starves candle backtesting, then sort ascending
+            rows = list(
+                reversed(
+                    conn.execute(
+                        f"SELECT * FROM market_feature_snapshots {where_sql} ORDER BY captured_at_utc DESC {lim_sql}",
+                        tuple(params),
+                    ).fetchall()
+                )
+            )
         return [
             {
                 "snapshot_id": str(r["snapshot_id"]),
@@ -2004,6 +2024,129 @@ class BiTemporalStore:
             except InvalidOperation:
                 continue
         return out
+
+    def list_open_unlock_setups_for_symbols(
+        self,
+        symbols: list[str],
+        *,
+        max_days_away: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Query open setups carrying upcoming unlock cliffs strictly for held symbols (before any limit)."""
+        clean_syms = sorted({s.strip().upper() for s in symbols if s and s.strip()})
+        if not clean_syms:
+            return []
+        placeholders = ", ".join("?" for _ in clean_syms)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM opportunity_setups
+                WHERE status = 'OPEN'
+                  AND UPPER(asset_symbol) IN ({placeholders})
+                  AND unlock_days_away IS NOT NULL
+                  AND unlock_days_away <= ?
+                ORDER BY unlock_days_away ASC, CAST(score AS REAL) DESC
+                """,
+                (*clean_syms, int(max_days_away)),
+            ).fetchall()
+        return [self._row_to_opportunity_dict(r) for r in rows]
+
+    # --- Read-Only Multi-Chain Wallet Links (CRUX-36) ---
+    def upsert_wallet_link(
+        self,
+        *,
+        label: str,
+        chain_type: str,
+        address: str,
+        created_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        norm_chain = chain_type.strip().lower()
+        if norm_chain not in {"hyperliquid", "evm", "solana"}:
+            raise ValueError(f"Unsupported chain_type: {chain_type!r}")
+        clean_addr = address.strip()
+        if norm_chain in {"hyperliquid", "evm"} and clean_addr.startswith("0x") and len(clean_addr) == 42:
+            clean_addr = to_checksum_address(clean_addr)
+        clean_label = (label.strip() or f"{norm_chain.title()} Wallet")[:80]
+        wid = "WLT-" + hashlib.sha256(f"{norm_chain}:{clean_addr}".encode("utf-8")).hexdigest()[:12]
+        ts = (created_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO wallet_links (wallet_id, label, chain_type, address, created_at_utc)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chain_type, address) DO UPDATE SET
+                    label = excluded.label
+                """,
+                (wid, clean_label, norm_chain, clean_addr, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM wallet_links WHERE chain_type = ? AND address = ?",
+                (norm_chain, clean_addr),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_wallet_dict(row)
+
+    def list_wallet_links(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM wallet_links ORDER BY created_at_utc ASC, wallet_id ASC"
+            ).fetchall()
+        return [self._row_to_wallet_dict(r) for r in rows]
+
+    def get_wallet_link(self, wallet_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM wallet_links WHERE wallet_id = ?", (wallet_id,)).fetchone()
+        return self._row_to_wallet_dict(row) if row is not None else None
+
+    def update_wallet_snapshot(
+        self,
+        wallet_id: str,
+        snapshot: dict[str, Any],
+        *,
+        synced_at_utc: datetime | None = None,
+        expected_created_at_utc: str | None = None,
+    ) -> dict[str, Any]:
+        ts = (synced_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        payload = json.dumps(snapshot, sort_keys=True)
+        with self._connect() as conn:
+            if expected_created_at_utc is not None:
+                cur = conn.execute(
+                    "UPDATE wallet_links SET last_synced_utc = ?, last_snapshot_json = ? WHERE wallet_id = ? AND created_at_utc = ?",
+                    (ts, payload, wallet_id, expected_created_at_utc),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE wallet_links SET last_synced_utc = ?, last_snapshot_json = ? WHERE wallet_id = ?",
+                    (ts, payload, wallet_id),
+                )
+            if cur.rowcount == 0:
+                raise KeyError(f"Wallet '{wallet_id}' not found or was replaced during sync")
+            row = conn.execute("SELECT * FROM wallet_links WHERE wallet_id = ?", (wallet_id,)).fetchone()
+        assert row is not None
+        return self._row_to_wallet_dict(row)
+
+    def delete_wallet_link(self, wallet_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM wallet_links WHERE wallet_id = ?", (wallet_id,))
+        return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_wallet_dict(row: sqlite3.Row) -> dict[str, Any]:
+        snap: dict[str, Any] | None = None
+        if row["last_snapshot_json"]:
+            try:
+                parsed = json.loads(row["last_snapshot_json"])
+                snap = parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                snap = None
+        return {
+            "wallet_id": str(row["wallet_id"]),
+            "label": str(row["label"]),
+            "chain_type": str(row["chain_type"]),
+            "address": str(row["address"]),
+            "created_at_utc": str(row["created_at_utc"]),
+            "last_synced_utc": row["last_synced_utc"],
+            "snapshot": snap,
+        }
 
     @staticmethod
     def _row_to_claim(row: sqlite3.Row) -> BiTemporalClaim:
