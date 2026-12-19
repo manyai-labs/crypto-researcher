@@ -111,7 +111,7 @@ async def test_worker_ws_ticks_persist_marks_trigger_tp1_and_publish_heartbeat(t
     updated = store.get_journal_trade(tr["trade_id"])
     assert updated is not None
     assert updated["tp1_hit_at_utc"] is not None
-    assert Decimal(updated["invalidation_price_usd"]) == Decimal("100")  # trailed to breakeven!
+    assert Decimal(updated["invalidation_price_usd"]) == Decimal("100.25")  # trailed to fee-covered breakeven!
 
     # Verify /api/worker/health exposes live heartbeat + backend
     app = create_dashboard_app(

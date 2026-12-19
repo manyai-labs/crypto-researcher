@@ -459,24 +459,24 @@ def compute_hl_scaled_levels_decimal(
     direction: SetupDirection,
     atr_1h_pct: Decimal | None = None,
 ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
-    """Compute ATR-adaptive stop buffer (4.5%-10% when ATR known, else 6%-12%), stop, TP1 (+1R), TP2 (+2.5R)."""
+    """Compute ATR-adaptive stop buffer (3.0%-7.5% when ATR known, else 5.0%-8.0%), stop, TP1 (+1.0R), TP2 (+2.2R)."""
     if atr_1h_pct is not None and atr_1h_pct > Decimal("0"):
-        raw_buf = (atr_1h_pct * Decimal("4.0")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
-        buffer_pct = max(Decimal("4.5"), min(Decimal("10.0"), raw_buf))
+        raw_buf = (atr_1h_pct * Decimal("3.2")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+        buffer_pct = max(Decimal("3.0"), min(Decimal("7.5"), raw_buf))
     else:
-        vol_add = (abs(change_24h_pct) * Decimal("0.5")).quantize(Decimal("0.5"), rounding=ROUND_HALF_EVEN)
-        buffer_pct = max(Decimal("6.0"), min(Decimal("12.0"), Decimal("6.0") + vol_add)).quantize(
+        vol_add = (abs(change_24h_pct) * Decimal("0.35")).quantize(Decimal("0.5"), rounding=ROUND_HALF_EVEN)
+        buffer_pct = max(Decimal("5.0"), min(Decimal("8.0"), Decimal("5.0") + vol_add)).quantize(
             Decimal("0.1"), rounding=ROUND_HALF_EVEN
         )
     buf_frac = buffer_pct / Decimal("100")
     if direction == SetupDirection.SHORT:
         stop_px = mark_price_usd * (Decimal("1") + buf_frac)
         tp1_px = max(mark_price_usd * Decimal("0.15"), mark_price_usd * (Decimal("1") - buf_frac))
-        tp2_px = max(mark_price_usd * Decimal("0.10"), mark_price_usd * (Decimal("1") - (buf_frac * Decimal("2.5"))))
+        tp2_px = max(mark_price_usd * Decimal("0.10"), mark_price_usd * (Decimal("1") - (buf_frac * Decimal("2.2"))))
     else:
         stop_px = mark_price_usd * (Decimal("1") - buf_frac)
         tp1_px = mark_price_usd * (Decimal("1") + buf_frac)
-        tp2_px = mark_price_usd * (Decimal("1") + (buf_frac * Decimal("2.5")))
+        tp2_px = mark_price_usd * (Decimal("1") + (buf_frac * Decimal("2.2")))
     return buffer_pct, stop_px, tp1_px, tp2_px
 
 
@@ -511,6 +511,7 @@ def evaluate_hl_whale_and_squeeze_signals(
     min_depth_2pct_usd: Decimal = DEFAULT_MIN_HL_DEPTH_2PCT_USD,
     delta_by_coin: dict[str, tuple[Decimal | None, Decimal | None]] | None = None,
     atr_by_coin: dict[str, Decimal] | None = None,
+    trend_by_coin: dict[str, dict[str, str]] | None = None,
     btc_regime: str = "CHOP_NEUTRAL",
     now: datetime | None = None,
 ) -> list[OpportunitySignal]:
@@ -576,17 +577,29 @@ def evaluate_hl_whale_and_squeeze_signals(
         if best_dir is None:
             continue
 
-        # Compute whale flow-delta adjustment (rewards fresh directional inflows; penalizes active unwinds)
+        # Compute whale flow-delta adjustment (rewards fresh directional inflows; penalizes unwinds & static basis shorts)
         flow_delta_pts = Decimal("0.0")
+        static_short_hedge_penalty = Decimal("0.0")
         if d4h is not None or d24h is not None:
             aligned_4h = (d4h if best_dir == SetupDirection.LONG else (-d4h)) if d4h is not None else Decimal("0")
             aligned_24h = (d24h if best_dir == SetupDirection.LONG else (-d24h)) if d24h is not None else Decimal("0")
-            if aligned_4h >= Decimal("2000000") or aligned_24h >= Decimal("5000000"):
+            if aligned_4h >= Decimal("1500000") or aligned_24h >= Decimal("4000000"):
                 flow_delta_pts = Decimal("10.0")
             elif aligned_4h >= Decimal("500000") or aligned_24h >= Decimal("1500000"):
                 flow_delta_pts = Decimal("6.0")
             elif aligned_4h <= Decimal("-1000000") or aligned_24h <= Decimal("-2500000"):
-                flow_delta_pts = Decimal("-10.0")
+                flow_delta_pts = Decimal("-12.0")
+            # Basis-trade / spot-hedged static short dampener: require BOTH 4h & 24h windows measured so missing history never penalizes
+            if (
+                best_dir == SetupDirection.SHORT
+                and funding < Decimal("3.5")
+                and d4h is not None
+                and d24h is not None
+                and aligned_4h < Decimal("500000")
+                and aligned_24h < Decimal("1500000")
+            ):
+                static_short_hedge_penalty = Decimal("-12.0")
+                flow_delta_pts = min(flow_delta_pts, static_short_hedge_penalty)
 
         # BTC macro regime conditioning (dampens counter-trend squeezes unless extreme crowding confirms)
         regime_adj_pts = Decimal("0.0")
@@ -600,6 +613,29 @@ def evaluate_hl_whale_and_squeeze_signals(
                 regime_adj_pts = Decimal("-8.0")
             elif best_dir == SetupDirection.SHORT:
                 regime_adj_pts = Decimal("3.0")
+
+        # Hard 1h Asset Structure & Trend-Alignment Filter (stops shorting breakouts & rewards aligned momentum)
+        trend_info = (trend_by_coin or {}).get(mkt.coin)
+        trend_state = str((trend_info or {}).get("trend_state") or "NEUTRAL").strip().upper()
+        trend_adj_pts = Decimal("0.0")
+        if best_dir == SetupDirection.SHORT:
+            if trend_state == "STRONG_UPTREND":
+                trend_adj_pts = Decimal("-14.0")
+            elif trend_state == "UPTREND":
+                trend_adj_pts = Decimal("-7.0")
+            elif trend_state == "DOWNTREND":
+                trend_adj_pts = Decimal("4.0")
+            elif trend_state == "STRONG_DOWNTREND":
+                trend_adj_pts = Decimal("6.0")
+        else:
+            if trend_state == "STRONG_DOWNTREND":
+                trend_adj_pts = Decimal("-10.0") if funding > Decimal("-1.5") else Decimal("-3.0")
+            elif trend_state == "DOWNTREND":
+                trend_adj_pts = Decimal("-4.0") if funding > Decimal("-1.5") else Decimal("0.0")
+            elif trend_state == "UPTREND":
+                trend_adj_pts = Decimal("4.0")
+            elif trend_state == "STRONG_UPTREND":
+                trend_adj_pts = Decimal("6.0")
 
         entry, linkage = bridge.match_hl_coin(mkt.coin)
         slug = entry.slug if entry is not None else None
@@ -634,8 +670,13 @@ def evaluate_hl_whale_and_squeeze_signals(
             "whale_flip_threshold_pct": "0",
             "btc_regime": btc_regime,
             "whale_flow_delta_pts": str(flow_delta_pts),
+            "static_short_hedge_penalty": str(static_short_hedge_penalty),
             "regime_adj_pts": str(regime_adj_pts),
+            "trend_state": trend_state,
+            "trend_adj_pts": str(trend_adj_pts),
         }
+        if trend_info and trend_info.get("slope_12h_pct"):
+            metrics["trend_slope_12h_pct"] = str(trend_info["slope_12h_pct"])
         if atr_1h is not None:
             metrics["atr_1h_pct"] = str(atr_1h)
         if depth_2pct is not None:
@@ -674,6 +715,7 @@ def evaluate_hl_whale_and_squeeze_signals(
         if d4h is not None and abs(d4h) >= Decimal("100000"):
             d_sign = "+" if d4h > Decimal("0") else "-"
             delta_note = f", 4h whale flow {d_sign}${abs(d4h):,.0f}"
+        trend_note = f", structure {trend_state.replace('_', ' ').lower()}" if trend_state != "NEUTRAL" else ""
 
         if best_dir == SetupDirection.LONG:
             whale_txt = (
@@ -681,7 +723,7 @@ def evaluate_hl_whale_and_squeeze_signals(
                 if has_whale and agg is not None
                 else "Short-squeeze funding setup"
             )
-            summary = f"{whale_txt}; 8h funding {funding} bps, OI ${mkt.open_interest_usd:,.0f}, 24h vol ${mkt.day_volume_usd:,.0f} [{rid}]."
+            summary = f"{whale_txt}; 8h funding {funding} bps, OI ${mkt.open_interest_usd:,.0f}, 24h vol ${mkt.day_volume_usd:,.0f}{trend_note} [{rid}]."
             invalidation = InvalidationRule(
                 condition=f"Invalidated if {mkt.coin} closes below ${stop_str} ({buffer_pct}% stop) or top-whale net skew flips below 0%",
                 metric="invalidation_stop_price_usd",
@@ -694,7 +736,7 @@ def evaluate_hl_whale_and_squeeze_signals(
                 if has_whale and agg is not None
                 else "Overcrowded long funding setup"
             )
-            summary = f"{whale_txt}; 8h funding {funding} bps, OI ${mkt.open_interest_usd:,.0f}, 24h vol ${mkt.day_volume_usd:,.0f} [{rid}]."
+            summary = f"{whale_txt}; 8h funding {funding} bps, OI ${mkt.open_interest_usd:,.0f}, 24h vol ${mkt.day_volume_usd:,.0f}{trend_note} [{rid}]."
             short_clause = (
                 "or 8h funding normalizes below +1.0 bps"
                 if funding >= Decimal("3.5")
@@ -746,7 +788,7 @@ async def scan_hyperliquid_whales(
     use_cache: bool = True,
 ) -> tuple[list[OpportunitySignal], dict[str, Any]]:
     """Run live $0 archetype-filtered Hyperliquid Top-50 whale flow-delta + funding/OI squeeze scan."""
-    from .charts import fetch_asset_mini_chart
+    from .charts import classify_asset_trend_from_candles, fetch_asset_mini_chart
 
     now = datetime.now(timezone.utc)
     if liquid_markets is None:
@@ -867,41 +909,53 @@ async def scan_hyperliquid_whales(
         btc_regime=btc_regime,
         now=now,
     )
-    candidate_coins = [s.asset_symbol for s in prelim[:18]]
+    candidate_coins = [s.asset_symbol for s in prelim[:36]]
+    probed_coin_set = set(candidate_coins)
     depth_by_coin: dict[str, Decimal] = {}
     atr_by_coin: dict[str, Decimal] = {}
+    trend_by_coin: dict[str, dict[str, str]] = {}
     if candidate_coins:
         sem = asyncio.Semaphore(6)
 
-        async def _probe(c: str) -> tuple[str, Decimal | None, Decimal | None]:
+        async def _probe(c: str) -> tuple[str, Decimal | None, Decimal | None, dict[str, str] | None]:
             async with sem:
                 depth_res, chart_res = await asyncio.gather(
                     _probe_l2_depth_2pct(c),
-                    fetch_asset_mini_chart(symbol=c, interval="1h", hours=48, use_cache=True),
+                    fetch_asset_mini_chart(symbol=c, interval="1h", hours=72, use_cache=True),
                     return_exceptions=True,
                 )
                 depth_v = depth_res if isinstance(depth_res, Decimal) else None
                 atr_v: Decimal | None = None
+                trend_v: dict[str, str] | None = None
                 if isinstance(chart_res, dict):
-                    try:
-                        raw_candles = chart_res.get("candles")
-                        if isinstance(raw_candles, list):
+                    raw_candles = chart_res.get("candles")
+                    if isinstance(raw_candles, list):
+                        try:
                             atr_v = compute_atr_pct_from_candles(raw_candles)
-                    except Exception:
-                        atr_v = None
-                return c, depth_v, atr_v
+                        except Exception:
+                            atr_v = None
+                        try:
+                            cand_trend = classify_asset_trend_from_candles(raw_candles)
+                            if cand_trend.get("sufficient_history") == "true":
+                                trend_v = cand_trend
+                        except Exception:
+                            trend_v = None
+                return c, depth_v, atr_v, trend_v
 
         probed = await asyncio.gather(*(_probe(c) for c in candidate_coins), return_exceptions=True)
         for item in probed:
             if isinstance(item, tuple):
-                c_sym, d_val, a_val = item
+                c_sym, d_val, a_val, t_val = item
                 if d_val is not None:
                     depth_by_coin[c_sym] = d_val
                 if a_val is not None:
                     atr_by_coin[c_sym] = a_val
+                if t_val is not None:
+                    trend_by_coin[c_sym] = t_val
 
+    probed_markets = [m for m in liquid_markets if m.coin in probed_coin_set] if probed_coin_set else liquid_markets
     final_signals = evaluate_hl_whale_and_squeeze_signals(
-        liquid_markets=liquid_markets,
+        liquid_markets=probed_markets,
         whale_aggs=whale_aggs,
         depth_by_coin=depth_by_coin,
         bridge=bridge,
@@ -909,6 +963,7 @@ async def scan_hyperliquid_whales(
         min_depth_2pct_usd=min_depth_2pct_usd,
         delta_by_coin=delta_by_coin,
         atr_by_coin=atr_by_coin,
+        trend_by_coin=trend_by_coin,
         btc_regime=btc_regime,
         now=now,
     )
@@ -920,6 +975,7 @@ async def scan_hyperliquid_whales(
         "whale_deltas_computed": len(delta_by_coin),
         "l2_books_verified": len(depth_by_coin),
         "atr_calibrated_coins": len(atr_by_coin),
+        "trend_classified_coins": len(trend_by_coin),
         "btc_regime": btc_regime,
         "cache_hit": cache_hit,
     }

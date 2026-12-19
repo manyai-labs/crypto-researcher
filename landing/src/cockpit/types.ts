@@ -157,8 +157,11 @@ export interface JournalTrade {
   direction: string;
   entry_price_usd: string;
   invalidation_price_usd: string | null;
+  initial_stop_price_usd?: string | null;
   tp1_price_usd: string | null;
   target_price_usd: string | null;
+  peak_favorable_price_usd?: string | null;
+  stop_ratchet_stage?: string | null;
   size_usd: string | null;
   remaining_size_usd?: string | null;
   trade_mode: string;

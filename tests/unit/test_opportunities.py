@@ -180,7 +180,7 @@ def test_hl_whales_aggregation_and_fee_breakouts_scoring() -> None:
     top = setups[0]
     assert top.primary_engine == SignalEngine.MULTI_ENGINE
     assert top.score >= Decimal("80")
-    assert top.sub_scores.confluence_pts == Decimal("12.0")
+    assert top.sub_scores.confluence_pts == Decimal("15.0")
 
 
 @pytest.mark.asyncio
