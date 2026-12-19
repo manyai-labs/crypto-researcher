@@ -375,7 +375,9 @@ class BiTemporalStore:
                     """
                     UPDATE trade_journal
                     SET initial_stop_price_usd = invalidation_price_usd
-                    WHERE initial_stop_price_usd IS NULL AND invalidation_price_usd IS NOT NULL
+                    WHERE initial_stop_price_usd IS NULL
+                      AND invalidation_price_usd IS NOT NULL
+                      AND tp1_hit_at_utc IS NULL
                     """
                 )
                 conn.execute(
@@ -1137,6 +1139,10 @@ class BiTemporalStore:
                 except InvalidOperation:
                     pass
             init_stop = trade.get("initial_stop_price_usd") or trade.get("invalidation_price_usd")
+            be_stop_str = format(be_stop, "f")
+            if "." in be_stop_str:
+                be_stop_str = be_stop_str.rstrip("0").rstrip(".")
+            be_stop_str = be_stop_str or "0"
             prev_notes = str(trade.get("notes") or "").strip()
             tp1_note = f"TP1 50% booked @ ${tp1_fill_price_usd} (+${net_partial}); Stop->BE+Trail"
             merged_notes = f"{prev_notes} | {tp1_note}"[:500] if prev_notes else tp1_note
@@ -1158,7 +1164,7 @@ class BiTemporalStore:
                     ts,
                     str(net_partial),
                     str(rem_size) if total_size > Decimal("0") else None,
-                    format(be_stop, "f").rstrip("0").rstrip(".") or "0",
+                    be_stop_str,
                     str(init_stop) if init_stop is not None else None,
                     str(peak_px),
                     str(fee_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
@@ -1187,8 +1193,12 @@ class BiTemporalStore:
         new_stop_price_usd: Decimal | None = None,
         stop_ratchet_stage: str | None = None,
         note_append: str | None = None,
-    ) -> tuple[dict[str, Any], bool]:
-        """Atomically tighten stop & advance peak MFE on an OPEN trade (monotonic: never loosens stop)."""
+    ) -> tuple[dict[str, Any], bool, bool]:
+        """Atomically tighten stop & advance peak MFE on an OPEN trade (monotonic: never loosens stop).
+
+        Returns `(updated_trade, changed, stage_upgraded)` so concurrent callers know strictly whether
+        this transaction committed a stage transition.
+        """
         stage_rank = {"INITIAL": 0, "BREAKEVEN": 1, "TRAILING": 2}
         conn = self._connect_immediate()
         try:
@@ -1200,7 +1210,7 @@ class BiTemporalStore:
             trade = self._row_to_journal_dict(row)
             if trade["status"] != "OPEN":
                 conn.execute("ROLLBACK;")
-                return trade, False
+                return trade, False, False
 
             norm_dir = "SHORT" if "SHORT" in str(trade["direction"]).upper() else "LONG"
             cur_peak_raw = trade.get("peak_favorable_price_usd") or trade.get("entry_price_usd")
@@ -1228,19 +1238,23 @@ class BiTemporalStore:
 
             cur_stage = str(trade.get("stop_ratchet_stage") or "INITIAL").upper()
             next_stage = cur_stage
+            stage_upgraded = False
             if stop_ratchet_stage:
                 cand_stage = stop_ratchet_stage.strip().upper()
                 if stage_rank.get(cand_stage, 0) > stage_rank.get(cur_stage, 0):
                     next_stage = cand_stage
+                    stage_upgraded = True
                     changed = True
 
             if not changed:
                 conn.execute("ROLLBACK;")
-                return trade, False
+                return trade, False, False
 
-            init_stop = trade.get("initial_stop_price_usd") or trade.get("invalidation_price_usd")
+            init_stop = trade.get("initial_stop_price_usd")
+            if init_stop is None and not trade.get("tp1_hit_at_utc") and cur_stage == "INITIAL":
+                init_stop = trade.get("invalidation_price_usd")
             notes = str(trade.get("notes") or "").strip()
-            if note_append:
+            if note_append and (stage_upgraded or next_stop != cur_stop):
                 clean_append = note_append.strip()
                 if clean_append and clean_append not in notes:
                     notes = f"{notes} | {clean_append}"[:500] if notes else clean_append[:500]
@@ -1267,7 +1281,7 @@ class BiTemporalStore:
             updated_row = conn.execute("SELECT * FROM trade_journal WHERE trade_id = ?", (trade_id,)).fetchone()
             conn.execute("COMMIT;")
             assert updated_row is not None
-            return self._row_to_journal_dict(updated_row), True
+            return self._row_to_journal_dict(updated_row), True, stage_upgraded
         except Exception:
             try:
                 conn.execute("ROLLBACK;")
@@ -1287,7 +1301,7 @@ class BiTemporalStore:
         peak_favorable_price_usd: Decimal | None = None,
         stop_ratchet_stage: str | None = None,
     ) -> dict[str, Any]:
-        """Idempotently populate missing TP1 / initial_stop / peak protection fields on legacy OPEN trades."""
+        """Idempotently populate missing TP1 / initial_stop / active stop / peak fields on legacy OPEN trades."""
         conn = self._connect_immediate()
         try:
             conn.execute("BEGIN IMMEDIATE;")
@@ -1300,8 +1314,14 @@ class BiTemporalStore:
                 conn.execute("ROLLBACK;")
                 return trade
 
-            init_stop = trade.get("initial_stop_price_usd") or (
-                str(initial_stop_price_usd) if initial_stop_price_usd is not None else trade.get("invalidation_price_usd")
+            init_stop = trade.get("initial_stop_price_usd")
+            if init_stop is None:
+                if initial_stop_price_usd is not None:
+                    init_stop = str(initial_stop_price_usd)
+                elif not trade.get("tp1_hit_at_utc"):
+                    init_stop = trade.get("invalidation_price_usd")
+            active_stop = trade.get("invalidation_price_usd") or (
+                str(initial_stop_price_usd) if initial_stop_price_usd is not None else None
             )
             tp1 = trade.get("tp1_price_usd") or (str(tp1_price_usd) if tp1_price_usd is not None else None)
             tgt = trade.get("target_price_usd") or (str(target_price_usd) if target_price_usd is not None else None)
@@ -1320,7 +1340,8 @@ class BiTemporalStore:
             conn.execute(
                 """
                 UPDATE trade_journal
-                SET initial_stop_price_usd = ?,
+                SET invalidation_price_usd = ?,
+                    initial_stop_price_usd = ?,
                     tp1_price_usd = ?,
                     target_price_usd = ?,
                     peak_favorable_price_usd = ?,
@@ -1328,6 +1349,7 @@ class BiTemporalStore:
                 WHERE trade_id = ? AND status = 'OPEN'
                 """,
                 (
+                    str(active_stop) if active_stop is not None else None,
                     str(init_stop) if init_stop is not None else None,
                     str(tp1) if tp1 is not None else None,
                     str(tgt) if tgt is not None else None,
@@ -1357,7 +1379,7 @@ class BiTemporalStore:
         within_hours: int = 48,
         now: datetime | None = None,
     ) -> bool:
-        """Return True if a losing STOP_HIT paper trade closed on (symbol, direction) within `within_hours`."""
+        """Return True if a realized-loss stop exit closed on (symbol, direction) within `[now - within_hours, now]`."""
         if within_hours <= 0:
             return False
         sym = asset_symbol.strip().upper()
@@ -1367,7 +1389,7 @@ class BiTemporalStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT closed_at_utc, exit_reason, realized_pnl_pct, notes
+                SELECT closed_at_utc, exit_reason, realized_pnl_pct, realized_pnl_usd, notes
                 FROM trade_journal
                 WHERE status = 'CLOSED'
                   AND trade_mode = 'paper_auto'
@@ -1375,7 +1397,6 @@ class BiTemporalStore:
                   AND direction = ?
                   AND closed_at_utc IS NOT NULL
                 ORDER BY closed_at_utc DESC
-                LIMIT 10
                 """,
                 (sym, norm_dir),
             ).fetchall()
@@ -1386,15 +1407,27 @@ class BiTemporalStore:
                     closed_dt = closed_dt.replace(tzinfo=timezone.utc)
             except ValueError:
                 continue
-            if closed_dt < cutoff:
+            if closed_dt < cutoff or closed_dt > ref_now:
                 continue
             reason = str(r["exit_reason"] or "").upper()
             notes_up = str(r["notes"] or "").upper()
+            is_stop_exit = reason in {"STOP_HIT", "BREAKEVEN_STOP", "TP1_THEN_BREAKEVEN", "TRAILING_STOP_PROFIT"} or (
+                not reason and "STOP HIT" in notes_up
+            )
+            if not is_stop_exit:
+                continue
+            pnl_usd: Decimal | None = None
+            if r["realized_pnl_usd"] is not None:
+                try:
+                    pnl_usd = Decimal(str(r["realized_pnl_usd"]))
+                except InvalidOperation:
+                    pnl_usd = None
             try:
                 pnl_pct = Decimal(str(r["realized_pnl_pct"])) if r["realized_pnl_pct"] is not None else Decimal("0")
             except InvalidOperation:
                 pnl_pct = Decimal("0")
-            if reason == "STOP_HIT" or (not reason and "STOP HIT" in notes_up and pnl_pct < Decimal("0")):
+            realized_loss = (pnl_usd < Decimal("0")) if pnl_usd is not None else (pnl_pct < Decimal("0"))
+            if realized_loss:
                 return True
         return False
 

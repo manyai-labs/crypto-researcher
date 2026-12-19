@@ -166,16 +166,18 @@ def compute_profit_ratchet_levels(
         peak_improved = peak_px < prev_peak
         peak_gain_abs = entry_price_usd - peak_px
 
-    peak_gain_pct = (
-        ((peak_gain_abs / entry_price_usd) * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    peak_gain_pct_raw = (
+        (peak_gain_abs / entry_price_usd) * Decimal("100")
         if entry_price_usd > Decimal("0")
-        else Decimal("0.00")
+        else Decimal("0")
     )
-    peak_r = (
-        (peak_gain_abs / risk_dist).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    peak_r_raw = (
+        peak_gain_abs / risk_dist
         if risk_dist > Decimal("0")
-        else Decimal("0.00")
+        else Decimal("0")
     )
+    peak_gain_pct = peak_gain_pct_raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    peak_r = peak_r_raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
 
     be_frac = FEE_COVERED_BE_BUFFER_PCT / Decimal("100")
     be_stop = _format_level_decimal(
@@ -187,8 +189,8 @@ def compute_profit_ratchet_levels(
     next_stage = cur_stage
     cand_stop = current_stop_price_usd
 
-    # Stage 1: Early Breakeven Protection (+0.70R AND >= +3.0% move)
-    if peak_r >= EARLY_BE_TRIGGER_R and peak_gain_pct >= EARLY_BE_MIN_GAIN_PCT:
+    # Stage 1: Early Breakeven Protection (+0.70R AND >= +3.0% move using exact unrounded Decimal)
+    if peak_r_raw >= EARLY_BE_TRIGGER_R and peak_gain_pct_raw >= EARLY_BE_MIN_GAIN_PCT:
         if stage_rank["BREAKEVEN"] > stage_rank[next_stage]:
             next_stage = "BREAKEVEN"
         if norm_dir == "LONG":
@@ -196,8 +198,8 @@ def compute_profit_ratchet_levels(
         else:
             cand_stop = min(cand_stop, be_stop) if cand_stop > Decimal("0") else be_stop
 
-    # Stage 3: Runner Profit Trail (once TP1 booked and/or runner reaches >= +1.25R)
-    if tp1_already_hit or peak_r >= TRAILING_ACTIVATE_R:
+    # Stage 3: Runner Profit Trail (once TP1 booked and/or runner reaches >= +1.25R exact unrounded)
+    if tp1_already_hit or peak_r_raw >= TRAILING_ACTIVATE_R:
         if stage_rank["TRAILING"] > stage_rank[next_stage]:
             next_stage = "TRAILING"
         if norm_dir == "LONG":
@@ -205,7 +207,7 @@ def compute_profit_ratchet_levels(
         else:
             cand_stop = min(cand_stop, be_stop) if cand_stop > Decimal("0") else be_stop
 
-        if peak_r >= TRAILING_ACTIVATE_R:
+        if peak_r_raw >= TRAILING_ACTIVATE_R:
             lock_gain = peak_gain_abs * TRAILING_LOCK_FRACTION
             room_capped_gain = peak_gain_abs - (risk_dist * TRAILING_MIN_ROOM_R)
             eff_locked_gain = min(lock_gain, room_capped_gain)
@@ -730,18 +732,25 @@ async def evaluate_open_journal_triggers(
     dry_run_notify: bool | None = None,
     preview_only: bool = False,
     include_execution_costs: bool | None = None,
+    trade_ids: set[str] | None = None,
+    ignore_stored_peak: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Check all OPEN journal trades against live prices for stop, TP1 partial, TP2 target, horizon, and profit ratchet.
+    """Check OPEN journal trades against live prices for stop, TP1 partial, TP2 target, horizon, and profit ratchet.
 
     Contract:
     - Evaluates prior stored stops/targets/horizon FIRST before tightening stops on the same tick.
+    - When `trade_ids` is provided, restricts evaluation strictly to those trade IDs (never touching other trades).
+    - When `ignore_stored_peak=True` (used by current-mark-only backfill), computes ratchets strictly from
+      `live_px` without consulting any stale higher stored peak.
     - `dry_run_notify` (or legacy `dry_run`) suppresses outbound Telegram/Discord delivery while still
       persisting paper-trade state transitions.
     - `preview_only=True` performs read-only trigger detection without writing to storage or delivering alerts.
     """
     ref_now = now or datetime.now(timezone.utc)
     open_trades = store.list_journal_trades(status="OPEN", limit=0)
+    if trade_ids is not None:
+        open_trades = [t for t in open_trades if str(t.get("trade_id") or "") in trade_ids]
     if not open_trades:
         return {
             "checked": 0,
@@ -819,13 +828,14 @@ async def evaluate_open_journal_triggers(
 
         # When no close/TP1 fired on this tick, advance monotonic peak & 3-stage profit ratchet
         if trigger_kind is None:
+            effective_peak = None if ignore_stored_peak else (peak_px_stored if peak_px_stored > Decimal("0") else None)
             ratchet = compute_profit_ratchet_levels(
                 direction=side,
                 entry_price_usd=entry_px,
                 initial_stop_price_usd=init_stop_px,
                 current_stop_price_usd=inv_px,
                 live_price_usd=live_px,
-                peak_favorable_price_usd=peak_px_stored if peak_px_stored > Decimal("0") else None,
+                peak_favorable_price_usd=effective_peak,
                 current_stage=cur_stage,
                 tp1_already_hit=bool(trade.get("tp1_hit_at_utc")),
             )
@@ -876,7 +886,7 @@ async def evaluate_open_journal_triggers(
                 elif ratchet["next_stage"] == "TRAILING":
                     note_tag = f"Trail active @ ${ratchet['next_stop_price_usd']}"
 
-            _, ratchet_applied = store.update_journal_trailing_state(
+            updated_tr, ratchet_applied, committed_stage_upgrade = store.update_journal_trailing_state(
                 str(trade["trade_id"]),
                 peak_favorable_price_usd=ratchet["peak_favorable_price_usd"],
                 new_stop_price_usd=ratchet["next_stop_price_usd"] if ratchet["stop_tightened"] else None,
@@ -885,11 +895,12 @@ async def evaluate_open_journal_triggers(
             )
             if ratchet_applied:
                 ratchet_updates += 1
-            if not (ratchet_applied and ratchet["stage_upgraded"]):
+            if not (ratchet_applied and committed_stage_upgrade):
                 continue
 
-            trigger_kind = "ratchet_trail" if ratchet["next_stage"] == "TRAILING" else "ratchet_be"
-            trigger_level = ratchet["next_stop_price_usd"]
+            committed_stage = str(updated_tr.get("stop_ratchet_stage") or ratchet["next_stage"]).upper()
+            trigger_kind = "ratchet_trail" if committed_stage == "TRAILING" else "ratchet_be"
+            trigger_level = to_decimal(updated_tr.get("invalidation_price_usd"), default=ratchet["next_stop_price_usd"])
 
         pnl_pct, pnl_usd = compute_trade_pnl_decimal(
             direction=side,
@@ -939,28 +950,35 @@ async def evaluate_open_journal_triggers(
             )
             if not tp1_applied:
                 continue
-            # If live price gapped past +1.25R on the TP1 tick, immediately tighten trailing stop beyond BE
-            post_tp1_stop = to_decimal(tp1_row.get("invalidation_price_usd"), default=inv_px)
-            post_tp1_peak = to_decimal(tp1_row.get("peak_favorable_price_usd"), default=live_px)
-            post_ratchet = compute_profit_ratchet_levels(
-                direction=side,
-                entry_price_usd=entry_px,
-                initial_stop_price_usd=init_stop_px,
-                current_stop_price_usd=post_tp1_stop,
-                live_price_usd=live_px,
-                peak_favorable_price_usd=post_tp1_peak,
-                current_stage="TRAILING",
-                tp1_already_hit=True,
-            )
-            if post_ratchet["stop_tightened"]:
-                _, r_ok = store.update_journal_trailing_state(
-                    str(trade["trade_id"]),
-                    peak_favorable_price_usd=post_ratchet["peak_favorable_price_usd"],
-                    new_stop_price_usd=post_ratchet["next_stop_price_usd"],
-                    stop_ratchet_stage="TRAILING",
+            # If live price gapped past +1.25R on the TP1 tick, tighten trailing stop beyond BE (isolated so TP1 event is preserved)
+            try:
+                post_tp1_stop = to_decimal(tp1_row.get("invalidation_price_usd"), default=inv_px)
+                post_tp1_peak = (
+                    live_px
+                    if ignore_stored_peak
+                    else to_decimal(tp1_row.get("peak_favorable_price_usd"), default=live_px)
                 )
-                if r_ok:
-                    ratchet_updates += 1
+                post_ratchet = compute_profit_ratchet_levels(
+                    direction=side,
+                    entry_price_usd=entry_px,
+                    initial_stop_price_usd=init_stop_px,
+                    current_stop_price_usd=post_tp1_stop,
+                    live_price_usd=live_px,
+                    peak_favorable_price_usd=post_tp1_peak,
+                    current_stage="TRAILING",
+                    tp1_already_hit=True,
+                )
+                if post_ratchet["stop_tightened"]:
+                    _, r_ok, _ = store.update_journal_trailing_state(
+                        str(trade["trade_id"]),
+                        peak_favorable_price_usd=post_ratchet["peak_favorable_price_usd"],
+                        new_stop_price_usd=post_ratchet["next_stop_price_usd"],
+                        stop_ratchet_stage="TRAILING",
+                    )
+                    if r_ok:
+                        ratchet_updates += 1
+            except Exception:
+                pass
             if tp1_row.get("tp1_realized_usd") is not None:
                 booked_net_usd = to_decimal(tp1_row.get("tp1_realized_usd"))
                 pnl_usd = booked_net_usd
@@ -971,6 +989,11 @@ async def evaluate_open_journal_triggers(
             tp1_partials += 1
         elif is_paper:
             prev_notes = str(trade.get("notes") or "").strip()
+            fee_usd: Decimal | None = None
+            if apply_costs and rem_size_d > Decimal("0"):
+                fee_usd = ((rem_size_d * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                )
             if trigger_kind == "stop":
                 profit_trail_thresh = (
                     entry_px * Decimal("0.995") if side == "SHORT" else entry_px * Decimal("1.005")
@@ -979,11 +1002,18 @@ async def evaluate_open_journal_triggers(
                     (side == "LONG" and live_px >= profit_trail_thresh)
                     or (side == "SHORT" and live_px <= profit_trail_thresh)
                 )
-                if cur_stage == "TRAILING" and closed_in_trail_profit:
+                prior_tp1_usd = to_decimal(trade.get("tp1_realized_usd"), default=Decimal("0"))
+                est_rem_net = (pnl_usd or Decimal("0")) - (fee_usd or Decimal("0"))
+                est_total_net = prior_tp1_usd + est_rem_net
+                fill_at_or_better_be = (
+                    (side == "LONG" and live_px >= entry_px)
+                    or (side == "SHORT" and live_px <= entry_px)
+                )
+                if cur_stage == "TRAILING" and closed_in_trail_profit and est_total_net >= Decimal("0"):
                     reason_code = "TRAILING_STOP_PROFIT"
-                elif trade.get("tp1_hit_at_utc"):
+                elif trade.get("tp1_hit_at_utc") and est_total_net >= Decimal("0"):
                     reason_code = "TP1_THEN_BREAKEVEN"
-                elif cur_stage == "BREAKEVEN":
+                elif cur_stage == "BREAKEVEN" and fill_at_or_better_be and est_total_net >= Decimal("0"):
                     reason_code = "BREAKEVEN_STOP"
                 else:
                     reason_code = "STOP_HIT"
@@ -997,18 +1027,14 @@ async def evaluate_open_journal_triggers(
             elif reason_code in {"BREAKEVEN_STOP", "TP1_THEN_BREAKEVEN"}:
                 reason_tag = f"Auto-closed on BREAKEVEN STOP @ ${live_px}"
             elif trigger_kind == "stop":
-                reason_tag = f"Auto-closed on STOP HIT @ ${live_px}"
+                stage_ctx = f" (prior stage: {cur_stage})" if cur_stage != "INITIAL" else ""
+                reason_tag = f"Auto-closed on STOP HIT @ ${live_px}{stage_ctx}"
             elif trigger_kind == "target":
                 reason_tag = f"Auto-closed on TARGET HIT @ ${live_px}"
             else:
                 reason_tag = f"Auto-closed at horizon expiry @ ${live_px}"
 
             merged_notes = f"{prev_notes} | {reason_tag}" if prev_notes else reason_tag
-            fee_usd: Decimal | None = None
-            if apply_costs and rem_size_d > Decimal("0"):
-                fee_usd = ((rem_size_d * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_EVEN
-                )
             closed_row, close_applied = store.close_journal_trade_with_status(
                 str(trade["trade_id"]),
                 exit_price_usd=live_px,
@@ -1118,10 +1144,11 @@ async def backfill_legacy_open_paper_trades(
     ref_now = now or datetime.now(timezone.utc)
     open_trades = [t for t in store.list_journal_trades(status="OPEN", limit=0) if t.get("trade_mode") == "paper_auto"]
     if not open_trades:
-        return {"backfilled": 0, "trades": [], "trigger_result": None}
+        return {"backfilled": 0, "inspected": 0, "trades": [], "trigger_result": None}
 
     marks = mark_prices if mark_prices is not None else await fetch_live_hl_mark_prices(use_cache=False)
     backfilled_rows: list[dict[str, Any]] = []
+    changed_count = 0
     fallback_frac = DEFAULT_FALLBACK_STOP_PCT / Decimal("100")
 
     for tr in open_trades:
@@ -1133,7 +1160,7 @@ async def backfill_legacy_open_paper_trades(
         cur_stop = to_decimal(tr.get("invalidation_price_usd"), default=Decimal("0"))
         init_stop = to_decimal(tr.get("initial_stop_price_usd"), default=Decimal("0"))
         if init_stop <= Decimal("0"):
-            if cur_stop > Decimal("0"):
+            if cur_stop > Decimal("0") and not tr.get("tp1_hit_at_utc"):
                 init_stop = cur_stop
             else:
                 init_stop = _format_level_decimal(
@@ -1164,6 +1191,14 @@ async def backfill_legacy_open_paper_trades(
             if (side == "LONG" and live_px > entry_px) or (side == "SHORT" and live_px < entry_px):
                 favorable_peak = live_px
 
+        before_sig = (
+            tr.get("invalidation_price_usd"),
+            tr.get("initial_stop_price_usd"),
+            tr.get("tp1_price_usd"),
+            tr.get("target_price_usd"),
+            tr.get("peak_favorable_price_usd"),
+            tr.get("stop_ratchet_stage"),
+        )
         updated = store.backfill_open_journal_protection(
             str(tr["trade_id"]),
             initial_stop_price_usd=init_stop,
@@ -1172,6 +1207,17 @@ async def backfill_legacy_open_paper_trades(
             peak_favorable_price_usd=favorable_peak,
             stop_ratchet_stage=str(tr.get("stop_ratchet_stage") or "INITIAL"),
         )
+        after_sig = (
+            updated.get("invalidation_price_usd"),
+            updated.get("initial_stop_price_usd"),
+            updated.get("tp1_price_usd"),
+            updated.get("target_price_usd"),
+            updated.get("peak_favorable_price_usd"),
+            updated.get("stop_ratchet_stage"),
+        )
+        row_changed = before_sig != after_sig
+        if row_changed:
+            changed_count += 1
         backfilled_rows.append(
             {
                 "trade_id": updated["trade_id"],
@@ -1183,17 +1229,21 @@ async def backfill_legacy_open_paper_trades(
                 "tp1_price_usd": updated.get("tp1_price_usd"),
                 "target_price_usd": updated.get("target_price_usd"),
                 "live_mark_usd": str(live_px) if live_px is not None else None,
+                "protection_changed": row_changed,
             }
         )
 
     trigger_result: dict[str, Any] | None = None
-    if apply_live_triggers:
+    selected_ids = {str(r["trade_id"]) for r in backfilled_rows}
+    if apply_live_triggers and selected_ids:
         trigger_result = await evaluate_open_journal_triggers(
             store=store,
             mark_prices=marks,
             notify=notify,
             dry_run=dry_run,
             include_execution_costs=include_execution_costs,
+            trade_ids=selected_ids,
+            ignore_stored_peak=True,
             now=ref_now,
         )
 
@@ -1209,7 +1259,8 @@ async def backfill_legacy_open_paper_trades(
             item["remaining_size_usd_after"] = after.get("remaining_size_usd")
 
     return {
-        "backfilled": len(backfilled_rows),
+        "backfilled": changed_count,
+        "inspected": len(backfilled_rows),
         "trades": backfilled_rows,
         "trigger_result": trigger_result,
     }

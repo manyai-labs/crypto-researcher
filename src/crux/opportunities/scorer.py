@@ -160,6 +160,8 @@ def score_and_merge_signals(
         gov_pts = Decimal("0")
         flow_delta_pts = Decimal("0")
         regime_adj_pts = Decimal("0")
+        hl_flow_set = False
+        hl_regime_set = False
         for s in sigs_sorted:
             if s.direction != direction and s.direction != SetupDirection.WATCH:
                 continue
@@ -177,12 +179,14 @@ def score_and_merge_signals(
                 squeeze_pts = max(squeeze_pts, min(Decimal("32"), fund_abs * Decimal("7")))
                 if whale_pts + squeeze_pts < s.raw_strength * Decimal("0.72"):
                     whale_pts = (s.raw_strength * Decimal("0.72")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
-                if "whale_flow_delta_pts" in s.metrics:
+                if not hl_flow_set and "whale_flow_delta_pts" in s.metrics:
                     flow_delta_pts = to_decimal(s.metrics.get("whale_flow_delta_pts"))
-                if "regime_adj_pts" in s.metrics or "trend_adj_pts" in s.metrics:
+                    hl_flow_set = True
+                if not hl_regime_set and ("regime_adj_pts" in s.metrics or "trend_adj_pts" in s.metrics):
                     sig_regime = to_decimal(s.metrics.get("regime_adj_pts")) if "regime_adj_pts" in s.metrics else Decimal("0")
                     sig_trend = to_decimal(s.metrics.get("trend_adj_pts")) if "trend_adj_pts" in s.metrics else Decimal("0")
                     regime_adj_pts = max(Decimal("-24.0"), min(Decimal("12.0"), sig_regime + sig_trend))
+                    hl_regime_set = True
             elif s.engine == SignalEngine.FEE_BREAKOUTS:
                 fee_pts = max(fee_pts, (s.raw_strength * Decimal("0.84")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN))
             elif s.engine == SignalEngine.GOV_CATALYSTS:
@@ -228,12 +232,13 @@ def score_and_merge_signals(
             applied_penalty = raw_trap_penalty
 
         # Unlinked fundamentals conservatism discount:
-        # -4 pts standard, -8 pts for unlinked SHORT unless confirmed by >=2 engines OR crowded funding + fresh whale selling
+        # -4 pts standard, -8 pts for unlinked SHORT unless confirmed by >=2 distinct SHORT engines OR crowded funding + fresh selling
         if lead.linkage_status == LinkageStatus.REGISTRY_VERIFIED:
             unlinked_adj = Decimal("0")
         elif direction == SetupDirection.SHORT:
+            short_engines = {s.engine for s in sigs_sorted if s.direction == SetupDirection.SHORT}
             lead_funding = to_decimal(lead.metrics.get("hl_funding_8h_bps"))
-            short_confirmed = (len(aligned_engines) >= 2 and not conflict) or (
+            short_confirmed = (len(short_engines) >= 2 and not conflict) or (
                 lead_funding >= Decimal("5.0") and flow_delta_pts > Decimal("0")
             )
             unlinked_adj = Decimal("-4") if short_confirmed else Decimal("-8")

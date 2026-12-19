@@ -589,10 +589,12 @@ def evaluate_hl_whale_and_squeeze_signals(
                 flow_delta_pts = Decimal("6.0")
             elif aligned_4h <= Decimal("-1000000") or aligned_24h <= Decimal("-2500000"):
                 flow_delta_pts = Decimal("-12.0")
-            # Basis-trade / spot-hedged static short dampener: stale SHORT OI without fresh selling or crowded positive funding
+            # Basis-trade / spot-hedged static short dampener: require BOTH 4h & 24h windows measured so missing history never penalizes
             if (
                 best_dir == SetupDirection.SHORT
                 and funding < Decimal("3.5")
+                and d4h is not None
+                and d24h is not None
                 and aligned_4h < Decimal("500000")
                 and aligned_24h < Decimal("1500000")
             ):
@@ -907,7 +909,8 @@ async def scan_hyperliquid_whales(
         btc_regime=btc_regime,
         now=now,
     )
-    candidate_coins = [s.asset_symbol for s in prelim[:18]]
+    candidate_coins = [s.asset_symbol for s in prelim[:36]]
+    probed_coin_set = set(candidate_coins)
     depth_by_coin: dict[str, Decimal] = {}
     atr_by_coin: dict[str, Decimal] = {}
     trend_by_coin: dict[str, dict[str, str]] = {}
@@ -925,14 +928,18 @@ async def scan_hyperliquid_whales(
                 atr_v: Decimal | None = None
                 trend_v: dict[str, str] | None = None
                 if isinstance(chart_res, dict):
-                    try:
-                        raw_candles = chart_res.get("candles")
-                        if isinstance(raw_candles, list):
+                    raw_candles = chart_res.get("candles")
+                    if isinstance(raw_candles, list):
+                        try:
                             atr_v = compute_atr_pct_from_candles(raw_candles)
-                            trend_v = classify_asset_trend_from_candles(raw_candles)
-                    except Exception:
-                        atr_v = None
-                        trend_v = None
+                        except Exception:
+                            atr_v = None
+                        try:
+                            cand_trend = classify_asset_trend_from_candles(raw_candles)
+                            if cand_trend.get("sufficient_history") == "true":
+                                trend_v = cand_trend
+                        except Exception:
+                            trend_v = None
                 return c, depth_v, atr_v, trend_v
 
         probed = await asyncio.gather(*(_probe(c) for c in candidate_coins), return_exceptions=True)
@@ -946,8 +953,9 @@ async def scan_hyperliquid_whales(
                 if t_val is not None:
                     trend_by_coin[c_sym] = t_val
 
+    probed_markets = [m for m in liquid_markets if m.coin in probed_coin_set] if probed_coin_set else liquid_markets
     final_signals = evaluate_hl_whale_and_squeeze_signals(
-        liquid_markets=liquid_markets,
+        liquid_markets=probed_markets,
         whale_aggs=whale_aggs,
         depth_by_coin=depth_by_coin,
         bridge=bridge,

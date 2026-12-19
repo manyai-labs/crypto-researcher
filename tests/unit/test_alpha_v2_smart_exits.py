@@ -84,39 +84,50 @@ def test_sqlite_migration_monotonic_ratchet_and_postgres_ddl_parity(tmp_path: Pa
     assert tr["stop_ratchet_stage"] == "INITIAL"
 
     # 2. Monotonic tightening succeeds; loosening or downgrading stage is rejected atomically
-    up1, ok1 = store.update_journal_trailing_state(
+    up1, ok1, stg1 = store.update_journal_trailing_state(
         tr["trade_id"],
         peak_favorable_price_usd=Decimal("105"),
         new_stop_price_usd=Decimal("100.25"),
         stop_ratchet_stage="BREAKEVEN",
         note_append="Stop->BE @ $100.25",
     )
-    assert ok1 is True
+    assert ok1 is True and stg1 is True
     assert up1["invalidation_price_usd"] == "100.25"
     assert up1["initial_stop_price_usd"] == "94"
     assert up1["stop_ratchet_stage"] == "BREAKEVEN"
 
-    up2, ok2 = store.update_journal_trailing_state(
+    up2, ok2, stg2 = store.update_journal_trailing_state(
         tr["trade_id"],
         peak_favorable_price_usd=Decimal("114"),
         new_stop_price_usd=Decimal("108.50"),
         stop_ratchet_stage="TRAILING",
     )
-    assert ok2 is True
+    assert ok2 is True and stg2 is True
     assert up2["invalidation_price_usd"] == "108.50"
     assert up2["stop_ratchet_stage"] == "TRAILING"
 
-    # Attempt to loosen stop, lower peak, or downgrade stage -> must be ignored (applied=False)
-    up3, ok3 = store.update_journal_trailing_state(
+    # Attempt to loosen stop, lower peak, or downgrade stage -> must be ignored (applied=False, stage_upgraded=False)
+    up3, ok3, stg3 = store.update_journal_trailing_state(
         tr["trade_id"],
         peak_favorable_price_usd=Decimal("110"),
         new_stop_price_usd=Decimal("104.00"),
         stop_ratchet_stage="BREAKEVEN",
     )
-    assert ok3 is False
+    assert ok3 is False and stg3 is False
     assert up3["invalidation_price_usd"] == "108.50"
     assert up3["peak_favorable_price_usd"] == "114"
     assert up3["stop_ratchet_stage"] == "TRAILING"
+
+    # Concurrent delayed BE with slightly higher peak must NOT claim a stage upgrade
+    up4, ok4, stg4 = store.update_journal_trailing_state(
+        tr["trade_id"],
+        peak_favorable_price_usd=Decimal("115"),
+        new_stop_price_usd=Decimal("100.25"),
+        stop_ratchet_stage="BREAKEVEN",
+    )
+    assert ok4 is True and stg4 is False
+    assert up4["stop_ratchet_stage"] == "TRAILING"
+    assert up4["invalidation_price_usd"] == "108.50"
 
     # 3. Verify SQLite migration adds columns on a legacy trade_journal table cleanly
     legacy_db = tmp_path / "legacy.db"
@@ -628,3 +639,204 @@ def test_alpha_v2_basis_short_dampener_trend_filter_and_scorer_rebalance() -> No
     assert merged[0].sub_scores.fee_accel_pts == Decimal("67.2")  # 80 * 0.84
     assert merged[0].sub_scores.gov_catalyst_pts == Decimal("63.0")  # 75 * 0.84
     assert merged[0].sub_scores.confluence_pts == Decimal("15.0")
+
+
+@pytest.mark.asyncio
+async def test_coderabbit_regressions_stop_serialization_backfill_scope_gap_fill_d2_and_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite covering critical CodeRabbit PR #24 edge cases."""
+    store = BiTemporalStore(tmp_path / "crux.db")
+    t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+
+    # 1. Integer stop Decimal("110") MUST stay "110" (never "11") during record_journal_tp1_partial (Finding #23)
+    tr_int = store.open_journal_trade(
+        asset_symbol="BTC",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        invalidation_price_usd=Decimal("110"),  # already tighter integer stop
+        tp1_price_usd=Decimal("106"),
+        size_usd=Decimal("1000"),
+        trade_mode="paper_auto",
+        opened_at_utc=t0,
+    )
+    tp1_row, applied = store.record_journal_tp1_partial(tr_int["trade_id"], tp1_fill_price_usd=Decimal("112"))
+    assert applied is True
+    assert Decimal(tp1_row["invalidation_price_usd"]) == Decimal("110")
+
+    # 2. Unrounded Decimal check: 104.18 on entry=100, stop=94 is 0.6966R < 0.70R -> must NOT trigger BE (Finding #3)
+    exact_check = compute_profit_ratchet_levels(
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        initial_stop_price_usd=Decimal("94"),
+        current_stop_price_usd=Decimal("94"),
+        live_price_usd=Decimal("104.18"),
+        current_stage="INITIAL",
+    )
+    assert exact_check["next_stage"] == "INITIAL"
+    assert exact_check["next_stop_price_usd"] == Decimal("94")
+
+    # 3. Backfill must NOT swallow unrelated manual stop alerts, MUST populate missing active stop,
+    #    MUST NOT tighten underwater trade via stale stored peak, and reports backfilled=0 on second run (#1,#2,#6,#10)
+    manual_tr = store.open_journal_trade(
+        asset_symbol="ETH",
+        direction="LONG",
+        entry_price_usd=Decimal("3000"),
+        invalidation_price_usd=Decimal("2850"),
+        size_usd=Decimal("2000"),
+        trade_mode="manual",
+        opened_at_utc=t0,
+    )
+    no_stop_paper = store.open_journal_trade(
+        asset_symbol="ARB",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        invalidation_price_usd=None,
+        size_usd=Decimal("1000"),
+        trade_mode="paper_auto",
+        opened_at_utc=t0,
+    )
+    # Seed a stale higher peak (108) on an underwater trade (current mark 99)
+    stale_peak_tr = store.open_journal_trade(
+        asset_symbol="AVAX",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        invalidation_price_usd=Decimal("94"),
+        tp1_price_usd=Decimal("106"),
+        target_price_usd=Decimal("113.20"),
+        size_usd=Decimal("1000"),
+        trade_mode="paper_auto",
+        opened_at_utc=t0,
+    )
+    store.update_journal_trailing_state(stale_peak_tr["trade_id"], peak_favorable_price_usd=Decimal("108"))
+
+    bf1 = await backfill_legacy_open_paper_trades(
+        store=store,
+        mark_prices={"ETH": Decimal("2800"), "ARB": Decimal("99"), "AVAX": Decimal("99")},
+        apply_live_triggers=True,
+        notify=False,
+        now=t0 + timedelta(hours=1),
+    )
+    assert bf1["inspected"] == 3  # tr_int, no_stop_paper, stale_peak_tr (manual_tr excluded)
+    # Manual ETH stop alert MUST still be pending (None)!
+    manual_after = store.get_journal_trade(manual_tr["trade_id"])
+    assert manual_after is not None and manual_after["stop_alert_sent_at_utc"] is None
+    # ARB missing active stop was populated to 94 (6% fallback)!
+    arb_after = store.get_journal_trade(no_stop_paper["trade_id"])
+    assert arb_after is not None and Decimal(arb_after["invalidation_price_usd"]) == Decimal("94")
+    # Underwater AVAX with stale stored peak 108 stayed at stop 94 (NOT tightened to 98.505)!
+    avax_after = store.get_journal_trade(stale_peak_tr["trade_id"])
+    assert avax_after is not None and Decimal(avax_after["invalidation_price_usd"]) == Decimal("94")
+    # Second idempotent run with apply_live_triggers=False reports backfilled == 0!
+    bf2 = await backfill_legacy_open_paper_trades(
+        store=store,
+        mark_prices={"ARB": Decimal("99"), "AVAX": Decimal("99")},
+        apply_live_triggers=False,
+        now=t0 + timedelta(hours=2),
+    )
+    assert bf2["backfilled"] == 0
+
+    # 4. Adverse gap fill on a BREAKEVEN trade is classified STOP_HIT (loss) and triggers 48h cooldown (#17, #8, #25)
+    gap_tr = store.open_journal_trade(
+        asset_symbol="UNI",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        invalidation_price_usd=Decimal("94"),
+        tp1_price_usd=Decimal("106"),
+        size_usd=Decimal("1000"),
+        trade_mode="paper_auto",
+        opened_at_utc=t0,
+    )
+    store.update_journal_trailing_state(
+        gap_tr["trade_id"],
+        peak_favorable_price_usd=Decimal("105"),
+        new_stop_price_usd=Decimal("100.25"),
+        stop_ratchet_stage="BREAKEVEN",
+    )
+    await evaluate_open_journal_triggers(
+        store=store,
+        mark_prices={"UNI": Decimal("90.00")},  # gaps far below BE stop!
+        notify=False,
+        trade_ids={gap_tr["trade_id"]},
+        now=t0 + timedelta(hours=2),
+    )
+    gap_done = store.get_journal_trade(gap_tr["trade_id"])
+    assert gap_done is not None and gap_done["exit_reason"] == "STOP_HIT"
+    assert store.has_recent_stop_loss_for_symbol("UNI", direction="LONG", within_hours=48, now=t0 + timedelta(hours=3)) is True
+    # As-of query BEFORE the close (t0 + 1h) must NOT see the future close at t0 + 2h (#25)
+    assert store.has_recent_stop_loss_for_symbol("UNI", direction="LONG", within_hours=48, now=t0 + timedelta(hours=1)) is False
+
+    # 5. Gate D2 fail-closed live transport test for ratchet_be: denied lint NEVER calls deliver_delta_brief (#26)
+    d2_tr = store.open_journal_trade(
+        asset_symbol="OP",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        invalidation_price_usd=Decimal("94"),
+        tp1_price_usd=Decimal("106"),
+        size_usd=Decimal("1000"),
+        trade_mode="paper_auto",
+        opened_at_utc=t0,
+    )
+    deliver_calls = 0
+
+    async def _fail_if_called(*args: object, **kwargs: object) -> object:
+        nonlocal deliver_calls
+        deliver_calls += 1
+        raise AssertionError("deliver_delta_brief must never be called when Gate D2 rejects!")
+
+    class _DeniedLint:
+        passed = False
+
+    monkeypatch.setattr("crux.opportunities.paper_trader.lint_markdown_output", lambda *a, **kw: _DeniedLint())
+    monkeypatch.setattr("crux.opportunities.paper_trader.deliver_delta_brief", _fail_if_called)
+    r_d2 = await evaluate_open_journal_triggers(
+        store=store,
+        mark_prices={"OP": Decimal("104.50")},
+        notify=True,
+        dry_run=False,
+        trade_ids={d2_tr["trade_id"]},
+        now=t0 + timedelta(hours=1),
+    )
+    assert deliver_calls == 0
+    assert r_d2["alerts_sent"] == 0
+    assert r_d2["events"][0]["gate_d2_delivered"] is False
+
+    # 6. Micro-cap flat candles stay NEUTRAL (unrounded EMA/VWAP) and missing 12h timestamp returns empty slope (#13, #16)
+    micro_flat = [
+        {"time": 1765000000 + i * 3600, "o": "0.000000014", "h": "0.000000014", "l": "0.000000014", "c": "0.000000014", "v": "10000"}
+        for i in range(60)
+    ]
+    assert classify_asset_trend_from_candles(micro_flat)["trend_state"] == "NEUTRAL"
+
+    gap_candles = _make_1h_candles(Decimal("100"), Decimal("0.30"), 30)
+    # Remove the exact 12h-prior candle (index -13) so timestamp gap exists
+    del gap_candles[-13]
+    gap_trend = classify_asset_trend_from_candles(gap_candles)
+    assert gap_trend["slope_12h_pct"] == ""
+    assert gap_trend["trend_state"] != "STRONG_UPTREND"
+
+    # 7. PostgresStore._row_to_journal_dict preserves explicit NULL initial_stop_price_usd (#28)
+    pg_mapped = PostgresStore._row_to_journal_dict(
+        {
+            "trade_id": "TRD-PG-1",
+            "setup_id": None,
+            "asset_symbol": "ETH",
+            "protocol_slug": None,
+            "display_name": "ETH",
+            "direction": "LONG",
+            "entry_price_usd": "100",
+            "invalidation_price_usd": "95",
+            "initial_stop_price_usd": None,
+            "size_usd": "1000",
+            "notes": "",
+            "status": "OPEN",
+            "opened_at_utc": t0.isoformat(),
+            "closed_at_utc": None,
+            "exit_price_usd": None,
+            "realized_pnl_pct": None,
+            "realized_pnl_usd": None,
+        }
+    )
+    assert pg_mapped["initial_stop_price_usd"] is None
+    assert pg_mapped["invalidation_price_usd"] == "95"
+

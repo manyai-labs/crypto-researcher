@@ -227,7 +227,7 @@ export function AlphaHudDrawer({
                   <div className="mt-1 flex flex-wrap gap-3 font-mono text-[10.5px] text-[#6b768c]">
                     {t.invalidation_price_usd ? <span>Stop {fmtPrice(t.invalidation_price_usd)}</span> : null}
                     {t.tp1_price_usd ? <span>TP1 {fmtPrice(t.tp1_price_usd)}</span> : null}
-                    {t.target_price_usd ? <span>TP2 {fmtPrice(t.target_price_usd)}</span> : null}
+                    {t.target_price_usd ? <span>{t.tp1_price_usd ? 'TP2' : 'TP'} {fmtPrice(t.target_price_usd)}</span> : null}
                     {t.size_usd ? <span>Size {fmtUsd(t.size_usd)}</span> : null}
                   </div>
                 </div>
