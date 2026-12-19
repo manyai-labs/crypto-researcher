@@ -325,6 +325,76 @@ def compute_candle_indicators_decimal(
     }
 
 
+def classify_asset_trend_from_candles(
+    candles: list[dict[str, Any]],
+    *,
+    has_volume: bool = True,
+) -> dict[str, str]:
+    """Classify asset 1h market structure strictly in Decimal using EMA20, EMA50, VWAP, and 12h slope.
+
+    Returns dict with keys: `trend_state` (`STRONG_UPTREND` | `UPTREND` | `NEUTRAL` | `DOWNTREND` | `STRONG_DOWNTREND`),
+    `ema20`, `ema50`, `vwap`, and `slope_12h_pct`.
+    """
+    normalized = normalize_and_dedupe_candles(candles)
+    if len(normalized) < 20:
+        return {
+            "trend_state": "NEUTRAL",
+            "ema20": "",
+            "ema50": "",
+            "vwap": "",
+            "slope_12h_pct": "0.00",
+        }
+
+    ind = compute_candle_indicators_decimal(normalized, has_volume=has_volume)
+    last_c = to_decimal(normalized[-1]["c"])
+    ema20 = to_decimal(ind["ema20"][-1]["value"]) if ind["ema20"] else Decimal("0")
+    ema50 = to_decimal(ind["ema50"][-1]["value"]) if ind["ema50"] else Decimal("0")
+    vwap = to_decimal(ind["vwap"][-1]["value"]) if ind["vwap"] else Decimal("0")
+
+    ref_idx = max(0, len(normalized) - 13)
+    ref_c = to_decimal(normalized[ref_idx]["c"])
+    slope_12h_pct = (
+        (((last_c - ref_c) / ref_c) * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        if ref_c > Decimal("0")
+        else Decimal("0.00")
+    )
+
+    above_e20 = ema20 > Decimal("0") and last_c > (ema20 * Decimal("1.002"))
+    below_e20 = ema20 > Decimal("0") and last_c < (ema20 * Decimal("0.998"))
+    e20_gt_e50 = ema20 > Decimal("0") and ema50 > Decimal("0") and ema20 > (ema50 * Decimal("1.003"))
+    e20_lt_e50 = ema20 > Decimal("0") and ema50 > Decimal("0") and ema20 < (ema50 * Decimal("0.997"))
+    above_vwap = vwap > Decimal("0") and last_c > (vwap * Decimal("1.002"))
+    below_vwap = vwap > Decimal("0") and last_c < (vwap * Decimal("0.998"))
+    no_vwap = vwap <= Decimal("0")
+
+    if (above_e20 and e20_gt_e50 and (above_vwap or no_vwap) and slope_12h_pct >= Decimal("2.00")) or (
+        above_e20 and (above_vwap or no_vwap) and slope_12h_pct >= Decimal("4.50")
+    ):
+        state = "STRONG_UPTREND"
+    elif (below_e20 and e20_lt_e50 and (below_vwap or no_vwap) and slope_12h_pct <= Decimal("-2.00")) or (
+        below_e20 and (below_vwap or no_vwap) and slope_12h_pct <= Decimal("-4.50")
+    ):
+        state = "STRONG_DOWNTREND"
+    elif (above_e20 and (e20_gt_e50 or above_vwap or slope_12h_pct >= Decimal("1.20"))) or (
+        e20_gt_e50 and slope_12h_pct >= Decimal("0.50")
+    ):
+        state = "UPTREND"
+    elif (below_e20 and (e20_lt_e50 or below_vwap or slope_12h_pct <= Decimal("-1.20"))) or (
+        e20_lt_e50 and slope_12h_pct <= Decimal("-0.50")
+    ):
+        state = "DOWNTREND"
+    else:
+        state = "NEUTRAL"
+
+    return {
+        "trend_state": state,
+        "ema20": str(ind["ema20"][-1]["value"]) if ind["ema20"] else "",
+        "ema50": str(ind["ema50"][-1]["value"]) if ind["ema50"] else "",
+        "vwap": str(ind["vwap"][-1]["value"]) if ind["vwap"] else "",
+        "slope_12h_pct": str(slope_12h_pct),
+    }
+
+
 def _summarize_candles(
     *,
     symbol: str,

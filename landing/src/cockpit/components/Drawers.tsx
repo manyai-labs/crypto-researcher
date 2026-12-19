@@ -182,7 +182,16 @@ export function AlphaHudDrawer({
                       ) : null}
                       {t.tp1_hit_at_utc ? (
                         <span className="rounded border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-300">
-                          TP1 · BE
+                          TP1 BOOKED
+                        </span>
+                      ) : null}
+                      {t.stop_ratchet_stage === 'TRAILING' ? (
+                        <span className="rounded border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-300">
+                          TRAILING
+                        </span>
+                      ) : t.stop_ratchet_stage === 'BREAKEVEN' ? (
+                        <span className="rounded border border-amber-400/35 bg-amber-400/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
+                          BE LOCKED
                         </span>
                       ) : null}
                     </div>
@@ -217,7 +226,8 @@ export function AlphaHudDrawer({
                   </div>
                   <div className="mt-1 flex flex-wrap gap-3 font-mono text-[10.5px] text-[#6b768c]">
                     {t.invalidation_price_usd ? <span>Stop {fmtPrice(t.invalidation_price_usd)}</span> : null}
-                    {t.target_price_usd ? <span>TP {fmtPrice(t.target_price_usd)}</span> : null}
+                    {t.tp1_price_usd ? <span>TP1 {fmtPrice(t.tp1_price_usd)}</span> : null}
+                    {t.target_price_usd ? <span>TP2 {fmtPrice(t.target_price_usd)}</span> : null}
                     {t.size_usd ? <span>Size {fmtUsd(t.size_usd)}</span> : null}
                   </div>
                 </div>

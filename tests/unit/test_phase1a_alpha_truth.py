@@ -182,7 +182,7 @@ def test_whale_flow_deltas_atr_stops_and_btc_regime_gate(tmp_path: Path) -> None
     delta_4h = store.get_whale_position_delta("TAO", current_net_usd=Decimal("5500000"), lookback_hours=4, now=t4)
     assert delta_4h == Decimal("3000000.00")
 
-    # ATR% from synthetic 1h candles with ~2% bar range -> ATR% ~ 2.0% -> buffer = 8.0%
+    # ATR% from synthetic 1h candles with ~2% bar range -> ATR% ~ 2.0% -> buffer = 6.4% (3.2x ATR, TP1=+1R, TP2=+2.2R)
     candles_1h = [{"time": 1700000000 + i * 3600, "o": "100", "h": "101", "l": "99", "c": "100", "v": "1000"} for i in range(20)]
     atr_pct = compute_atr_pct_from_candles(candles_1h)
     assert atr_pct == Decimal("2.00")
@@ -192,10 +192,10 @@ def test_whale_flow_deltas_atr_stops_and_btc_regime_gate(tmp_path: Path) -> None
         direction=SetupDirection.LONG,
         atr_1h_pct=atr_pct,
     )
-    assert buf == Decimal("8.0")
-    assert stop_px == Decimal("92.000")
-    assert tp1_px == Decimal("108.000")
-    assert tp2_px == Decimal("120.000")
+    assert buf == Decimal("6.4")
+    assert stop_px == Decimal("93.600")
+    assert tp1_px == Decimal("106.400")
+    assert tp2_px == Decimal("114.0800")
 
     # BTC bull regime check
     assert classify_btc_macro_regime(btc_change_24h_pct=Decimal("4.2")) == "RISK_ON_BULL"
@@ -335,11 +335,11 @@ async def test_paper_trader_directional_cap_tp1_partial_and_auto_leg_quarantine(
     assert res_tp1["auto_closed"] == 0
     tao_mid = store.get_journal_trade(tao_id)
     assert tao_mid is not None and tao_mid["status"] == "OPEN"
-    assert Decimal(tao_mid["invalidation_price_usd"]) == Decimal("100")  # moved to breakeven!
+    assert Decimal(tao_mid["invalidation_price_usd"]) == Decimal("100.25")  # moved to fee-covered breakeven!
     assert Decimal(tao_mid["remaining_size_usd"]) == Decimal("500.00")
     assert Decimal(tao_mid["tp1_realized_usd"]) == Decimal("39.40")
 
-    # 4. TAO pulls back to breakeven ($100) -> closes remaining 50% at BE with $0.60 fee -> net +$38.80 profit!
+    # 4. TAO pulls back to fee-covered breakeven ($100.25) -> closes remaining 50% near BE -> net +$40.05 profit!
     res_be = await evaluate_open_journal_triggers(
         store=store,
         mark_prices={"TAO": Decimal("100.00")},

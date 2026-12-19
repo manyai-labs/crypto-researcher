@@ -467,7 +467,25 @@ export function ProofStrategyLabSurface({
                         ) : null}
                         {t.tp1_hit_at_utc ? (
                           <span className="ml-1.5 rounded bg-emerald-400/15 px-1 text-[9.5px] text-emerald-300">
-                            TP1·BE
+                            TP1
+                          </span>
+                        ) : null}
+                        {isOpen && t.stop_ratchet_stage === 'TRAILING' ? (
+                          <span className="ml-1.5 rounded border border-emerald-400/35 bg-emerald-500/15 px-1 text-[9.5px] font-semibold text-emerald-300">
+                            TRAILING
+                          </span>
+                        ) : isOpen && t.stop_ratchet_stage === 'BREAKEVEN' ? (
+                          <span className="ml-1.5 rounded border border-amber-400/35 bg-amber-400/15 px-1 text-[9.5px] font-semibold text-amber-300">
+                            BE LOCKED
+                          </span>
+                        ) : null}
+                        {!isOpen && t.exit_reason === 'TRAILING_STOP_PROFIT' ? (
+                          <span className="ml-1.5 rounded bg-emerald-400/15 px-1 text-[9.5px] text-emerald-300">
+                            TRAIL WIN
+                          </span>
+                        ) : !isOpen && (t.exit_reason === 'BREAKEVEN_STOP' || t.exit_reason === 'TP1_THEN_BREAKEVEN') ? (
+                          <span className="ml-1.5 rounded bg-amber-400/15 px-1 text-[9.5px] text-amber-300">
+                            BE EXIT
                           </span>
                         ) : null}
                       </td>
