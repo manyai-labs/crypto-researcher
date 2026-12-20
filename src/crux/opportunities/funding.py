@@ -296,6 +296,9 @@ def compute_trade_accrued_funding_detail(
     rem_size = to_decimal(rem_raw, default=orig_size) if rem_raw is not None else orig_size
     entry_px = to_decimal(trade.get("entry_price_usd"), default=Decimal("0"))
     tp1_dt = _parse_utc_dt(trade.get("tp1_hit_at_utc"))
+    if str(trade.get("status") or "").upper() == "CLOSED" and rem_size <= Decimal("0") and tp1_dt is not None:
+        # Closed trades zero remaining_size_usd; restore the 50% post-TP1 notional held between tp1_hit_at_utc and close
+        rem_size = (orig_size * Decimal("0.5")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
     rows = store.list_hl_funding_history(
         sym,
         since_utc=expected[0],

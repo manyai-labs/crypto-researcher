@@ -384,11 +384,11 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
 
         page.goto(f"{live_dashboard_url}/app", wait_until="networkidle")
 
-        # 0. Cockpit topbar exposes an unobtrusive Overview link back to / and 3 unified primary surfaces
+        # 0. Cockpit topbar exposes an unobtrusive Overview link back to / and 4 unified primary surfaces
         overview_link = page.locator("[data-testid='link-back-overview']")
         assert overview_link.is_visible()
         assert overview_link.get_attribute("href") == "/"
-        assert page.locator("[data-testid^='nav-surface-']").count() == 3
+        assert page.locator("[data-testid^='nav-surface-']").count() == 4
 
         topbar_metrics = page.evaluate(
             """() => {
@@ -520,10 +520,22 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         page.locator("[data-testid='btn-run-backtest']").click()
         page.wait_for_selector("[data-testid='backtest-panel']:has-text('Out-of-Sample Calibrated')", timeout=10000)
 
-        # 8. Verify 1440x900, 1280x800, and 390x844 mobile responsiveness (zero horizontal overflow) across all 3 surfaces
+        # 7b. Surface 4 (Paper Strategy Arena): Normalized $10K chart, 6 Wave 1 cohorts, Noise Guardrail & Drawer
+        page.locator("[data-testid='nav-surface-arena']").click()
+        page.wait_for_selector("[data-testid='surface-arena']", state="visible", timeout=10000)
+        page.wait_for_selector("[data-testid='arena-equity-chart'] canvas", timeout=10000)
+        page.wait_for_selector("[data-testid='arena-leaderboard-table'] tbody tr", timeout=10000)
+        assert page.locator("[data-testid='arena-leaderboard-table'] tbody tr").count() == 6
+        page.wait_for_selector("[data-testid='arena-row-c1-le-ou-funding']:has-text('CALIBRATING / NOISE')", timeout=10000)
+        page.locator("[data-testid='arena-row-c1-le-ou-funding']").click()
+        page.wait_for_selector("[data-testid='arena-cohort-drawer']:has-text('arXiv:2605.06405v1')", timeout=10000)
+        page.keyboard.press("Escape")
+        page.wait_for_selector("[data-testid='arena-cohort-drawer']", state="detached", timeout=5000)
+
+        # 8. Verify 1440x900, 1280x800, and 390x844 mobile responsiveness (zero horizontal overflow) across all 4 surfaces
         for width, height in ((1440, 900), (1280, 800), (390, 844)):
             page.set_viewport_size({"width": width, "height": height})
-            for surf_id in ("trade", "portfolio", "lab"):
+            for surf_id in ("trade", "portfolio", "lab", "arena"):
                 page.locator(f"[data-testid='nav-surface-{surf_id}']").click()
                 if surf_id == "trade":
                     page.wait_for_selector("#kpi-journal-val:has-text('+$33.78')", timeout=10000)
@@ -535,8 +547,10 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
                         page.evaluate("window.scrollTo(0, 0)")
                 elif surf_id == "portfolio":
                     page.wait_for_selector("#contagion-svg g", timeout=10000)
-                else:
+                elif surf_id == "lab":
                     page.wait_for_selector("[data-testid='engine-attribution-table'] tbody tr", timeout=10000)
+                else:
+                    page.wait_for_selector("[data-testid='arena-leaderboard-table'] tbody tr", timeout=10000)
                 ov = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
                 assert ov <= 2, f"Horizontal overflow detected at {width}x{height} ({surf_id}): {ov}px"
 

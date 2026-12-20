@@ -1,4 +1,4 @@
-import { Activity, BarChart3, FlaskConical, LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Activity, BarChart3, FlaskConical, LogOut, RefreshCw, ShieldAlert, Trophy } from 'lucide-react';
 import { fmtSignedUsd, pnlTextColor } from '../api';
 import type { CockpitSurface, JournalSummary, WorkerHealth } from '../types';
 
@@ -6,6 +6,7 @@ const SURFACES: Array<{ id: CockpitSurface; label: string; shortLabel: string; i
   { id: 'trade', label: 'Trade Desk', shortLabel: 'Trade', icon: Activity },
   { id: 'portfolio', label: 'Portfolio & Risk OS', shortLabel: 'Risk OS', icon: ShieldAlert },
   { id: 'lab', label: 'Proof & Strategy Lab', shortLabel: 'Proof Lab', icon: FlaskConical },
+  { id: 'arena', label: 'Paper Arena', shortLabel: 'Arena', icon: Trophy },
 ];
 
 export function Topbar({

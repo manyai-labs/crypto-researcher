@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..arena.runner import reconcile_pending_arena_funding, snapshot_arena_daily_nav
 from ..dashboard.analytics import (
     build_investor_summary,
     friendly_chain_name,
@@ -25,6 +26,7 @@ from ..ledger.scoring import (
     compute_engine_attribution,
 )
 from ..ledger.store import HashChainLedger, LedgerTamperError
+from ..opportunities.charts import fetch_live_hl_mark_prices
 from ..ratchet.contagion_graph import get_cached_contagion_snapshot
 from ..registry import load_registry
 from ..schemas.identity import CanonicalAsset
@@ -358,6 +360,18 @@ async def run_daily_autopilot(
 
         store = get_store(db_path, database_url=database_url)
         if commit_resolutions:
+            try:
+                await reconcile_pending_arena_funding(store, sync_settled_funding=True)
+                open_arena_syms = {str(t["asset_symbol"]).upper() for t in store.list_arena_trades(status="OPEN", limit=0)}
+                live_marks = store.get_live_mark_prices(max_age_sec=900)
+                if not live_marks or any(sym not in live_marks for sym in open_arena_syms):
+                    rest_marks = await fetch_live_hl_mark_prices(use_cache=False)
+                    merged = dict(rest_marks)
+                    merged.update(live_marks)
+                    live_marks = merged
+                meta["arena_daily_nav"] = snapshot_arena_daily_nav(store=store, mark_prices=live_marks)
+            except Exception:
+                pass
             try:
                 meta["retention_pruned"] = store.prune_old_runtime_rows(retention_days=30)
             except Exception:

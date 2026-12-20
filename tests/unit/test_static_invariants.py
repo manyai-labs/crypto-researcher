@@ -35,6 +35,9 @@ def test_decimal_strict_financial_modules_forbid_float_casts() -> None:
     opp_dir = Path("src/crux/opportunities")
     if opp_dir.exists():
         targets.extend(sorted(p for p in opp_dir.glob("*.py") if p.name != "__init__.py"))
+    arena_dir = Path("src/crux/arena")
+    if arena_dir.exists():
+        targets.extend(sorted(p for p in arena_dir.glob("*.py") if p.name != "__init__.py"))
 
     violations: list[str] = []
     for path in targets:

@@ -22,6 +22,8 @@ from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import Any
 
+from ..arena.runner import run_arena_scan_pass
+from ..arena.tape import build_shared_market_tape
 from ..daemon.notifier import deliver_opportunity_alert
 from ..dashboard.analytics import load_protocol_receipts
 from ..ledger.store import HashChainLedger
@@ -722,15 +724,33 @@ async def run_opportunity_scan(
             engine_meta["feature_snapshots_error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
     should_paper = is_auto_paper_enabled() if auto_paper_trade is None else auto_paper_trade
+    serialized_setups = [json.loads(s.model_dump_json()) for s in final_setups]
+    live_marks = {coin: mkt.mark_price_usd for coin, mkt in all_hl_markets.items() if mkt.mark_price_usd > Decimal("0")}
     if should_paper:
-        live_marks = {coin: mkt.mark_price_usd for coin, mkt in all_hl_markets.items() if mkt.mark_price_usd > Decimal("0")}
         opened_paper = auto_log_paper_trades(
             store=store,
-            setups=[json.loads(s.model_dump_json()) for s in final_setups],
+            setups=serialized_setups,
             live_mark_prices=live_marks,
             now=now,
         )
         engine_meta["auto_paper_opened"] = len(opened_paper)
+
+    # 6. Paper Strategy Arena pass on single SharedMarketTape (0 extra HTTP calls, 0 Telegram, isolated from live journal)
+    try:
+        btc_regime_for_tape = str((engine_meta.get("hl_whales") or {}).get("btc_regime") or "CHOP_NEUTRAL")
+        tape = build_shared_market_tape(
+            store,
+            all_hl_markets=all_hl_markets,
+            setups=serialized_setups,
+            btc_price_usd=btc_px,
+            btc_regime=btc_regime_for_tape,
+            now=now,
+        )
+        arena_res = run_arena_scan_pass(store, tape, now=now)
+        engine_meta["arena_scan"] = arena_res
+    except Exception as exc:
+        engine_meta["arena_scan_error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+
     store.set_state("last_opportunity_scan_utc", now.isoformat())
     top_setups = [s for s in final_setups if s.score >= AUTO_LOCK_MIN_SCORE][:5]
     if not top_setups:

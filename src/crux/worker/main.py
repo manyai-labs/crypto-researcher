@@ -20,11 +20,13 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..arena.runner import evaluate_open_arena_triggers
 from ..daemon.briefing import run_daily_autopilot
 from ..daemon.filter_pipeline import MaterialityFilterPipeline
 from ..daemon.telegram_bot import poll_telegram_updates_once
 from ..daemon.watchers import execute_watch_sweep_with_actions
 from ..llm import load_local_env
+from ..opportunities.charts import fetch_live_hl_mark_prices
 from ..opportunities.paper_trader import evaluate_open_journal_triggers
 from ..opportunities.scorer import run_opportunity_scan
 from ..storage.factory import CruxStore, get_store
@@ -129,6 +131,19 @@ class CruxWorker:
                 raise
             except Exception as exc:
                 self.last_errors["journal_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+            try:
+                mark_ts_map = {sym: now for sym in mids}
+                await evaluate_open_arena_triggers(
+                    store=store,
+                    mark_prices=mids,
+                    mark_timestamps=mark_ts_map,
+                    sync_settled_funding_on_close=True,
+                    now=now,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_errors["arena_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
     def _resolve_target_slugs(self, store: CruxStore) -> list[str] | None:
         if self.scope == "all":
@@ -226,6 +241,32 @@ class CruxWorker:
                     raise
                 except Exception as exc:
                     self.last_errors["journal_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+                try:
+                    ws_store = self._store()
+                    open_arena = ws_store.list_arena_trades(status="OPEN", limit=0)
+                    open_arena_syms = {str(t["asset_symbol"]).upper() for t in open_arena}
+                    cached_with_ts = ws_store.get_live_mark_prices_with_timestamps(max_age_sec=300)
+                    fallback_marks = {s: pair[0] for s, pair in cached_with_ts.items()}
+                    fallback_ts = {s: pair[1] for s, pair in cached_with_ts.items()}
+                    missing_syms = open_arena_syms - set(fallback_marks)
+                    if open_arena_syms and (not fallback_marks or missing_syms):
+                        fresh_ts = datetime.now(timezone.utc)
+                        fresh_marks = await fetch_live_hl_mark_prices(use_cache=False)
+                        for s, px in fresh_marks.items():
+                            if s not in fallback_marks:
+                                fallback_marks[s] = px
+                                fallback_ts[s] = fresh_ts
+                    if fallback_marks:
+                        await evaluate_open_arena_triggers(
+                            store=ws_store,
+                            mark_prices=fallback_marks,
+                            mark_timestamps=fallback_ts,
+                            sync_settled_funding_on_close=True,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.last_errors["arena_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=float(self.watchdog_interval_sec))

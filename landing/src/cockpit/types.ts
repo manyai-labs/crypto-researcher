@@ -1,4 +1,4 @@
-export type CockpitSurface = 'trade' | 'portfolio' | 'lab';
+export type CockpitSurface = 'trade' | 'portfolio' | 'lab' | 'arena';
 export type ChartInterval = '15m' | '1h' | '4h';
 
 export interface OverviewData {
@@ -569,4 +569,158 @@ export interface WatchdogStatusResponse {
     ts_utc?: string;
   }>;
   worker?: WorkerHealth;
+}
+
+export interface ArenaEquityPoint {
+  day_utc: string;
+  equity_usd: string;
+}
+
+export interface ArenaLeaderboardRow {
+  cohort_id: string;
+  display_name: string;
+  paper_ref: string | null;
+  paradigm: 'TAKER_SWING' | 'BENCHMARK' | string;
+  strategy_key: string;
+  parent_cohort_id: string | null;
+  status: string;
+  trial_number: number;
+  config_sha256: string;
+  registered_at_utc: string;
+  starting_equity_usd: string;
+  equity_usd: string;
+  realized_pnl_usd: string;
+  unrealized_pnl_usd: string;
+  net_return_pct: string;
+  delta_vs_control_pct: string;
+  annualized_sharpe: string;
+  max_drawdown_pct: string;
+  fee_funding_drag_usd: string;
+  fee_funding_drag_pct: string;
+  cumulative_fees_usd: string;
+  cumulative_funding_usd: string;
+  stress_2x_net_pct: string;
+  soak_days: number;
+  regimes_covered: number;
+  n_trades_open: number;
+  n_trades_closed: number;
+  win_rate_pct: string | null;
+  kish_n_eff_2d: string;
+  kish_n_eff_asset: string;
+  kish_n_eff_epoch: string;
+  btc_beta: string | null;
+  btc_alpha_daily_pct: string | null;
+  btc_beta_r2: string | null;
+  paired_days: number;
+  hac_t_stat: string;
+  one_sided_p_value: string;
+  bh_fdr_q: string | null;
+  dsr_probability: string;
+  is_noise_locked: boolean;
+  verdict: string;
+  promotion_gates: {
+    soak_45d_2regimes: boolean;
+    kish_2d_40: boolean;
+    bh_fdr_and_dsr: boolean;
+    beta_stress_dd: boolean;
+  };
+}
+
+export interface ArenaOverviewResponse {
+  as_of_utc: string;
+  n_trials_cumulative: number;
+  execution_cost_bps: string;
+  noise_guardrail: { min_soak_days: number; min_kish_n_eff_2d: number };
+  promotion_gate_thresholds: {
+    min_soak_days: number;
+    min_regimes: number;
+    min_kish_n_eff_2d: number;
+    max_bh_fdr_q: string;
+    min_dsr: string;
+    max_beta_r2: string;
+    max_dd_vs_control_mult: string;
+  };
+  summary: {
+    total_cohorts: number;
+    active_cohorts: number;
+    promotion_eligible_count: number;
+    control_equity_usd: string;
+    control_net_return_pct: string;
+  };
+  leaderboard: ArenaLeaderboardRow[];
+  equity_curves: Record<string, ArenaEquityPoint[]>;
+}
+
+export interface ArenaTradeItem {
+  trade_id: string;
+  cohort_id: string;
+  setup_id: string | null;
+  asset_symbol: string;
+  display_name: string;
+  direction: string;
+  entry_price_usd: string;
+  invalidation_price_usd: string | null;
+  initial_stop_price_usd: string | null;
+  tp1_price_usd: string | null;
+  target_price_usd: string | null;
+  stop_ratchet_stage: string;
+  size_usd: string;
+  remaining_size_usd: string;
+  primary_engine: string | null;
+  btc_regime_at_entry: string | null;
+  decision_meta: Record<string, unknown>;
+  status: string;
+  opened_at_utc: string;
+  closed_at_utc: string | null;
+  exit_price_usd: string | null;
+  live_price_usd?: string | null;
+  unrealized_pnl_pct?: string | null;
+  unrealized_pnl_usd?: string | null;
+  accrued_funding_usd?: string | null;
+  tp1_hit_at_utc: string | null;
+  tp1_realized_usd: string | null;
+  fee_usd: string | null;
+  funding_usd: string | null;
+  realized_pnl_pct: string | null;
+  realized_pnl_usd: string | null;
+  exit_reason: string | null;
+}
+
+export interface ArenaCohortDetailResponse {
+  as_of_utc: string;
+  cohort: {
+    cohort_id: string;
+    display_name: string;
+    paper_ref: string | null;
+    paradigm: string;
+    strategy_key: string;
+    parent_cohort_id: string | null;
+    config: Record<string, unknown>;
+    config_sha256: string;
+    starting_equity_usd: string;
+    status: string;
+    trial_number: number;
+    registered_at_utc: string;
+  };
+  summary: ArenaLeaderboardRow | null;
+  daily_nav: Array<{
+    day_utc: string;
+    equity_usd: string;
+    daily_return_pct: string;
+    realized_pnl_usd: string;
+    unrealized_pnl_usd: string;
+    cumulative_fees_usd: string;
+    cumulative_funding_usd: string;
+    ce_risk_haircut_usd: string | null;
+    btc_regime: string;
+    open_positions: number;
+  }>;
+  regime_attribution: Array<{
+    btc_regime: string;
+    trades: number;
+    wins: number;
+    win_rate_pct: string;
+    net_pnl_usd: string;
+  }>;
+  trades: ArenaTradeItem[];
 }
