@@ -50,6 +50,7 @@ from .storage.bitemporal import BiTemporalStore
 from .verifiers.evm_proxy_admin_audit import run_evm_proxy_admin_audit
 from .verifiers.exit_liquidity_audit import run_exit_liquidity_audit
 from .verifiers.github_governance_audit import run_github_governance_audit
+from .verifiers.lvr_lp_audit import run_lvr_lp_audit
 from .verifiers.protocol_economics_audit import run_protocol_economics_audit
 from .verifiers.solana_mint_authority_audit import run_solana_mint_authority_audit
 
@@ -150,6 +151,11 @@ async def _run_audit_async(
     r_econ, d_econ = await run_protocol_economics_audit(entry)
     receipts.extend(r_econ)
     discrepancies.extend(d_econ)
+
+    r_lvr, d_lvr = await run_lvr_lp_audit(entry)
+    if r_lvr is not None:
+        receipts.append(r_lvr)
+    discrepancies.extend(d_lvr)
 
     r_liq, d_liq = await run_exit_liquidity_audit(entry)
     receipts.append(r_liq)

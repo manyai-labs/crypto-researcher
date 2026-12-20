@@ -25,7 +25,7 @@ from typing import Any
 from ..arena.runner import run_arena_scan_pass
 from ..arena.tape import build_shared_market_tape
 from ..daemon.notifier import deliver_opportunity_alert
-from ..dashboard.analytics import load_protocol_receipts
+from ..dashboard.analytics import build_lvr_audit_summary, load_protocol_receipts
 from ..ledger.store import HashChainLedger
 from ..registry import load_registry
 from ..schemas.opportunity import (
@@ -292,6 +292,19 @@ def score_and_merge_signals(
             if s.receipt.receipt_id not in receipt_ids:
                 receipt_ids.append(s.receipt.receipt_id)
             summaries.append(s.summary)
+
+        # Non-mutating LVR observability telemetry for linked DeFi protocols (keeps frozen C0 score intact; C3 consumes it)
+        if lead.protocol_slug:
+            try:
+                lvr_sum = build_lvr_audit_summary(load_protocol_receipts(vault_dir, lead.protocol_slug))
+                if lvr_sum is not None:
+                    merged_metrics["lvr_bleeding_flag"] = "true" if lvr_sum["lvr_bleeding_flag"] else "false"
+                    if lvr_sum.get("net_lp_yield_apr_pct") is not None:
+                        merged_metrics["lvr_net_lp_yield_apr_pct"] = str(lvr_sum["net_lp_yield_apr_pct"])
+                    if lvr_sum.get("adjusted_lvr_apr_pct") is not None:
+                        merged_metrics["lvr_adjusted_apr_pct"] = str(lvr_sum["adjusted_lvr_apr_pct"])
+            except Exception:
+                pass
 
         why_now = " ".join(summaries[:2])[:680]
         horizon: HorizonBucket = lead.horizon
@@ -745,6 +758,7 @@ async def run_opportunity_scan(
             btc_price_usd=btc_px,
             btc_regime=btc_regime_for_tape,
             now=now,
+            vault_dir=vault_dir,
         )
         arena_res = run_arena_scan_pass(store, tape, now=now)
         engine_meta["arena_scan"] = arena_res

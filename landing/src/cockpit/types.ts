@@ -430,6 +430,8 @@ export interface ProtocolItem {
   net_tvl_usd: string | null;
   annualized_fees_usd: string | null;
   sell_impact_250k_bps: string | null;
+  net_lp_yield_apr_pct?: string | null;
+  lvr_bleeding_flag?: boolean;
   health: 'verified' | 'warn' | 'critical';
   risk_label: string;
   portfolio_status: string | null;
@@ -444,6 +446,39 @@ export interface EvidenceReceiptItem {
   failure_reason: string | null;
   raw_payload_sha256: string;
   extracted_metrics: Record<string, string>;
+}
+
+export interface LvrAuditSummary {
+  receipt_id: string;
+  observed_at_utc: string;
+  status: 'ok' | 'warn' | 'crit' | string;
+  verdict: string;
+  explanation: string;
+  lvr_bleeding_flag: boolean;
+  emissions_masking_lvr_flag: boolean;
+  pool_count_audited: number;
+  audited_tvl_usd: string | null;
+  audited_tvl_display: string;
+  top_pool_symbol: string | null;
+  top_pool_chain: string | null;
+  top_pool_tvl_usd: string | null;
+  top_pool_tvl_display: string;
+  top_pool_fee_tier_bps: string | null;
+  chain_block_time_sec: string | null;
+  gas_delta_bps: string | null;
+  avg_fee_tier_bps: string | null;
+  realized_vol_ann_pct: string | null;
+  gross_fee_apr_pct: string | null;
+  reward_emissions_apr_pct: string | null;
+  frictionless_lvr_apr_pct: string | null;
+  adjusted_lvr_apr_pct: string | null;
+  arb_fee_recapture_apr_pct: string | null;
+  total_lvr_apr_pct: string | null;
+  net_lp_yield_apr_pct: string | null;
+  ci_band_half_width_pct: string | null;
+  ci_concentration_mult: string | null;
+  ci_breakeven_fee_apr_pct: string | null;
+  ci_expected_exit_days: string | null;
 }
 
 export interface ProtocolDetail {
@@ -470,6 +505,7 @@ export interface ProtocolDetail {
       receipt_id?: string | null;
     }>;
   };
+  lvr_audit?: LvrAuditSummary | null;
   kpis: Record<string, string | null>;
   dossier_markdown: string;
   dossier_gate_d2_passed: boolean;

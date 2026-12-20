@@ -115,6 +115,79 @@ def load_protocol_discrepancies(vault_dir: Path, slug: str, rcpt_ids: set[str]) 
     return discs
 
 
+def build_lvr_audit_summary(receipts: list[EvidenceReceipt]) -> dict[str, Any] | None:
+    """Extract deterministic Net-LP-Yield vs LVR forensic breakdown from the single newest verified `lvr_lp_audit.py` receipt."""
+    lvr_receipt = next(
+        (
+            r
+            for r in receipts
+            if r.status == EvidenceStatus.VERIFIED and r.verifier_name == "lvr_lp_audit.py"
+        ),
+        None,
+    )
+    if lvr_receipt is None:
+        return None
+    m = lvr_receipt.extracted_metrics
+    net_d = safe_decimal(m.get("net_lp_yield_apr_pct"))
+    gross_d = safe_decimal(m.get("gross_fee_apr_pct"))
+    total_lvr_d = safe_decimal(m.get("total_lvr_apr_pct"))
+    adj_lvr_d = safe_decimal(m.get("adjusted_lvr_apr_pct"))
+    reward_d = safe_decimal(m.get("reward_emissions_apr_pct"))
+    bleeding = m.get("lvr_bleeding_flag") == "true"
+    emissions_mask = m.get("emissions_masking_lvr_flag") == "true"
+
+    if bleeding:
+        status = "crit" if (net_d is not None and net_d <= Decimal("-10.00")) or emissions_mask else "warn"
+        verdict = f"LP Bleeding LVR ({net_d}% net)" if net_d is not None else "LP Bleeding LVR"
+    elif net_d is not None and net_d >= Decimal("2.00"):
+        status = "ok"
+        verdict = f"+{net_d}% Net LP Yield"
+    else:
+        status = "warn"
+        verdict = f"{net_d}% Net LP Yield (Tight)" if net_d is not None else "Break-Even / Tight"
+
+    explanation = (
+        f"Real trading fee APR ({gross_d or '0'}%) minus total LVR ({total_lvr_d or '0'}%, "
+        f"with {adj_lvr_d or '0'}% external arb+gas leakage at {m.get('chain_block_time_sec', '12.0')}s blocks) "
+        f"= {net_d or '0'}% net LP yield across {m.get('pool_count_audited', '0')} top AMM pool(s)."
+    )
+    if emissions_mask and reward_d is not None:
+        explanation += f" Token emissions ({reward_d}% APR) mask negative real LP economics."
+
+    return {
+        "receipt_id": lvr_receipt.receipt_id,
+        "observed_at_utc": lvr_receipt.observed_at_utc.isoformat(),
+        "status": status,
+        "verdict": verdict,
+        "explanation": explanation,
+        "lvr_bleeding_flag": bleeding,
+        "emissions_masking_lvr_flag": emissions_mask,
+        "pool_count_audited": int(safe_decimal(m.get("pool_count_audited")) or Decimal("0")),
+        "audited_tvl_usd": m.get("audited_tvl_usd"),
+        "audited_tvl_display": fmt_usd_short(m.get("audited_tvl_usd")),
+        "top_pool_symbol": m.get("top_pool_symbol"),
+        "top_pool_chain": m.get("top_pool_chain"),
+        "top_pool_tvl_usd": m.get("top_pool_tvl_usd"),
+        "top_pool_tvl_display": fmt_usd_short(m.get("top_pool_tvl_usd")),
+        "top_pool_fee_tier_bps": m.get("top_pool_fee_tier_bps"),
+        "chain_block_time_sec": m.get("chain_block_time_sec"),
+        "gas_delta_bps": m.get("gas_delta_bps"),
+        "avg_fee_tier_bps": m.get("avg_fee_tier_bps"),
+        "realized_vol_ann_pct": m.get("realized_vol_ann_pct"),
+        "gross_fee_apr_pct": m.get("gross_fee_apr_pct"),
+        "reward_emissions_apr_pct": m.get("reward_emissions_apr_pct"),
+        "frictionless_lvr_apr_pct": m.get("frictionless_lvr_apr_pct"),
+        "adjusted_lvr_apr_pct": m.get("adjusted_lvr_apr_pct"),
+        "arb_fee_recapture_apr_pct": m.get("arb_fee_recapture_apr_pct"),
+        "total_lvr_apr_pct": m.get("total_lvr_apr_pct"),
+        "net_lp_yield_apr_pct": m.get("net_lp_yield_apr_pct"),
+        "ci_band_half_width_pct": m.get("ci_band_half_width_pct"),
+        "ci_concentration_mult": m.get("ci_concentration_mult"),
+        "ci_breakeven_fee_apr_pct": m.get("ci_breakeven_fee_apr_pct"),
+        "ci_expected_exit_days": m.get("ci_expected_exit_days"),
+    }
+
+
 def build_investor_summary(
     entry: ProtocolEntry,
     receipts: list[EvidenceReceipt],
@@ -369,6 +442,15 @@ def build_investor_summary(
         g_verdict = "Governance check pending"
         g_detail = "No GitHub commit or Snapshot voting receipt verified for this asset yet."
 
+    lvr_summary = build_lvr_audit_summary(receipts)
+    if lvr_summary is not None and lvr_summary["lvr_bleeding_flag"]:
+        red_flags.append({
+            "severity": "high" if lvr_summary["status"] == "crit" else "medium",
+            "title": f"AMM LPs bleeding LVR ({lvr_summary['net_lp_yield_apr_pct']}% net yield)",
+            "explanation": lvr_summary["explanation"],
+            "receipt_id": lvr_summary["receipt_id"],
+        })
+
     seen_titles = {f["title"].lower() for f in red_flags}
     for d in discrepancies:
         sev = d.severity.value.lower()
@@ -423,6 +505,16 @@ def build_investor_summary(
             "receipt_id": g_rcpt,
         },
     ]
+    if lvr_summary is not None:
+        checks.append({
+            "key": "lp_lvr",
+            "title": "LP Yield vs LVR",
+            "question": "Do real fees beat adverse selection?",
+            "status": lvr_summary["status"],
+            "verdict": lvr_summary["verdict"],
+            "detail": lvr_summary["explanation"],
+            "receipt_id": lvr_summary["receipt_id"],
+        })
 
     statuses = {c["status"] for c in checks}
     if "crit" in statuses or any(f["severity"] == "high" for f in red_flags):
@@ -441,7 +533,7 @@ def build_investor_summary(
         top_issue = red_flags[0]["title"].lower() if red_flags else "items worth monitoring"
         headline = f"{entry.name} shows {tvl_txt}{fee_txt} — review {len(red_flags) or 1} caution item(s), led by {top_issue}."
     else:
-        headline = f"{entry.name} passes all 4 live checks with {tvl_txt}{fee_txt} and no critical red flags detected."
+        headline = f"{entry.name} passes all {len(checks)} live checks with {tvl_txt}{fee_txt} and no critical red flags detected."
 
     return {
         "risk_level": risk_level,
@@ -616,6 +708,7 @@ def build_comparison_matrix(slugs: list[str], vault_dir: Path) -> dict[str, Any]
     tvl_vals: dict[str, Decimal] = {}
     fee_vals: dict[str, Decimal] = {}
     yield_vals: dict[str, Decimal] = {}
+    lvr_net_vals: dict[str, Decimal] = {}
     slip_vals: dict[str, Decimal] = {}
     depth_vals: dict[str, Decimal] = {}
     flag_counts: dict[str, int] = {}
@@ -625,6 +718,7 @@ def build_comparison_matrix(slugs: list[str], vault_dir: Path) -> dict[str, Any]
         rcpts = load_protocol_receipts(vault_dir, slug)
         discs = load_protocol_discrepancies(vault_dir, slug, {r.receipt_id for r in rcpts})
         inv = build_investor_summary(entry, rcpts, discs)
+        lvr_sum = build_lvr_audit_summary(rcpts)
         check_map = {c["key"]: c for c in inv["checks"]}
 
         net_tvl, tvl_rcpt = latest_metric_with_receipt(rcpts, "net_deduplicated_tvl_usd")
@@ -637,6 +731,7 @@ def build_comparison_matrix(slugs: list[str], vault_dir: Path) -> dict[str, Any]
         tvl_d = safe_decimal(net_tvl)
         fee_d = safe_decimal(ann_fees)
         fy_d = _compute_fee_yield_pct(ann_fees, net_tvl)
+        lvr_net_d = safe_decimal(lvr_sum["net_lp_yield_apr_pct"]) if lvr_sum else None
         slip_d = safe_decimal(slip_250k)
         depth_d = safe_decimal(depth_2pct)
         excl_d = safe_decimal(excl_pct)
@@ -647,6 +742,8 @@ def build_comparison_matrix(slugs: list[str], vault_dir: Path) -> dict[str, Any]
             fee_vals[slug] = fee_d
         if fy_d is not None:
             yield_vals[slug] = fy_d
+        if lvr_net_d is not None:
+            lvr_net_vals[slug] = lvr_net_d
         if slip_d is not None:
             slip_vals[slug] = slip_d
         if depth_d is not None:
@@ -683,6 +780,16 @@ def build_comparison_matrix(slugs: list[str], vault_dir: Path) -> dict[str, Any]
                     "sub": "Annual fees / Real TVL",
                     "receipt_id": fee_rcpt or tvl_rcpt,
                 },
+                "net_lp_yield": {
+                    "display": f"{lvr_net_d}%" if lvr_net_d is not None else "—",
+                    "sub": (
+                        f"Fee {lvr_sum['gross_fee_apr_pct']}% − LVR {lvr_sum['total_lvr_apr_pct']}%"
+                        if lvr_sum
+                        else "AMM pools only"
+                    ),
+                    "status": lvr_sum["status"] if lvr_sum else None,
+                    "receipt_id": lvr_sum["receipt_id"] if lvr_sum else None,
+                },
                 "exit_slippage_250k": {
                     "display": "Book Exhausted" if slip_250k == "BOOK_EXHAUSTED" else fmt_bps_display(slip_250k),
                     "status": check_map["liquidity"]["status"],
@@ -710,6 +817,7 @@ def build_comparison_matrix(slugs: list[str], vault_dir: Path) -> dict[str, Any]
         "real_tvl": max(tvl_vals, key=lambda s: tvl_vals[s]) if tvl_vals else None,
         "annualized_fees": max(fee_vals, key=lambda s: fee_vals[s]) if fee_vals else None,
         "fee_yield": max(yield_vals, key=lambda s: yield_vals[s]) if yield_vals else None,
+        "net_lp_yield": max(lvr_net_vals, key=lambda s: lvr_net_vals[s]) if lvr_net_vals else None,
         "exit_slippage_250k": min(slip_vals, key=lambda s: slip_vals[s]) if slip_vals else None,
         "orderbook_depth_2pct": max(depth_vals, key=lambda s: depth_vals[s]) if depth_vals else None,
         "red_flags_count": min(flag_counts, key=lambda s: flag_counts[s]) if flag_counts else None,

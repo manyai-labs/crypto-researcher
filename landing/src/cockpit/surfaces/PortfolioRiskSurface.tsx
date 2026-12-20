@@ -790,15 +790,25 @@ export function PortfolioRiskSurface({
                     <p className="truncate font-medium">{p.name}</p>
                     <p className="font-mono text-[10px] text-[#6b768c]">{p.chain_label}</p>
                   </div>
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${
-                      p.health === 'critical'
-                        ? 'bg-rose-400'
-                        : p.health === 'warn'
-                          ? 'bg-amber-400'
-                          : 'bg-emerald-400'
-                    }`}
-                  />
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {p.lvr_bleeding_flag ? (
+                      <span
+                        title={`Net LP Yield ${p.net_lp_yield_apr_pct ?? ''}% after LVR`}
+                        className="rounded border border-rose-500/35 bg-rose-500/15 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-rose-300"
+                      >
+                        LVR
+                      </span>
+                    ) : null}
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        p.health === 'critical'
+                          ? 'bg-rose-400'
+                          : p.health === 'warn'
+                            ? 'bg-amber-400'
+                            : 'bg-emerald-400'
+                      }`}
+                    />
+                  </div>
                 </button>
               ))}
             </div>
@@ -894,7 +904,7 @@ export function PortfolioRiskSurface({
                     </p>
                   ) : null}
 
-                  {/* 4 Plain-English Forensic Checks */}
+                  {/* Plain-English Forensic Checks */}
                   <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {protoDetail.investor_summary.checks.map((c) => (
                       <div key={c.key} className="surface-well rounded-lg p-3">
@@ -917,6 +927,170 @@ export function PortfolioRiskSurface({
                     ))}
                   </div>
                 </div>
+
+                {/* DeFi AMM LVR Net-LP-Yield Forensic Card (Milionis et al. + Singh et al.) */}
+                {protoDetail.lvr_audit ? (
+                  <div
+                    id="lvr-forensic-card"
+                    data-testid="lvr-forensic-card"
+                    className="surface-obsidian rounded-xl p-5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-[14px] font-semibold text-[#eef1f6]">
+                            Net LP Yield (Fee APR − LVR)
+                          </h3>
+                          <span
+                            className={`rounded border px-2 py-0.5 font-mono text-[10.5px] font-semibold uppercase ${
+                              protoDetail.lvr_audit.lvr_bleeding_flag
+                                ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                : protoDetail.lvr_audit.status === 'ok'
+                                  ? 'border-emerald-400/40 bg-emerald-400/15 text-emerald-300'
+                                  : 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                            }`}
+                          >
+                            {protoDetail.lvr_audit.lvr_bleeding_flag
+                              ? 'LP BLEEDING LVR'
+                              : protoDetail.lvr_audit.status === 'ok'
+                                ? 'NET LP POSITIVE'
+                                : 'BREAK-EVEN / TIGHT'}
+                          </span>
+                          {protoDetail.lvr_audit.emissions_masking_lvr_flag ? (
+                            <span className="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-0.5 font-mono text-[10px] uppercase text-rose-300">
+                              Emissions Masking Loss
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-1 font-mono text-[11px] text-[#8490a6]">
+                          Milionis Corollary 5 + Singh CI Option · {protoDetail.lvr_audit.pool_count_audited} AMM pool(s) (
+                          {protoDetail.lvr_audit.audited_tvl_display} TVL) · Top: {protoDetail.lvr_audit.top_pool_symbol ?? '—'}{' '}
+                          on {protoDetail.lvr_audit.top_pool_chain ?? '—'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const rid = protoDetail.lvr_audit?.receipt_id;
+                            if (!rid) return;
+                            const found = protoDetail.receipts.find((r) => r.receipt_id === rid);
+                            onInspectReceipt(rid, found);
+                          }}
+                          className="rounded-lg border border-sky-400/30 bg-sky-400/10 px-2.5 py-1 font-mono text-[11px] text-sky-300 hover:bg-sky-400/20"
+                        >
+                          Proof {protoDetail.lvr_audit.receipt_id}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+                      <div className="surface-well rounded-lg p-3">
+                        <p className="font-mono text-[10.5px] uppercase text-[#8490a6]">Real Fee APR (apyBase)</p>
+                        <p className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-[#eef1f6]">
+                          {protoDetail.lvr_audit.gross_fee_apr_pct ?? '—'}%
+                        </p>
+                        <p className="mt-0.5 font-mono text-[10.5px] text-[#6b768c]">
+                          {Number(protoDetail.lvr_audit.reward_emissions_apr_pct ?? '0') > 0
+                            ? `Excl. ${protoDetail.lvr_audit.reward_emissions_apr_pct}% token rewards`
+                            : 'Zero emission inflation'}
+                        </p>
+                      </div>
+
+                      <div className="surface-well rounded-lg p-3">
+                        <p className="font-mono text-[10.5px] uppercase text-[#8490a6]">Total LVR Drag (LVRγ)</p>
+                        <p className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-amber-300">
+                          -{protoDetail.lvr_audit.total_lvr_apr_pct ?? '—'}%
+                        </p>
+                        <p className="mt-0.5 font-mono text-[10.5px] text-[#6b768c]">
+                          Vol {protoDetail.lvr_audit.realized_vol_ann_pct ?? '—'}% · Arb fee recap{' '}
+                          {protoDetail.lvr_audit.arb_fee_recapture_apr_pct ?? '—'}%
+                        </p>
+                      </div>
+
+                      <div className="surface-well rounded-lg p-3">
+                        <p className="font-mono text-[10.5px] uppercase text-[#8490a6]">Net LP Yield</p>
+                        <p
+                          className={`mt-1 font-mono text-[18px] font-semibold tabular-nums ${pnlTextColor(
+                            protoDetail.lvr_audit.net_lp_yield_apr_pct
+                          )}`}
+                        >
+                          {fmtSignedPct(protoDetail.lvr_audit.net_lp_yield_apr_pct)}
+                        </p>
+                        <p className="mt-0.5 font-mono text-[10.5px] text-[#6b768c]">
+                          Delta-hedged Fee APR − Total LVR
+                        </p>
+                      </div>
+
+                      <div className="surface-well rounded-lg p-3">
+                        <p className="font-mono text-[10.5px] uppercase text-[#8490a6]">Ext. Arb + Gas Leakage</p>
+                        <p className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-rose-300">
+                          {protoDetail.lvr_audit.adjusted_lvr_apr_pct ?? '—'}%
+                        </p>
+                        <p className="mt-0.5 font-mono text-[10.5px] text-[#6b768c]">
+                          Δt {protoDetail.lvr_audit.chain_block_time_sec ?? '—'}s · Fee{' '}
+                          {protoDetail.lvr_audit.avg_fee_tier_bps ?? '—'}bp · Gas{' '}
+                          {protoDetail.lvr_audit.gas_delta_bps ?? '—'}bp
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#06080d] px-3.5 py-2.5 font-mono text-[11px] text-[#b6c0d2]">
+                      <span>
+                        Singh CI Range (±{protoDetail.lvr_audit.ci_band_half_width_pct ?? '15.0'}% ·{' '}
+                        {protoDetail.lvr_audit.ci_concentration_mult ?? '—'}× conc.):{' '}
+                        <strong className="text-[#eef1f6]">
+                          Break-even {protoDetail.lvr_audit.ci_breakeven_fee_apr_pct ?? '—'}% APR
+                        </strong>
+                      </span>
+                      <span>
+                        Expected First-Exit (τ̄):{' '}
+                        <strong className="text-sky-300">
+                          {protoDetail.lvr_audit.ci_expected_exit_days ?? '—'} days
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+                ) : ['dex', 'yield', 'perp_dex', 'dex_aggregator'].includes(protoDetail.protocol.category) ? (
+                  <div className="surface-obsidian flex flex-wrap items-center justify-between gap-3 rounded-xl p-4">
+                    <div>
+                      <h3 className="text-[13.5px] font-semibold text-[#eef1f6]">Net LP Yield (Fee APR − LVR)</h3>
+                      <p className="mt-0.5 font-mono text-[11px] text-[#8490a6]">
+                        No verified LVR LP receipt cached yet for this AMM/DeFi protocol.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={actionBusy !== null}
+                      onClick={async () => {
+                        const targetSlug = protoDetail.protocol.slug;
+                        setActionBusy('lvr');
+                        setProtoErr(null);
+                        try {
+                          await apiFetch(`/api/actions/lvr-audit/${encodeURIComponent(targetSlug)}`, {
+                            method: 'POST',
+                          });
+                          if (selectedSlugRef.current === targetSlug) {
+                            const refreshed = await apiFetch<ProtocolDetail>(
+                              `/api/protocols/${encodeURIComponent(targetSlug)}?monthly_unlock_usd=${debouncedUnlockM * 1_000_000}`
+                            );
+                            if (selectedSlugRef.current === targetSlug) {
+                              setProtoDetail(refreshed);
+                            }
+                          }
+                          await onRefreshProtocols();
+                        } catch (err) {
+                          setProtoErr(err instanceof Error ? err.message : 'LVR LP audit failed');
+                        } finally {
+                          setActionBusy(null);
+                        }
+                      }}
+                      className="rounded-lg border border-emerald-400/35 bg-emerald-400/15 px-3 py-1.5 font-mono text-[11.5px] font-medium text-emerald-300 hover:bg-emerald-400/25 disabled:opacity-55"
+                    >
+                      {actionBusy === 'lvr' ? 'Auditing LVR…' : 'Run LVR LP Audit'}
+                    </button>
+                  </div>
+                ) : null}
 
                 {/* 4-Regime Stress Simulator */}
                 {protoDetail.simulation ? (
@@ -1029,6 +1203,7 @@ export function PortfolioRiskSurface({
                       ['real_tvl', 'Real Deduplicated TVL'],
                       ['annualized_fees', 'Annualized Protocol Fees'],
                       ['fee_yield', 'Fee Yield (Fees / TVL)'],
+                      ['net_lp_yield', 'Net LP Yield (vs LVR)'],
                       ['exit_slippage_250k', '$250K Exit Slippage'],
                       ['orderbook_depth_2pct', '±2% Orderbook Depth'],
                       ['governance', 'Devs & Governance'],
