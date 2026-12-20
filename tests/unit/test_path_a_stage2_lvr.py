@@ -21,12 +21,14 @@ from fastapi.testclient import TestClient
 
 from crux.arena.runner import run_arena_scan_pass
 from crux.arena.tape import build_shared_market_tape
+from crux.cli import _render_receipt_backed_dossier
 from crux.dashboard.analytics import (
     build_comparison_matrix,
     build_investor_summary,
     build_lvr_audit_summary,
 )
 from crux.dashboard.app import create_dashboard_app
+from crux.gates.citation_linter import lint_markdown_output
 from crux.opportunities.universe import HyperliquidPerpMarket
 from crux.registry import load_registry
 from crux.schemas.receipts import EvidenceStatus
@@ -385,8 +387,9 @@ def test_arena_c3_lvr_defi_trap_ablation_and_portfolio_api(tmp_path: Path, monke
 
     # 2. Verify Portfolio & Risk OS API serves `lvr_audit` + Compare Matrix `net_lp_yield`
     monkeypatch.delenv("CRUX_PUBLIC_READONLY", raising=False)
-    monkeypatch.delenv("CRUX_AUTH_USERNAME", raising=False)
-    monkeypatch.delenv("CRUX_AUTH_PASSWORD", raising=False)
+    monkeypatch.delenv("CRUX_AUTH_ENABLED", raising=False)
+    monkeypatch.delenv("CRUX_LOGIN_USER", raising=False)
+    monkeypatch.delenv("CRUX_LOGIN_PASSWORD", raising=False)
     app = create_dashboard_app(
         vault_dir=vault_dir,
         ledger_path=tmp_path / "ledger.jsonl",
@@ -400,6 +403,8 @@ def test_arena_c3_lvr_defi_trap_ablation_and_portfolio_api(tmp_path: Path, monke
     det = r_det.json()
     assert det["lvr_audit"] is not None
     assert det["lvr_audit"]["lvr_bleeding_flag"] is True
+    assert det["lvr_audit"]["is_fresh"] is True
+    assert det["lvr_auditable"] is True
     assert det["lvr_audit"]["receipt_id"] == rcpt.receipt_id
     assert det["kpis"]["net_lp_yield_apr_pct"] == rcpt.extracted_metrics["net_lp_yield_apr_pct"]
 
@@ -407,3 +412,172 @@ def test_arena_c3_lvr_defi_trap_ablation_and_portfolio_api(tmp_path: Path, monke
     uni_col = next(p for p in cmp_mat["protocols"] if p["slug"] == "uniswap")
     assert "net_lp_yield" in uni_col["metrics"]
     assert uni_col["metrics"]["net_lp_yield"]["receipt_id"] == rcpt.receipt_id
+
+    # Gate D2 citation linter MUST pass on rendered dossier containing LVR receipt & discrepancy
+    dossier_md = _render_receipt_backed_dossier(uni, [rcpt], discs)
+    lint_res = lint_markdown_output(dossier_md, {rcpt.receipt_id: rcpt})
+    assert lint_res.passed, f"Gate D2 dossier lint violations: {lint_res.violations}"
+
+
+def test_lvr_coderabbit_hardening_invariants(tmp_path: Path, monkeypatch: Any) -> None:
+    """Regression suite for CodeRabbit PR #27 findings (#1-#4, S1-S2, S5, S7-S8)."""
+    reg = load_registry(Path("crux-vault"))
+    uni = reg["uniswap"]
+
+    # #1: Missing/invalid apyBase fails closed UNVERIFIED (explicit numeric "0.00" remains valid)
+    missing_fee_pools = [
+        {
+            "pool": "uni-missing-fee",
+            "project": "uniswap-v3",
+            "chain": "Ethereum",
+            "symbol": "WETH-USDC",
+            "tvlUsd": "20000000",
+            "apyBase": None,
+            "apyReward": "25.00",
+            "poolMeta": "0.05%",
+            "stablecoin": False,
+            "ilRisk": "yes",
+            "exposure": "multi",
+        },
+        {
+            "pool": "uni-bad-fee",
+            "project": "uniswap-v3",
+            "chain": "Ethereum",
+            "symbol": "WETH-USDT",
+            "tvlUsd": "15000000",
+            "apyBase": "not-a-number",
+            "apyReward": "10.00",
+            "poolMeta": "0.05%",
+            "stablecoin": False,
+            "ilRisk": "yes",
+            "exposure": "multi",
+        },
+    ]
+    r_miss, d_miss = asyncio.run(
+        run_lvr_lp_audit(uni, pools_override=missing_fee_pools, vol_override={"ETH": Decimal("0.80")})
+    )
+    assert r_miss is not None
+    assert r_miss.status == EvidenceStatus.UNVERIFIED
+    assert "apyBase" in (r_miss.failure_reason or "")
+    assert d_miss == []
+
+    zero_fee_pools = [dict(missing_fee_pools[0], apyBase="0.00")]
+    r_zero, d_zero = asyncio.run(
+        run_lvr_lp_audit(uni, pools_override=zero_fee_pools, vol_override={"ETH": Decimal("0.80")})
+    )
+    assert r_zero is not None
+    assert r_zero.status == EvidenceStatus.VERIFIED
+    assert r_zero.extracted_metrics["gross_fee_apr_pct"] == "0.00"
+    assert len(d_zero) == 1
+
+    # #2: Volatility candle fetch failure fails closed UNVERIFIED (no fabricated fallback vol)
+    async def _empty_chart(**kwargs: Any) -> dict[str, Any]:
+        _ = kwargs
+        return {"candles": []}
+
+    monkeypatch.setattr("crux.verifiers.lvr_lp_audit.fetch_asset_mini_chart", _empty_chart)
+    r_novol, d_novol = asyncio.run(
+        run_lvr_lp_audit(uni, pools_override=[dict(missing_fee_pools[0], apyBase="5.00")])
+    )
+    assert r_novol is not None
+    assert r_novol.status == EvidenceStatus.UNVERIFIED
+    assert "Volatility evidence unavailable" in (r_novol.failure_reason or "")
+    assert d_novol == []
+
+    # S1 & S2: Extreme Singh risk_free_rate / tiny sigma_ann never overflows Decimal.exp(), and large dt is safely clamped
+    ci_extreme = compute_singh_ci_range_metrics(
+        sigma_ann=Decimal("0.005"),
+        block_time_sec=Decimal("99999999"),
+        fee_tier_frac=Decimal("0.0030"),
+        band_half_width_pct=Decimal("50.0"),
+        risk_free_rate=Decimal("10.0"),
+    )
+    assert ci_extreme.ci_expected_exit_days > Decimal("0")
+    assert ci_extreme.ci_breakeven_fee_apr_pct >= Decimal("0")
+
+    # #4: Expired LVR receipt MUST NOT supply live C3 bleeding flag on SharedMarketTape
+    vault_dir = tmp_path / "vault_fresh"
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    (vault_dir / "registry.yaml").write_text(Path("crux-vault/registry.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    stale_rcpt = r_zero.model_copy(
+        update={
+            "observed_at_utc": datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc),
+            "freshness_ttl_sec": 3600,
+        }
+    )
+    u_dir = vault_dir / "protocols" / "uniswap" / "receipts"
+    u_dir.mkdir(parents=True, exist_ok=True)
+    (u_dir / f"{stale_rcpt.receipt_id}.json").write_text(stale_rcpt.model_dump_json(indent=2), encoding="utf-8")
+
+    store = BiTemporalStore(tmp_path / "stale_tape.db")
+    later = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    assert build_lvr_audit_summary([stale_rcpt], now=later, require_fresh=True) is None
+    tape_stale = build_shared_market_tape(
+        store,
+        all_hl_markets={},
+        setups=[{"asset_symbol": "UNI", "protocol_slug": "uniswap", "direction": "LONG", "score": "80.0"}],
+        now=later,
+        vault_dir=vault_dir,
+    )
+    assert "uniswap" not in tape_stale.lvr_bleeding_slugs
+
+    # #3, S5 & S8: Corrupted discrepancies.jsonl -> 409 preserving file; CRUX_PUBLIC_READONLY=1 auth; recovery clears bleed
+    disc_path = vault_dir / "protocols" / "uniswap" / "discrepancies.jsonl"
+    corrupt_text = "{not-valid-json\n"
+    disc_path.write_text(corrupt_text, encoding="utf-8")
+
+    monkeypatch.setenv("CRUX_PUBLIC_READONLY", "1")
+    monkeypatch.setenv("CRUX_ADMIN_TOKEN", "stage2-admin-secret")
+    monkeypatch.delenv("CRUX_AUTH_ENABLED", raising=False)
+    monkeypatch.delenv("CRUX_LOGIN_USER", raising=False)
+    monkeypatch.delenv("CRUX_LOGIN_PASSWORD", raising=False)
+
+    app = create_dashboard_app(
+        vault_dir=vault_dir,
+        ledger_path=tmp_path / "ledger2.jsonl",
+        db_path=tmp_path / "api2.db",
+        shadow_db_path=tmp_path / "shadow2.db",
+    )
+    client = TestClient(app)
+
+    # Unauthenticated POST blocked with 403 under CRUX_PUBLIC_READONLY=1
+    assert client.post("/api/actions/lvr-audit/uniswap").status_code == 403
+
+    # Authenticated POST hits corrupted discrepancies.jsonl -> fail-closed 409 & preserves original file
+    hdrs = {"Authorization": "Bearer stage2-admin-secret"}
+    r_corrupt = client.post("/api/actions/lvr-audit/uniswap", headers=hdrs)
+    assert r_corrupt.status_code == 409
+    assert disc_path.read_text(encoding="utf-8") == corrupt_text
+
+    # Replace with valid prior LVR bleed discrepancy, then re-audit healthy -> clears DISC-uniswap-lvr-bleed!
+    disc_path.write_text(d_zero[0].model_dump_json() + "\n", encoding="utf-8")
+
+    async def _healthy_audit(entry: Any, **kwargs: Any) -> tuple[Any, list[Any]]:
+        _ = kwargs
+        return await run_lvr_lp_audit(
+            entry,
+            pools_override=[
+                {
+                    "pool": "uni-healthy-recover",
+                    "project": "uniswap-v3",
+                    "chain": "Arbitrum",
+                    "symbol": "WETH-USDC",
+                    "tvlUsd": "40000000",
+                    "apyBase": "45.00",
+                    "apyReward": "0.00",
+                    "poolMeta": "0.05%",
+                    "stablecoin": False,
+                    "ilRisk": "yes",
+                    "exposure": "multi",
+                }
+            ],
+            vol_override={"ETH": Decimal("0.65")},
+        )
+
+    monkeypatch.setattr("crux.dashboard.routes.vault.run_lvr_lp_audit", _healthy_audit)
+    r_ok = client.post("/api/actions/lvr-audit/uniswap", headers=hdrs)
+    assert r_ok.status_code == 200
+    assert r_ok.json()["receipt_status"] == "VERIFIED"
+    assert r_ok.json()["lvr_audit"]["lvr_bleeding_flag"] is False
+    assert "DISC-uniswap-lvr-bleed" not in disc_path.read_text(encoding="utf-8")
+

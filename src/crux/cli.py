@@ -480,6 +480,10 @@ def run_court_command(
         r_ec, d_ec = await run_protocol_economics_audit(entry)
         receipts.extend(r_ec)
         discs.extend(d_ec)
+        r_lvr, d_lvr = await run_lvr_lp_audit(entry)
+        if r_lvr is not None:
+            receipts.append(r_lvr)
+        discs.extend(d_lvr)
         r_lq, d_lq = await run_exit_liquidity_audit(entry)
         receipts.append(r_lq)
         discs.extend(d_lq)

@@ -296,7 +296,11 @@ def score_and_merge_signals(
         # Non-mutating LVR observability telemetry for linked DeFi protocols (keeps frozen C0 score intact; C3 consumes it)
         if lead.protocol_slug:
             try:
-                lvr_sum = build_lvr_audit_summary(load_protocol_receipts(vault_dir, lead.protocol_slug))
+                lvr_sum = build_lvr_audit_summary(
+                    load_protocol_receipts(vault_dir, lead.protocol_slug),
+                    now=ref_now,
+                    require_fresh=True,
+                )
                 if lvr_sum is not None:
                     merged_metrics["lvr_bleeding_flag"] = "true" if lvr_sum["lvr_bleeding_flag"] else "false"
                     if lvr_sum.get("net_lp_yield_apr_pct") is not None:

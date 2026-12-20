@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -27,7 +30,7 @@ from ...schemas.receipts import EvidenceReceipt, EvidenceStatus
 from ...security.mcp_pin import inspect_mcp_lock_status
 from ...security.prior_masker import mask_user_query
 from ...security.quarantine import QuarantinedNarrative
-from ...verifiers.lvr_lp_audit import run_lvr_lp_audit
+from ...verifiers.lvr_lp_audit import is_lp_auditable_protocol, run_lvr_lp_audit
 from ..analytics import (
     build_comparison_matrix,
     build_investor_summary,
@@ -43,6 +46,23 @@ from ..auth import is_auth_enabled
 from ..context import AddProtocolRequest, DashboardContext, _dossier_eval_timestamp
 
 logger = logging.getLogger(__name__)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def build_vault_router(ctx: DashboardContext) -> APIRouter:
@@ -260,6 +280,7 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
             "portfolio_status": portfolio_item["status"] if portfolio_item else None,
             "investor_summary": investor_summary,
             "lvr_audit": lvr_audit,
+            "lvr_auditable": is_lp_auditable_protocol(entry),
             "kpis": {
                 "gross_tvl_usd": latest_metric(rcpts, "gross_tvl_usd"),
                 "net_tvl_usd": latest_metric(rcpts, "net_deduplicated_tvl_usd"),
@@ -339,30 +360,46 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
         if slug not in reg:
             raise HTTPException(status_code=404, detail=f"Unknown protocol: {slug}")
         entry = reg[slug]
-        rcpt, discs = await run_lvr_lp_audit(entry, force=True, use_cache=True)
         proto_dir = ctx.vault_dir / "protocols" / slug
+        disc_path = proto_dir / "discrepancies.jsonl"
+
+        # Fail-closed: validate existing discrepancies.jsonl BEFORE mutating any file (matches api_run_court)
+        existing: list[DiscrepancyRecord] = []
+        if disc_path.exists():
+            for line_no, raw_line in enumerate(disc_path.read_text(encoding="utf-8").splitlines(), start=1):
+                if raw_line.strip():
+                    try:
+                        existing.append(DiscrepancyRecord.model_validate_json(raw_line))
+                    except Exception as exc:
+                        logger.warning("Corrupted discrepancy record in %s line %d: %s", disc_path, line_no, exc)
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Fail-closed: corrupted discrepancy record in {disc_path.name} line {line_no}",
+                        ) from exc
+
+        rcpt, discs = await run_lvr_lp_audit(entry, force=True, use_cache=False)
         rcpt_dir = proto_dir / "receipts"
-        rcpt_dir.mkdir(parents=True, exist_ok=True)
         if rcpt is not None:
-            (rcpt_dir / f"{rcpt.receipt_id}.json").write_text(rcpt.model_dump_json(indent=2), encoding="utf-8")
-        if discs:
-            disc_path = proto_dir / "discrepancies.jsonl"
-            existing: list[DiscrepancyRecord] = []
-            if disc_path.exists():
-                for line in disc_path.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        try:
-                            existing.append(DiscrepancyRecord.model_validate_json(line))
-                        except Exception:
-                            continue
+            _atomic_write_text(rcpt_dir / f"{rcpt.receipt_id}.json", rcpt.model_dump_json(indent=2))
+
+        if rcpt is not None and rcpt.status == EvidenceStatus.VERIFIED:
             by_id = {d.discrepancy_id: d for d in existing}
-            for d in discs:
-                by_id[d.discrepancy_id] = d
-            disc_path.write_text(
-                "\n".join(d.model_dump_json() for d in by_id.values()) + "\n",
-                encoding="utf-8",
+            lvr_disc_id = f"DISC-{slug}-lvr-bleed"
+            if discs:
+                for d in discs:
+                    by_id[d.discrepancy_id] = d
+            else:
+                by_id.pop(lvr_disc_id, None)
+            new_disc_text = (
+                "\n".join(d.model_dump_json() for d in by_id.values()) + "\n"
+                if by_id
+                else ""
             )
-        ctx.vault_overview_cache["expires_at"] = 0.0
+            if disc_path.exists() or by_id:
+                _atomic_write_text(disc_path, new_disc_text)
+
+        with ctx.vault_overview_lock:
+            ctx.vault_overview_cache["expires_at"] = 0.0
         refreshed_rcpts = load_protocol_receipts(ctx.vault_dir, slug)
         return {
             "status": "ok",
@@ -385,7 +422,8 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
             commit_forecast=True,
             enable_llm=llm,
         )
-        ctx.vault_overview_cache["expires_at"] = 0.0
+        with ctx.vault_overview_lock:
+            ctx.vault_overview_cache["expires_at"] = 0.0
         return {
             "status": "ok",
             "dossier": str(path),
@@ -532,7 +570,8 @@ def build_vault_router(ctx: DashboardContext) -> APIRouter:
             code = 409 if "already" in msg.lower() else 400
             raise HTTPException(status_code=code, detail=msg) from exc
 
-        ctx.vault_overview_cache["expires_at"] = 0.0
+        with ctx.vault_overview_lock:
+            ctx.vault_overview_cache["expires_at"] = 0.0
         audit_summary: dict[str, Any] | None = None
         if req.run_audit:
             path, rcpts, discs, used_model = await _run_audit_async(

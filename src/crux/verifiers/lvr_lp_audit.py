@@ -12,9 +12,10 @@ Implements exact closed-form pure-Decimal math from the LVR paper trilogy on 100
 
 Hard Invariants:
 - 100% `decimal.Decimal` arithmetic (ZERO `float(...)` calls — enforced by `test_static_invariants.py`).
-- Universal Gate D2: emits SHA-256 hashed `EvidenceReceipt` with replay command, fail-closed `UNVERIFIED`
-  on transport/upstream failures, and strictly evaluates real `apyBase` trading fees (NEVER counting
-  inflationary `apyReward` token emissions as sustainable LP yield).
+- Universal Gate D2: emits SHA-256 hashed `EvidenceReceipt` with replay command and truthful upstream
+  fetch timestamp (`freshness_ttl_sec=21600`), strictly evaluates observed real `apyBase` trading fees
+  (NEVER counting inflationary `apyReward` emissions or coercing missing `apyBase` to zero), and fails
+  closed (`UNVERIFIED`, zero discrepancies) whenever required fee or realized volatility evidence is missing.
 """
 
 from __future__ import annotations
@@ -59,6 +60,9 @@ MAX_AUDITED_POOLS = 10
 DEFAULT_CI_BAND_HALF_WIDTH_PCT = Decimal("15.0")
 DEFAULT_RISK_FREE_RATE = Decimal("0.04")
 LVR_BLEEDING_THRESHOLD_PCT = Decimal("-2.00")
+
+# Receipt freshness TTL aligned with the 6-hour pools cache cadence
+LVR_RECEIPT_FRESHNESS_TTL_SEC = 21600
 
 # Protocol categories expected to operate multi-asset AMM/LP pools
 LP_AUDIT_CATEGORIES: frozenset[str] = frozenset({"dex", "yield", "perp_dex", "dex_aggregator"})
@@ -149,31 +153,40 @@ _ETH_CORR_TOKENS: frozenset[str] = frozenset({
 })
 _BTC_CORR_TOKENS: frozenset[str] = frozenset({
     "BTC", "WBTC", "CBBTC", "TBTC", "LBTC", "SOLVBTC", "EBTC", "FBTC", "BTCB", "RENBTC", "SBTC",
+    "WBTC.B", "BTC.B",
 })
 _SOL_CORR_TOKENS: frozenset[str] = frozenset({
     "SOL", "WSOL", "JITOSOL", "MSOL", "BSOL", "JUPSOL", "INF", "BNSOL", "DSOL", "HSOL",
 })
-_MAJOR_BASE_SYMBOLS: frozenset[str] = frozenset({"BTC", "ETH", "SOL", "BNB", "AVAX", "LINK", "AAVE", "UNI", "HYPE"})
 
 _FEE_META_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*%", re.IGNORECASE)
 _FEE_BPS_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*bps?\b", re.IGNORECASE)
 
-# Process-level 6h TTL cache for slimmed `yields.llama.fi/pools` rows (~2-3 MB) + raw SHA-256
-_POOLS_CACHE_TTL_SEC = 21600
-_POOLS_CACHE: tuple[int, str, list[dict[str, Any]]] | None = None
+# Process-level 6h monotonic TTL cache for slimmed `yields.llama.fi/pools` rows (~2-3 MB) + fetch UTC + SHA-256
+_POOLS_CACHE_TTL_NS = LVR_RECEIPT_FRESHNESS_TTL_SEC * 1_000_000_000
+_POOLS_CACHE: tuple[int, datetime, str, tuple[dict[str, Any], ...]] | None = None
 _POOLS_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 
 
-def _to_dec(raw: Any, default: Decimal = _ZERO) -> Decimal:
-    if raw is None or raw == "":
-        return default
+def _parse_optional_dec(raw: Any) -> Decimal | None:
+    """Parse finite Decimal strictly; reject None, empty string, bool, NaN, Inf, or malformed text."""
+    if raw is None or isinstance(raw, bool):
+        return None
     if isinstance(raw, Decimal):
-        return raw if raw.is_finite() else default
+        return raw if raw.is_finite() else None
+    text = str(raw).strip()
+    if not text:
+        return None
     try:
-        val = Decimal(str(raw).strip())
-        return val if val.is_finite() else default
+        val = Decimal(text)
+        return val if val.is_finite() else None
     except (InvalidOperation, ValueError):
-        return default
+        return None
+
+
+def _to_dec(raw: Any, default: Decimal = _ZERO) -> Decimal:
+    parsed = _parse_optional_dec(raw)
+    return parsed if parsed is not None else default
 
 
 def _get_pools_lock() -> asyncio.Lock:
@@ -241,7 +254,7 @@ def compute_milionis_lvr_components(
       - `FEE/V = lambda * P_trade * ((e^(gamma/2) - e^(-gamma/2)) / 2) * (1 - e^(-delta/2) / (1 + 1/(2*theta)))`
     """
     sig = max(Decimal("0.005"), min(Decimal("4.0"), _to_dec(sigma_ann, Decimal("0.65"))))
-    dt = max(Decimal("0.05"), _to_dec(block_time_sec, Decimal("12.0")))
+    dt = max(Decimal("0.05"), min(Decimal("3600"), _to_dec(block_time_sec, Decimal("12.0"))))
     fee_f = max(_ZERO, min(Decimal("0.10"), _to_dec(fee_tier_frac, Decimal("0.0030"))))
     delta = max(_ZERO, min(Decimal("0.05"), _to_dec(gas_delta_frac, _ZERO)))
     mult = max(_ONE, _to_dec(concentration_mult, _ONE))
@@ -274,9 +287,8 @@ def compute_milionis_lvr_components(
         sinh_d4 = (exp_d4 - exp_md4) / _TWO
         cosh_d2_minus_1 = _TWO * sinh_d4 * sinh_d4
 
+        # With dt <= 3600s and sig <= 4.0, lvr0 / lam_yr <= 2 / 8760 ~= 0.00023 << 1
         block_denom = _ONE - (lvr0 / lam_yr)
-        if block_denom <= Decimal("1e-9"):
-            block_denom = Decimal("1e-9")
 
         arb_rate = lvr0 * p_trade * (exp_g2 / block_denom) * (cosh_d2 + _TWO * theta * sinh_d2)
         gas_rate = lam_yr * p_trade * exp_g2 * cosh_d2_minus_1
@@ -324,37 +336,39 @@ def compute_singh_ci_range_metrics(
 
     Uses log-symmetric range `[S_0 / rho, S_0 * rho]` where `rho = 1 + band_half_width_pct / 100`.
     In-range capital/LVR amplification is `m(rho) = 1 / (1 - rho^(-1/2))`.
+    On log-symmetric bounds `L = ln(rho)`, Theorem 7 reduces identically to the overflow-free formula
+    `tau_bar = (L / a) * tanh((a * L) / sigma^2)` (with `L^2 / sigma^2` limit as `a -> 0`).
     """
     sig = max(Decimal("0.005"), min(Decimal("4.0"), _to_dec(sigma_ann, Decimal("0.65"))))
     w_pct = max(Decimal("1.0"), min(Decimal("90.0"), _to_dec(band_half_width_pct, DEFAULT_CI_BAND_HALF_WIDTH_PCT)))
-    r = _to_dec(risk_free_rate, DEFAULT_RISK_FREE_RATE)
+    r = max(Decimal("-0.20"), min(Decimal("1.00"), _to_dec(risk_free_rate, DEFAULT_RISK_FREE_RATE)))
 
     with localcontext() as ctx:
         ctx.prec = 50
         rho = _ONE + (w_pct / _HUNDRED)
-        s0 = _ONE
         sl = _ONE / rho
         su = rho
+        log_half = rho.ln()
 
         # Exact Uni v3 in-range concentration factor m(rho) = 1 / (1 - 1/sqrt(rho))
         conc_mult = _ONE / (_ONE - (_ONE / rho.sqrt()))
 
-        # Singh et al. Theorem 7 (Eq. 17) closed-form GBM mean first-exit time tau_bar (in years)
-        a = r - (sig * sig) / _TWO
+        # Overflow-free symmetric Theorem 7 closed-form GBM mean first-exit time tau_bar (in years)
+        sig2 = sig * sig
+        a = r - (sig2 / _TWO)
         if abs(a) < Decimal("1e-9"):
-            tau_yr = ((s0 / sl).ln() * (su / s0).ln()) / (sig * sig)
+            tau_yr = (log_half * log_half) / sig2
         else:
-            kap = (-_TWO * a) / (sig * sig)
-            s0_k = _ONE  # 1**kap == 1
-            sl_k = (kap * sl.ln()).exp()
-            su_k = (kap * su.ln()).exp()
-            denom_k = sl_k - su_k
-            if abs(denom_k) < Decimal("1e-18"):
-                tau_yr = ((s0 / sl).ln() * (su / s0).ln()) / (sig * sig)
+            x = (a * log_half) / sig2
+            if x > Decimal("60"):
+                tanh_x = _ONE
+            elif x < Decimal("-60"):
+                tanh_x = -_ONE
             else:
-                tau_yr = (_ONE / a) * (
-                    (sl / s0).ln() + (sl / su).ln() * ((s0_k - sl_k) / denom_k)
-                )
+                e_pos = x.exp()
+                e_neg = (-x).exp()
+                tanh_x = (e_pos - e_neg) / (e_pos + e_neg)
+            tau_yr = (log_half / a) * tanh_x
         tau_days = max(Decimal("0.1"), tau_yr * _DAYS_PER_YEAR)
 
     cl_lvr = compute_milionis_lvr_components(
@@ -428,8 +442,7 @@ def _parse_pool_fee_tier_frac(pool_meta: str | None, *, is_stable: bool, project
 
 def _extract_pool_legs(symbol: str) -> list[str]:
     clean = re.sub(r"\(.*?\)", "", symbol or "").strip().upper()
-    parts = [p.strip() for p in re.split(r"[-/\s]+", clean) if p.strip()]
-    return parts
+    return [p.strip() for p in re.split(r"[-/\s]+", clean) if p.strip()]
 
 
 def _classify_pool_volatility_target(symbol: str, *, stablecoin_flag: bool) -> tuple[str, str | None]:
@@ -447,7 +460,6 @@ def _classify_pool_volatility_target(symbol: str, *, stablecoin_flag: bool) -> t
         if all(leg in _SOL_CORR_TOKENS for leg in legs):
             return "correlated", None
 
-    # Find the non-stable risky leg to pull live realized 1h volatility
     non_stables = [leg for leg in legs if leg not in _USD_STABLE_TOKENS]
     if not non_stables:
         return "stable", None
@@ -487,21 +499,24 @@ def is_lp_auditable_protocol(entry: ProtocolEntry) -> bool:
     return dl in _DEFILLAMA_PROJECT_FAMILIES
 
 
-async def _fetch_cached_defillama_pools(*, use_cache: bool = True) -> tuple[list[dict[str, Any]] | None, str, str | None]:
-    """Fetch slimmed `yields.llama.fi/pools` with 6h in-memory TTL cache (1 HTTP call per 6h)."""
+async def _fetch_cached_defillama_pools(
+    *,
+    use_cache: bool = True,
+) -> tuple[list[dict[str, Any]] | None, str, datetime | None, str | None]:
+    """Fetch slimmed `yields.llama.fi/pools` with 6h monotonic TTL cache, returning `(rows, sha, fetched_utc, err)`."""
     global _POOLS_CACHE
-    now_s = int(time.time())
+    now_mono = time.monotonic_ns()
     if use_cache and _POOLS_CACHE is not None:
-        cached_ts, cached_sha, cached_rows = _POOLS_CACHE
-        if (now_s - cached_ts) < _POOLS_CACHE_TTL_SEC:
-            return cached_rows, cached_sha, None
+        cached_mono, cached_utc, cached_sha, cached_rows = _POOLS_CACHE
+        if (now_mono - cached_mono) < _POOLS_CACHE_TTL_NS:
+            return [dict(r) for r in cached_rows], cached_sha, cached_utc, None
 
     async with _get_pools_lock():
-        now_s = int(time.time())
+        now_mono = time.monotonic_ns()
         if use_cache and _POOLS_CACHE is not None:
-            cached_ts, cached_sha, cached_rows = _POOLS_CACHE
-            if (now_s - cached_ts) < _POOLS_CACHE_TTL_SEC:
-                return cached_rows, cached_sha, None
+            cached_mono, cached_utc, cached_sha, cached_rows = _POOLS_CACHE
+            if (now_mono - cached_mono) < _POOLS_CACHE_TTL_NS:
+                return [dict(r) for r in cached_rows], cached_sha, cached_utc, None
 
         try:
             resp = await proxy_aware_get(
@@ -510,68 +525,93 @@ async def _fetch_cached_defillama_pools(*, use_cache: bool = True) -> tuple[list
                 timeout_s=25.0,
             )
         except Exception as exc:
-            return None, "", f"DefiLlama yields fetch error: {type(exc).__name__}: {exc}"
+            return None, "", None, f"DefiLlama yields fetch error: {type(exc).__name__}: {exc}"
 
         if resp.status_code != 200 or not isinstance(resp.data, dict):
-            return None, "", f"DefiLlama yields returned HTTP {resp.status_code}"
+            return None, "", None, f"DefiLlama yields returned HTTP {resp.status_code}"
 
         raw_list = resp.data.get("data")
         if not isinstance(raw_list, list):
-            return None, "", "DefiLlama yields response missing `data` pool list"
+            return None, "", None, "DefiLlama yields response missing `data` pool list"
 
+        fetched_mono = time.monotonic_ns()
+        fetched_utc = datetime.now(timezone.utc)
         raw_sha = hashlib.sha256(resp.content or b"{}").hexdigest()
         slim_rows: list[dict[str, Any]] = []
         for row in raw_list:
             if not isinstance(row, dict):
                 continue
-            tvl = _to_dec(row.get("tvlUsd"), _ZERO)
-            if tvl < MIN_AUDIT_POOL_TVL_USD:
+            tvl = _parse_optional_dec(row.get("tvlUsd"))
+            if tvl is None or tvl < MIN_AUDIT_POOL_TVL_USD:
                 continue
+            # Fail-closed validation: preserve explicit numeric 0, keep missing/invalid/negative as None
+            apy_base_d = _parse_optional_dec(row.get("apyBase"))
+            apy_base_str = (
+                str(apy_base_d.quantize(_Q4, rounding=ROUND_HALF_EVEN))
+                if (apy_base_d is not None and apy_base_d >= _ZERO)
+                else None
+            )
+            apy_rew_d = _parse_optional_dec(row.get("apyReward"))
+            apy_rew_str = (
+                str(apy_rew_d.quantize(_Q4, rounding=ROUND_HALF_EVEN))
+                if (apy_rew_d is not None and apy_rew_d >= _ZERO)
+                else None
+            )
             slim_rows.append({
                 "pool": str(row.get("pool") or ""),
                 "project": str(row.get("project") or "").strip().lower(),
                 "chain": str(row.get("chain") or "").strip(),
                 "symbol": str(row.get("symbol") or "").strip(),
                 "tvlUsd": str(tvl.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
-                "apyBase": str(_to_dec(row.get("apyBase"), _ZERO).quantize(_Q4, rounding=ROUND_HALF_EVEN))
-                if row.get("apyBase") is not None
-                else None,
-                "apyReward": str(_to_dec(row.get("apyReward"), _ZERO).quantize(_Q4, rounding=ROUND_HALF_EVEN))
-                if row.get("apyReward") is not None
-                else None,
+                "apyBase": apy_base_str,
+                "apyReward": apy_rew_str,
                 "poolMeta": str(row.get("poolMeta") or "") or None,
                 "stablecoin": bool(row.get("stablecoin")),
                 "ilRisk": str(row.get("ilRisk") or "").strip().lower(),
                 "exposure": str(row.get("exposure") or "").strip().lower(),
             })
 
-        _POOLS_CACHE = (now_s, raw_sha, slim_rows)
-        return slim_rows, raw_sha, None
+        frozen_rows = tuple(slim_rows)
+        _POOLS_CACHE = (fetched_mono, fetched_utc, raw_sha, frozen_rows)
+        return [dict(r) for r in frozen_rows], raw_sha, fetched_utc, None
 
 
 async def _resolve_realized_vol_for_symbol(
     symbol: str,
-    vol_cache: dict[str, Decimal],
-) -> Decimal:
-    """Resolve annualized 7d 1h realized volatility via `$0` Hyperliquid candles (with conservative fallback)."""
-    sym = symbol.strip().upper()
-    if sym in vol_cache:
-        return vol_cache[sym]
+    *,
+    vol_override: dict[str, Decimal] | None,
+    live_vol_cache: dict[str, tuple[Decimal | None, str | None]],
+) -> tuple[Decimal | None, str | None, str]:
+    """Resolve annualized 7d 1h realized volatility strictly from explicit overrides or live candles.
 
-    fallback = Decimal("0.6500") if sym in _MAJOR_BASE_SYMBOLS else Decimal("0.9000")
+    Fail-closed (Gate D2): NEVER fabricates fallback volatility when candle evidence is unavailable.
+    Returns `(sigma_ann | None, failure_reason | None, source_tag)`.
+    """
+    sym = symbol.strip().upper()
+    if vol_override is not None and sym in vol_override:
+        ov = _parse_optional_dec(vol_override[sym])
+        if ov is not None and ov > _ZERO:
+            return ov.quantize(_Q4, rounding=ROUND_HALF_EVEN), None, "override"
+        return None, f"Invalid vol_override for {sym}", "override"
+
+    if sym in live_vol_cache:
+        val, err = live_vol_cache[sym]
+        return val, err, "hyperliquid_1h_7d"
+
     try:
         chart = await fetch_asset_mini_chart(symbol=sym, hours=168, interval="1h", use_cache=True)
         candles = chart.get("candles") or []
         closes = [_to_dec(c.get("c"), _ZERO) for c in candles if isinstance(c, dict)]
         est = estimate_annualized_vol_from_closes(closes)
         if est is not None:
-            vol_cache[sym] = est
-            return est
-    except Exception:
-        pass
+            live_vol_cache[sym] = (est, None)
+            return est, None, "hyperliquid_1h_7d"
+        err_msg = f"Insufficient 1h candles ({len(closes)} < 12) for {sym}"
+    except Exception as exc:
+        err_msg = f"Candle fetch failed for {sym}: {type(exc).__name__}"
 
-    vol_cache[sym] = fallback
-    return fallback
+    live_vol_cache[sym] = (None, err_msg)
+    return None, err_msg, "hyperliquid_1h_7d"
 
 
 def _is_multi_asset_amm_pool(pool: dict[str, Any]) -> bool:
@@ -593,6 +633,34 @@ def _pool_effective_concentration_mult(project: str) -> Decimal:
     return _ONE
 
 
+def _make_unverified_lvr_receipt(
+    *,
+    entry: ProtocolEntry,
+    reason: str,
+    payload_obj: dict[str, Any],
+    observed_utc: datetime,
+    replay_cmd: str,
+) -> EvidenceReceipt:
+    obs_iso = observed_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload_with_slug = {"protocol_slug": entry.slug, **payload_obj}
+    raw_bytes = json.dumps(payload_with_slug, sort_keys=True).encode("utf-8")
+    rid, psha = EvidenceReceipt.make_receipt_id(raw_bytes, "lvr_lp_audit.py", obs_iso)
+    return EvidenceReceipt(
+        receipt_id=rid,
+        canonical_asset=entry.to_canonical_asset(),
+        verifier_name="lvr_lp_audit.py",
+        script_sha256=_SCRIPT_SHA,
+        source_id="defillama_free:yields_lvr",
+        block_or_bar_ts=obs_iso,
+        observed_at_utc=observed_utc,
+        freshness_ttl_sec=LVR_RECEIPT_FRESHNESS_TTL_SEC,
+        status=EvidenceStatus.UNVERIFIED,
+        failure_reason=reason,
+        raw_payload_sha256=psha,
+        replay_command=replay_cmd,
+    )
+
+
 async def run_lvr_lp_audit(
     entry: ProtocolEntry,
     *,
@@ -605,6 +673,8 @@ async def run_lvr_lp_audit(
 
     Returns `(None, [])` for non-LP protocols (e.g. L1 bridges, stablecoins, single-sided lending)
     unless `force=True` or multi-asset pools match the protocol's explicit DefiLlama project family.
+    Fails closed (`UNVERIFIED`, zero discrepancies) when required `apyBase` fee data or realized
+    volatility candle evidence is unavailable.
     """
     if not entry.defillama_slug and not force:
         return None, []
@@ -614,33 +684,27 @@ async def run_lvr_lp_audit(
         return None, []
 
     asset = entry.to_canonical_asset()
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     replay_cmd = f"curl -s https://yields.llama.fi/pools | jq '.data[] | select(.project | startswith(\"{entry.defillama_slug or entry.slug}\"))'"
 
     if pools_override is not None:
         all_pools = pools_override
+        observed_utc = datetime.now(timezone.utc)
         upstream_sha = hashlib.sha256(json.dumps(pools_override, sort_keys=True).encode("utf-8")).hexdigest()
         fetch_err = None
     else:
-        all_pools, upstream_sha, fetch_err = await _fetch_cached_defillama_pools(use_cache=use_cache)
+        all_pools, upstream_sha, fetched_utc, fetch_err = await _fetch_cached_defillama_pools(use_cache=use_cache)
+        observed_utc = fetched_utc or datetime.now(timezone.utc)
 
     if fetch_err or all_pools is None:
         if not auditable_category and not force:
             return None, []
-        err_payload = json.dumps({"error": fetch_err or "empty pools"}, sort_keys=True).encode("utf-8")
-        rid, psha = EvidenceReceipt.make_receipt_id(err_payload, "lvr_lp_audit.py", now_iso)
         return (
-            EvidenceReceipt(
-                receipt_id=rid,
-                canonical_asset=asset,
-                verifier_name="lvr_lp_audit.py",
-                script_sha256=_SCRIPT_SHA,
-                source_id="defillama_free:yields_lvr",
-                block_or_bar_ts=now_iso,
-                status=EvidenceStatus.UNVERIFIED,
-                failure_reason=fetch_err or "DefiLlama yields feed unavailable",
-                raw_payload_sha256=psha,
-                replay_command=replay_cmd,
+            _make_unverified_lvr_receipt(
+                entry=entry,
+                reason=fetch_err or "DefiLlama yields feed unavailable",
+                payload_obj={"error": fetch_err or "empty pools"},
+                observed_utc=observed_utc,
+                replay_cmd=replay_cmd,
             ),
             [],
         )
@@ -650,40 +714,58 @@ async def run_lvr_lp_audit(
         p
         for p in all_pools
         if str(p.get("project") or "").strip().lower() in family
-        and _to_dec(p.get("tvlUsd"), _ZERO) >= MIN_AUDIT_POOL_TVL_USD
+        and (_parse_optional_dec(p.get("tvlUsd")) or _ZERO) >= MIN_AUDIT_POOL_TVL_USD
         and _is_multi_asset_amm_pool(p)
     ]
-    # Prefer pools where DefiLlama actually reports real `apyBase` trading fees over missing-adapter `None` rows
-    with_base_fee = [p for p in matched if p.get("apyBase") is not None]
-    pool_candidates = with_base_fee if with_base_fee else matched
-    pool_candidates.sort(key=lambda p: _to_dec(p.get("tvlUsd"), _ZERO), reverse=True)
-    selected = pool_candidates[:MAX_AUDITED_POOLS]
 
-    if not selected:
+    if not matched:
         if not force and (entry.category or "").strip().lower() != "dex":
             return None, []
-        empty_payload = json.dumps(
-            {"upstream_sha256": upstream_sha, "projects_checked": sorted(family), "matched_pools": 0},
-            sort_keys=True,
-        ).encode("utf-8")
-        rid, psha = EvidenceReceipt.make_receipt_id(empty_payload, "lvr_lp_audit.py", now_iso)
         return (
-            EvidenceReceipt(
-                receipt_id=rid,
-                canonical_asset=asset,
-                verifier_name="lvr_lp_audit.py",
-                script_sha256=_SCRIPT_SHA,
-                source_id="defillama_free:yields_lvr",
-                block_or_bar_ts=now_iso,
-                status=EvidenceStatus.UNVERIFIED,
-                failure_reason=f"No multi-asset AMM pools >= $100K TVL matched projects {sorted(family)}",
-                raw_payload_sha256=psha,
-                replay_command=replay_cmd,
+            _make_unverified_lvr_receipt(
+                entry=entry,
+                reason=f"No multi-asset AMM pools >= $100K TVL matched projects {sorted(family)}",
+                payload_obj={"upstream_sha256": upstream_sha, "projects_checked": sorted(family), "matched_pools": 0},
+                observed_utc=observed_utc,
+                replay_cmd=replay_cmd,
             ),
             [],
         )
 
-    vol_cache: dict[str, Decimal] = dict(vol_override or {})
+    # Gate D2 fail-closed: ONLY pools with valid non-negative observed `apyBase` (preserving explicit 0.00)
+    with_valid_base_fee: list[tuple[dict[str, Any], Decimal, Decimal]] = []
+    for p in matched:
+        tvl_d = _parse_optional_dec(p.get("tvlUsd"))
+        apy_base_d = _parse_optional_dec(p.get("apyBase"))
+        if tvl_d is None or tvl_d < MIN_AUDIT_POOL_TVL_USD:
+            continue
+        if apy_base_d is None or apy_base_d < _ZERO:
+            continue
+        with_valid_base_fee.append((p, tvl_d, apy_base_d))
+
+    if not with_valid_base_fee:
+        return (
+            _make_unverified_lvr_receipt(
+                entry=entry,
+                reason=(
+                    f"Matched {len(matched)} AMM pool(s) for {sorted(family)}, "
+                    "but none reported valid non-null `apyBase` real fee data"
+                ),
+                payload_obj={
+                    "upstream_sha256": upstream_sha,
+                    "projects_checked": sorted(family),
+                    "matched_pools": len(matched),
+                    "valid_apy_base_pools": 0,
+                },
+                observed_utc=observed_utc,
+                replay_cmd=replay_cmd,
+            ),
+            [],
+        )
+
+    with_valid_base_fee.sort(key=lambda item: item[1], reverse=True)
+
+    live_vol_cache: dict[str, tuple[Decimal | None, str | None]] = {}
     total_tvl = _ZERO
     w_gross_fee = _ZERO
     w_reward_apy = _ZERO
@@ -696,14 +778,15 @@ async def run_lvr_lp_audit(
     w_gas_bps = _ZERO
     w_fee_bps = _ZERO
 
+    audited_pools: list[dict[str, Any]] = []
+    skipped_vol_reasons: list[str] = []
+    vol_sources_used: set[str] = set()
     top_volatile_for_ci: tuple[Decimal, Decimal, Decimal, Decimal, Decimal] | None = None
-    top_pool = selected[0]
     top_pool_fee_bps = Decimal("30.00")
 
-    for idx, pool in enumerate(selected):
-        tvl = _to_dec(pool.get("tvlUsd"), _ZERO)
-        if tvl <= _ZERO:
-            continue
+    for pool, tvl, gross_fee_pct in with_valid_base_fee:
+        if len(audited_pools) >= MAX_AUDITED_POOLS:
+            break
         proj = str(pool.get("project") or "").strip().lower()
         chain_key = _normalize_chain_key(pool.get("chain"), entry.chain_id)
         dt_sec = CHAIN_BLOCK_TIME_SEC.get(chain_key, Decimal("12.0"))
@@ -718,10 +801,21 @@ async def run_lvr_lp_audit(
 
         if pair_kind == "stable":
             sigma_ann = Decimal("0.0200")
+            vol_sources_used.add("pair_structural")
         elif pair_kind == "correlated":
             sigma_ann = Decimal("0.0600")
+            vol_sources_used.add("pair_structural")
         else:
-            sigma_ann = await _resolve_realized_vol_for_symbol(vol_sym or "ETH", vol_cache)
+            est_vol, vol_err, v_src = await _resolve_realized_vol_for_symbol(
+                vol_sym or "",
+                vol_override=vol_override,
+                live_vol_cache=live_vol_cache,
+            )
+            if est_vol is None:
+                skipped_vol_reasons.append(vol_err or f"missing vol for {vol_sym}")
+                continue
+            sigma_ann = est_vol
+            vol_sources_used.add(v_src)
 
         conc_mult = _pool_effective_concentration_mult(proj)
         lvr_res = compute_milionis_lvr_components(
@@ -732,15 +826,16 @@ async def run_lvr_lp_audit(
             concentration_mult=conc_mult,
         )
 
-        # Strictly use `apyBase` (real trading fees), NEVER inflationary `apyReward`!
-        gross_fee_pct = max(_ZERO, _to_dec(pool.get("apyBase"), _ZERO))
-        reward_pct = max(_ZERO, _to_dec(pool.get("apyReward"), _ZERO))
+        # Strictly exclude inflationary rewards from real fee yield; parse optional reward for disclosure
+        rew_d = _parse_optional_dec(pool.get("apyReward"))
+        reward_pct = rew_d if (rew_d is not None and rew_d >= _ZERO) else _ZERO
 
-        if idx == 0:
+        if not audited_pools:
             top_pool_fee_bps = lvr_res.fee_tier_bps
         if pair_kind == "volatile" and top_volatile_for_ci is None:
             top_volatile_for_ci = (sigma_ann, dt_sec, fee_frac, gas_delta, tvl)
 
+        audited_pools.append(pool)
         total_tvl += tvl
         w_gross_fee += tvl * gross_fee_pct
         w_reward_apy += tvl * reward_pct
@@ -753,6 +848,25 @@ async def run_lvr_lp_audit(
         w_gas_bps += tvl * lvr_res.gas_delta_bps
         w_fee_bps += tvl * lvr_res.fee_tier_bps
 
+    if not audited_pools or total_tvl <= _ZERO:
+        reason_detail = "; ".join(dict.fromkeys(skipped_vol_reasons[:3])) or "No measurable realized volatility evidence"
+        return (
+            _make_unverified_lvr_receipt(
+                entry=entry,
+                reason=f"Volatility evidence unavailable for matched AMM pools: {reason_detail}",
+                payload_obj={
+                    "upstream_sha256": upstream_sha,
+                    "projects_checked": sorted(family),
+                    "valid_apy_base_pools": len(with_valid_base_fee),
+                    "vol_errors": skipped_vol_reasons[:5],
+                },
+                observed_utc=observed_utc,
+                replay_cmd=replay_cmd,
+            ),
+            [],
+        )
+
+    top_pool = audited_pools[0]
     gross_fee_apr_pct = (w_gross_fee / total_tvl).quantize(_Q2, rounding=ROUND_HALF_EVEN)
     reward_apr_pct = (w_reward_apy / total_tvl).quantize(_Q2, rounding=ROUND_HALF_EVEN)
     frict_lvr_apr_pct = (w_frict_lvr / total_tvl).quantize(_Q2, rounding=ROUND_HALF_EVEN)
@@ -784,9 +898,12 @@ async def run_lvr_lp_audit(
 
     is_bleeding = net_lp_yield_apr_pct < LVR_BLEEDING_THRESHOLD_PCT
     emissions_masking = is_bleeding and (gross_fee_apr_pct + reward_apr_pct) > total_lvr_apr_pct
+    obs_iso = observed_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     metrics: dict[str, str] = {
-        "pool_count_audited": str(len(selected)),
+        "pool_count_audited": str(len(audited_pools)),
+        "pools_skipped_missing_vol": str(len(skipped_vol_reasons)),
+        "vol_source": "+".join(sorted(vol_sources_used)),
         "audited_tvl_usd": str(total_tvl.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
         "top_pool_symbol": str(top_pool.get("symbol") or "UNKNOWN"),
         "top_pool_chain": str(top_pool.get("chain") or _normalize_chain_key(None, entry.chain_id)),
@@ -813,19 +930,22 @@ async def run_lvr_lp_audit(
 
     combined_payload = json.dumps(
         {
+            "protocol_slug": entry.slug,
             "upstream_sha256": upstream_sha,
             "extracted_metrics": metrics,
         },
         sort_keys=True,
     ).encode("utf-8")
-    rid, psha = EvidenceReceipt.make_receipt_id(combined_payload, "lvr_lp_audit.py", now_iso)
+    rid, psha = EvidenceReceipt.make_receipt_id(combined_payload, "lvr_lp_audit.py", obs_iso)
     receipt = EvidenceReceipt(
         receipt_id=rid,
         canonical_asset=asset,
         verifier_name="lvr_lp_audit.py",
         script_sha256=_SCRIPT_SHA,
         source_id="defillama_free:yields_lvr",
-        block_or_bar_ts=now_iso,
+        block_or_bar_ts=obs_iso,
+        observed_at_utc=observed_utc,
+        freshness_ttl_sec=LVR_RECEIPT_FRESHNESS_TTL_SEC,
         status=EvidenceStatus.VERIFIED,
         raw_payload_sha256=psha,
         replay_command=replay_cmd,
@@ -851,8 +971,8 @@ async def run_lvr_lp_audit(
                 domain="economics_lvr",
                 narrative_claim="Headline AMM LP APY reflects sustainable real net yield to liquidity providers.",
                 verified_reality=(
-                    f"LVR_BLEEDING: Across {len(selected)} top AMM pool(s) (${total_tvl:,.0f} TVL), real fee APR is "
-                    f"{gross_fee_apr_pct}% vs {total_lvr_apr_pct}% total LVR ({adj_lvr_apr_pct}% external arb+gas "
+                    f"LVR_BLEEDING: Across {len(audited_pools)} top AMM pool(s) (audited TVL ${total_tvl.quantize(_Q2, rounding=ROUND_HALF_EVEN)}), "
+                    f"real fee APR is {gross_fee_apr_pct}% vs {total_lvr_apr_pct}% total LVR ({adj_lvr_apr_pct}% external arb+gas "
                     f"leakage at {avg_block_sec}s blocks, {realized_vol_pct}% ann. vol) -> Net LP Yield "
                     f"{net_lp_yield_apr_pct}% APR.{mask_note} [{rid}]"
                 ),

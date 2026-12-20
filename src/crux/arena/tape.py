@@ -125,7 +125,7 @@ def build_shared_market_tape(
         for slug in sorted(slugs_in_setups):
             try:
                 rcpts = load_protocol_receipts(vault_dir, slug)
-                lvr_sum = build_lvr_audit_summary(rcpts)
+                lvr_sum = build_lvr_audit_summary(rcpts, now=ref_now, require_fresh=True)
                 if lvr_sum is not None:
                     net_val = to_decimal(lvr_sum.get("net_lp_yield_apr_pct"), default=Decimal("0"))
                     lvr_net_map[slug] = net_val

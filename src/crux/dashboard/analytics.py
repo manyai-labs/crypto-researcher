@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -115,8 +116,17 @@ def load_protocol_discrepancies(vault_dir: Path, slug: str, rcpt_ids: set[str]) 
     return discs
 
 
-def build_lvr_audit_summary(receipts: list[EvidenceReceipt]) -> dict[str, Any] | None:
-    """Extract deterministic Net-LP-Yield vs LVR forensic breakdown from the single newest verified `lvr_lp_audit.py` receipt."""
+def build_lvr_audit_summary(
+    receipts: list[EvidenceReceipt],
+    *,
+    now: datetime | None = None,
+    require_fresh: bool = False,
+) -> dict[str, Any] | None:
+    """Extract deterministic Net-LP-Yield vs LVR forensic breakdown from the single newest verified `lvr_lp_audit.py` receipt.
+
+    When `require_fresh=True` (used by live Arena C3 & opportunity scorer telemetry), fails closed to `None`
+    if the newest verified receipt has exceeded its Gate-D2 `freshness_ttl_sec`.
+    """
     lvr_receipt = next(
         (
             r
@@ -126,6 +136,9 @@ def build_lvr_audit_summary(receipts: list[EvidenceReceipt]) -> dict[str, Any] |
         None,
     )
     if lvr_receipt is None:
+        return None
+    fresh = lvr_receipt.is_fresh(now=now)
+    if require_fresh and not fresh:
         return None
     m = lvr_receipt.extracted_metrics
     net_d = safe_decimal(m.get("net_lp_yield_apr_pct"))
@@ -157,6 +170,7 @@ def build_lvr_audit_summary(receipts: list[EvidenceReceipt]) -> dict[str, Any] |
     return {
         "receipt_id": lvr_receipt.receipt_id,
         "observed_at_utc": lvr_receipt.observed_at_utc.isoformat(),
+        "is_fresh": fresh,
         "status": status,
         "verdict": verdict,
         "explanation": explanation,

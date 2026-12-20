@@ -451,6 +451,7 @@ export interface EvidenceReceiptItem {
 export interface LvrAuditSummary {
   receipt_id: string;
   observed_at_utc: string;
+  is_fresh?: boolean;
   status: 'ok' | 'warn' | 'crit' | string;
   verdict: string;
   explanation: string;
@@ -506,6 +507,7 @@ export interface ProtocolDetail {
     }>;
   };
   lvr_audit?: LvrAuditSummary | null;
+  lvr_auditable?: boolean;
   kpis: Record<string, string | null>;
   dossier_markdown: string;
   dossier_gate_d2_passed: boolean;
