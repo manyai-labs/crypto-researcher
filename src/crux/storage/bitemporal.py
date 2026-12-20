@@ -321,6 +321,16 @@ class BiTemporalStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_wallet_links_chain
                     ON wallet_links(chain_type, created_at_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS hl_funding_history (
+                    ts_utc TEXT NOT NULL,
+                    coin TEXT NOT NULL,
+                    funding_1h_rate TEXT NOT NULL,
+                    mark_price_usd TEXT,
+                    PRIMARY KEY (ts_utc, coin)
+                );
+                CREATE INDEX IF NOT EXISTS idx_hl_funding_coin_ts
+                    ON hl_funding_history(coin, ts_utc DESC);
                 """
             )
             # Non-destructive serialized schema migrations for existing runtime DBs
@@ -2150,7 +2160,8 @@ class BiTemporalStore:
     ) -> None:
         norm_dir = "SHORT" if "SHORT" in direction.upper() else ("WATCH" if "WATCH" in direction.upper() else "LONG")
         norm_mode = "SHADOW_ONLY" if mode.upper() == "SHADOW_ONLY" else "LIVE"
-        norm_source = "paper" if source.strip().lower() == "paper" else "ledger"
+        raw_source = source.strip().lower()
+        norm_source = raw_source if raw_source in {"paper", "arena", "ledger"} else "ledger"
         ts = (updated_at_utc or datetime.now(timezone.utc)).isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -2194,30 +2205,140 @@ class BiTemporalStore:
         ]
 
     def is_engine_leg_shadow_only(self, engine: str, direction: str) -> bool:
-        """Fail-closed quarantine check: returns True if EITHER 'ledger' or 'paper' marks SHADOW_ONLY."""
+        """Fail-closed quarantine check with Arena shadow-recovery unblocking (CRUX-40).
+
+        Returns True if any source marks `SHADOW_ONLY`, UNLESS `source='arena'` has an objectively newer
+        `LIVE` policy (`resolved_n >= 8`) proving forward recovery out of quarantine.
+        """
         norm_dir = "SHORT" if "SHORT" in direction.upper() else ("WATCH" if "WATCH" in direction.upper() else "LONG")
         with self._connect() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT 1 FROM engine_leg_policy
-                WHERE engine = ? AND direction = ? AND UPPER(mode) = 'SHADOW_ONLY'
-                LIMIT 1
+                SELECT source, mode, resolved_n, updated_at_utc
+                FROM engine_leg_policy
+                WHERE engine = ? AND direction = ?
                 """,
                 (engine.strip().lower(), norm_dir),
-            ).fetchone()
-        return row is not None
+            ).fetchall()
+        shadow_dts: list[datetime] = []
+        arena_live_dt: datetime | None = None
+        epoch_fallback = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        for r in rows:
+            src = str(r["source"] or "ledger").strip().lower()
+            mode = str(r["mode"] or "LIVE").strip().upper()
+            raw_ts = str(r["updated_at_utc"] or "").strip()
+            try:
+                parsed_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                parsed_dt = parsed_dt.astimezone(timezone.utc) if parsed_dt.tzinfo is not None else parsed_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                parsed_dt = epoch_fallback
+            res_n = int(r["resolved_n"] or 0)
+            if mode == "SHADOW_ONLY":
+                shadow_dts.append(parsed_dt)
+            elif src == "arena" and mode == "LIVE" and res_n >= 8:
+                if arena_live_dt is None or parsed_dt > arena_live_dt:
+                    arena_live_dt = parsed_dt
+        if not shadow_dts:
+            return False
+        if arena_live_dt is not None and all(arena_live_dt > st for st in shadow_dts):
+            return False
+        return True
+
+    def upsert_hl_funding_history(self, rows: list[dict[str, Any]]) -> int:
+        """Idempotently persist hourly Hyperliquid funding rates normalized to UTC top-of-hour."""
+        if not rows:
+            return 0
+        payload: list[tuple[str, str, str, str | None]] = []
+        for item in rows:
+            coin = str(item.get("coin") or "").strip().upper()
+            raw_ts = item.get("ts_utc")
+            rate_raw = item.get("funding_1h_rate")
+            if not coin or raw_ts is None or rate_raw is None:
+                continue
+            try:
+                if isinstance(raw_ts, datetime):
+                    dt = raw_ts.astimezone(timezone.utc) if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=timezone.utc)
+                else:
+                    dt = datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+                    dt = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(minute=0, second=0, microsecond=0)
+                rate = Decimal(str(rate_raw))
+                if not rate.is_finite():
+                    continue
+            except (ValueError, InvalidOperation):
+                continue
+            mark_raw = item.get("mark_price_usd")
+            mark_str = str(mark_raw) if mark_raw is not None and str(mark_raw).strip() else None
+            payload.append((dt.strftime("%Y-%m-%dT%H:00:00+00:00"), coin, str(rate), mark_str))
+        if not payload:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO hl_funding_history (ts_utc, coin, funding_1h_rate, mark_price_usd)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(ts_utc, coin) DO UPDATE SET
+                    funding_1h_rate = excluded.funding_1h_rate,
+                    mark_price_usd = COALESCE(excluded.mark_price_usd, hl_funding_history.mark_price_usd)
+                """,
+                payload,
+            )
+        return len(payload)
+
+    def list_hl_funding_history(
+        self,
+        coin: str,
+        *,
+        since_utc: datetime | None = None,
+        until_utc: datetime | None = None,
+        limit: int = 720,
+    ) -> list[dict[str, Any]]:
+        """Return chronological ascending hourly HL funding history for `coin`."""
+        sym = coin.strip().upper()
+        if not sym:
+            return []
+        clauses = ["coin = ?"]
+        params: list[Any] = [sym]
+        if since_utc is not None:
+            dt_s = since_utc.astimezone(timezone.utc) if since_utc.tzinfo is not None else since_utc.replace(tzinfo=timezone.utc)
+            clauses.append("ts_utc >= ?")
+            params.append(dt_s.strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+        if until_utc is not None:
+            dt_u = until_utc.astimezone(timezone.utc) if until_utc.tzinfo is not None else until_utc.replace(tzinfo=timezone.utc)
+            clauses.append("ts_utc <= ?")
+            params.append(dt_u.strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+        where_sql = " AND ".join(clauses)
+        lim = max(1, min(int(limit), 5000))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT ts_utc, coin, funding_1h_rate, mark_price_usd FROM hl_funding_history WHERE {where_sql} ORDER BY ts_utc ASC LIMIT ?",
+                (*params, lim),
+            ).fetchall()
+        return [
+            {
+                "ts_utc": str(r["ts_utc"]),
+                "coin": str(r["coin"]),
+                "funding_1h_rate": str(r["funding_1h_rate"]),
+                "mark_price_usd": r["mark_price_usd"],
+            }
+            for r in rows
+        ]
 
     def prune_old_runtime_rows(
         self,
         *,
         retention_days: int = 30,
         whale_retention_days: int = 90,
+        funding_retention_days: int = 90,
+        feature_retention_days: int = 180,
         now: datetime | None = None,
     ) -> dict[str, int]:
-        """Atomically prune stale unreferenced evidence_receipts, event_log, and old whale snapshots (CRUX-28)."""
+        """Atomically prune stale unreferenced evidence_receipts, event_log, whale, funding, and feature snapshots."""
         ref_now = now or datetime.now(timezone.utc)
         cutoff_iso = (ref_now - timedelta(days=max(1, retention_days))).isoformat()
         whale_cutoff_iso = (ref_now - timedelta(days=max(7, whale_retention_days))).isoformat()
+        funding_cutoff_iso = (ref_now - timedelta(days=max(7, funding_retention_days))).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        feature_cutoff_iso = (ref_now - timedelta(days=max(14, feature_retention_days))).isoformat()
 
         conn = self._connect_immediate()
         try:
@@ -2258,6 +2379,12 @@ class BiTemporalStore:
 
             cur_wh = conn.execute("DELETE FROM whale_position_snapshots WHERE snapshot_ts_utc < ?", (whale_cutoff_iso,))
             pruned_whales = int(cur_wh.rowcount or 0)
+
+            cur_fn = conn.execute("DELETE FROM hl_funding_history WHERE ts_utc < ?", (funding_cutoff_iso,))
+            pruned_funding = int(cur_fn.rowcount or 0)
+
+            cur_ft = conn.execute("DELETE FROM market_feature_snapshots WHERE captured_at_utc < ?", (feature_cutoff_iso,))
+            pruned_features = int(cur_ft.rowcount or 0)
             conn.execute("COMMIT;")
         except Exception:
             try:
@@ -2272,6 +2399,8 @@ class BiTemporalStore:
             "evidence_receipts_pruned": pruned_receipts,
             "event_log_pruned": pruned_events,
             "whale_snapshots_pruned": pruned_whales,
+            "funding_history_pruned": pruned_funding,
+            "feature_snapshots_pruned": pruned_features,
         }
 
     @property

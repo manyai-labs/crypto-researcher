@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Crux v2 Daily Encrypted Ledger & Trade Journal Backup (Hostinger VPS)
-# - Uses SQLite's online .backup API inside crux-crux-dashboard-1 (WAL-safe, zero corruption)
-# - Captures crux.db (Opportunities + Trade Journal + Claims), shadow_ratchet.db, and SHA-256 ledger.jsonl
+# Crux v3 Daily Encrypted Ledger, TimescaleDB & Trade Journal Backup (Hostinger VPS)
+# - Captures TimescaleDB PG16 (`pg_dump -Fc` -> crux_postgres.dump) whenever crux-postgres-1 is running
+# - Uses SQLite's online .backup API inside crux-crux-dashboard-1 (WAL-safe, zero corruption) for crux.db / shadow_ratchet.db / ledger.jsonl
 # - Encrypts archive with AES-256-CBC + PBKDF2 using root-only /root/.crux-backup-key (mode 600)
 # - Verifies decrypt + tar listing integrity, rotates backups > 14 days, alerts Telegram on failure
 set -euo pipefail
@@ -9,6 +9,7 @@ umask 077
 
 ENV_FILE="${CRUX_ENV_FILE:-/opt/crux/.env}"
 CONTAINER="${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
+PG_CONTAINER="${CRUX_POSTGRES_CONTAINER:-crux-postgres-1}"
 BACKUP_DIR="${CRUX_BACKUP_DIR:-/var/backups/crux}"
 KEY_FILE="${CRUX_BACKUP_KEY_FILE:-/root/.crux-backup-key}"
 RETENTION_DAYS="${CRUX_BACKUP_RETENTION_DAYS:-14}"
@@ -71,12 +72,28 @@ fi
 TS="$(date -u '+%Y%m%dT%H%M%SZ')"
 CONTAINER_TMP="/tmp/crux-backup-${TS}"
 
-# 1. Perform WAL-safe online SQLite backups + SHA-256 ledger snapshot inside container (-i required for stdin heredoc)
-SNAP_OUT="$(docker exec -i "$CONTAINER" python - "$CONTAINER_TMP" <<'PY'
+# 1. Dump TimescaleDB PG16 (primary v3 store) when running
+HAS_POSTGRES=0
+PG_USER="$(read_env_var CRUX_POSTGRES_USER)"
+PG_USER="${PG_USER:-crux}"
+PG_DB="$(read_env_var CRUX_POSTGRES_DB)"
+PG_DB="${PG_DB:-crux}"
+if docker inspect -f '{{.State.Running}}' "$PG_CONTAINER" 2>/dev/null | grep -qx "true"; then
+  HAS_POSTGRES=1
+  docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc > "${TMP_DIR}/crux_postgres.dump"
+  if [[ ! -s "${TMP_DIR}/crux_postgres.dump" ]]; then
+    echo "ERROR: crux_postgres.dump is empty" >&2
+    exit 1
+  fi
+fi
+
+# 2. Perform WAL-safe online SQLite backups + SHA-256 ledger snapshot inside container (-i required for stdin heredoc)
+SNAP_OUT="$(docker exec -i "$CONTAINER" python - "$CONTAINER_TMP" "$HAS_POSTGRES" <<'PY'
 import shutil, sqlite3, sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
+has_postgres = sys.argv[2] == "1"
 out_dir.mkdir(parents=True, exist_ok=True)
 
 for db_name in ("crux.db", "shadow_ratchet.db"):
@@ -95,14 +112,14 @@ if ledger_path.exists():
     shutil.copy2(ledger_path, out_dir / "ledger.jsonl")
 
 files = sorted(p.name for p in out_dir.iterdir())
-if "crux.db" not in files:
+if not has_postgres and "crux.db" not in files:
     raise SystemExit(f"Expected crux.db in backup snapshot, found: {files}")
 print("SNAP_OK", files)
 PY
 )"
 echo "$SNAP_OUT" | grep -q "SNAP_OK"
 
-# 2. Copy snapshot out of container, include standalone /opt/edge-caddy configs if present, compress, and encrypt
+# 3. Copy snapshot out of container, include standalone /opt/edge-caddy configs if present, compress, and encrypt
 docker cp "${CONTAINER}:${CONTAINER_TMP}/." "${TMP_DIR}/"
 EDGE_CADDY_DIR="${CRUX_EDGE_CADDY_DIR:-/opt/edge-caddy}"
 if [[ -d "$EDGE_CADDY_DIR" ]]; then
@@ -119,19 +136,23 @@ tar -C "$TMP_DIR" -czf - . | \
   openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:${KEY_FILE}" -out "$ARCHIVE_OUT"
 chmod 600 "$ARCHIVE_OUT"
 
-# 3. Verify encrypted backup decrypts cleanly and lists valid tar contents
+# 4. Verify encrypted backup decrypts cleanly and lists valid tar contents
 FILE_LIST="$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:${KEY_FILE}" -in "$ARCHIVE_OUT" | tar -tzf -)"
-echo "$FILE_LIST" | grep -q "crux.db"
+if [[ "$HAS_POSTGRES" == "1" ]]; then
+  echo "$FILE_LIST" | grep -q "crux_postgres.dump"
+else
+  echo "$FILE_LIST" | grep -q "crux.db"
+fi
 sha256sum "$ARCHIVE_OUT" > "${ARCHIVE_OUT}.sha256"
 chmod 600 "${ARCHIVE_OUT}.sha256"
 
-# 4. Rotate encrypted backups older than RETENTION_DAYS
+# 5. Rotate encrypted backups older than RETENTION_DAYS
 find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'crux-backup-*.tar.gz.enc' -o -name 'crux-backup-*.tar.gz.enc.sha256' \) \
   -mtime "+${RETENTION_DAYS}" -delete
 
 SIZE_BYTES="$(stat -c%s "$ARCHIVE_OUT")"
-echo "BACKUP_OK ${ARCHIVE_OUT} (${SIZE_BYTES} bytes)"
+echo "BACKUP_OK ${ARCHIVE_OUT} (${SIZE_BYTES} bytes, postgres=${HAS_POSTGRES})"
 
 if [[ "$NOTIFY_OK" == "1" ]]; then
-  send_telegram "CRUX VPS BACKUP OK ($(hostname)): $(basename "$ARCHIVE_OUT") (${SIZE_BYTES} bytes, AES-256 verified, ${RETENTION_DAYS}d retention)."
+  send_telegram "CRUX VPS BACKUP OK ($(hostname)): $(basename "$ARCHIVE_OUT") (${SIZE_BYTES} bytes, postgres=${HAS_POSTGRES}, AES-256 verified, ${RETENTION_DAYS}d retention)."
 fi

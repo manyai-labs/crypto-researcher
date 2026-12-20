@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from decimal import Decimal
+from datetime import datetime
+from decimal import ROUND_HALF_EVEN, Decimal
+from typing import Any, Sequence
 
 from ..ledger.scoring import CalibrationReport, ResolvedForecast, compute_calibration_report
 from .shadow_runner import PairedShadowObservation
@@ -39,7 +41,7 @@ def _inv_norm_approx(p: float) -> float:
 
 def compute_deflated_sharpe_prob(
     *,
-    diffs: list[float],
+    diffs: Sequence[float | Decimal],
     n_trials: int,
     trial_std_estimate: float = 0.25,
 ) -> float:
@@ -47,16 +49,17 @@ def compute_deflated_sharpe_prob(
     n = len(diffs)
     if n < 5:
         return 0.0
-    mean = sum(diffs) / n
-    var = sum((x - mean) ** 2 for x in diffs) / (n - 1)
+    vals = [float(x) for x in diffs]
+    mean = sum(vals) / n
+    var = sum((x - mean) ** 2 for x in vals) / (n - 1)
     if var <= 1e-12:
         return 1.0 if mean > 0 else 0.0
     std = math.sqrt(var)
     sr_obs = mean / std
 
-    # Skewness & excess kurtosis of paired Brier improvements
-    skew = sum(((x - mean) / std) ** 3 for x in diffs) / n
-    kurt = sum(((x - mean) / std) ** 4 for x in diffs) / n
+    # Skewness & excess kurtosis of paired improvements
+    skew = sum(((x - mean) / std) ** 3 for x in vals) / n
+    kurt = sum(((x - mean) / std) ** 4 for x in vals) / n
 
     # Expected max SR under N_trials independent noise trials (False Strategy Theorem)
     if n_trials <= 1:
@@ -199,4 +202,161 @@ def evaluate_candidate_promotion(
         dsr_probability=dsr,
         blocking_reasons=reasons,
         factor_beta_audit=factor_beta_audit,
+    )
+
+
+def compute_bh_fdr_qvalues(p_values: dict[str, float]) -> dict[str, float]:
+    """Benjamini–Hochberg step-up FDR adjusted q-values across simultaneous strategy hypotheses."""
+    if not p_values:
+        return {}
+    cleaned: list[tuple[str, float]] = []
+    for k, raw_p in p_values.items():
+        p = 1.0 if (not math.isfinite(raw_p)) else max(0.0, min(1.0, float(raw_p)))
+        cleaned.append((k, p))
+    m = len(cleaned)
+    cleaned.sort(key=lambda kv: (kv[1], kv[0]))
+
+    raw_q = [0.0] * m
+    for idx, (_k, p) in enumerate(cleaned):
+        rank = idx + 1
+        raw_q[idx] = min(1.0, (p * m) / rank)
+
+    # Enforce monotonic right-to-left cumulative minimum
+    adj_q = [0.0] * m
+    running_min = 1.0
+    for idx in range(m - 1, -1, -1):
+        running_min = min(running_min, raw_q[idx])
+        adj_q[idx] = round(max(0.0, min(1.0, running_min)), 6)
+
+    return {cleaned[idx][0]: adj_q[idx] for idx in range(m)}
+
+
+def _kish_n_eff_from_counts(counts: dict[Any, int]) -> Decimal:
+    total = sum(counts.values())
+    if total <= 0:
+        return Decimal("0.00")
+    sum_sq = sum(c * c for c in counts.values())
+    if sum_sq <= 0:
+        return Decimal("0.00")
+    return (Decimal(total * total) / Decimal(sum_sq)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+
+def compute_2d_kish_n_eff(
+    observations: list[tuple[str, datetime]],
+    *,
+    epoch_hours: int = 72,
+) -> dict[str, Decimal]:
+    """Compute 2D Kish effective sample size clustered across BOTH assets and non-overlapping time epochs.
+
+    Prevents simultaneous correlated alt trades during one BTC move from inflating independent sample counts.
+    """
+    if not observations:
+        return {
+            "n_obs": Decimal("0"),
+            "n_eff_asset": Decimal("0.00"),
+            "n_eff_epoch": Decimal("0.00"),
+            "n_eff_2d": Decimal("0.00"),
+        }
+    epoch_sec = max(3600, int(epoch_hours) * 3600)
+    asset_counts: dict[str, int] = {}
+    epoch_counts: dict[int, int] = {}
+    for asset_key, ts in observations:
+        norm_asset = str(asset_key or "UNKNOWN").strip().upper()
+        asset_counts[norm_asset] = asset_counts.get(norm_asset, 0) + 1
+        bucket = int(ts.timestamp()) // epoch_sec
+        epoch_counts[bucket] = epoch_counts.get(bucket, 0) + 1
+
+    n_eff_asset = _kish_n_eff_from_counts(asset_counts)
+    n_eff_epoch = _kish_n_eff_from_counts(epoch_counts)
+    return {
+        "n_obs": Decimal(len(observations)),
+        "n_eff_asset": n_eff_asset,
+        "n_eff_epoch": n_eff_epoch,
+        "n_eff_2d": min(n_eff_asset, n_eff_epoch),
+    }
+
+
+@dataclass(frozen=True)
+class PairedDailyAlphaResult:
+    """Overlap-safe paired daily return comparison between a challenger cohort and Control v3."""
+
+    n_days: int
+    mean_daily_diff_pct: Decimal
+    annualized_sharpe: Decimal
+    hac_t_stat: float
+    one_sided_p_value: float
+    dsr_probability: float
+    hac_lags_used: int
+
+
+def evaluate_paired_daily_alpha(
+    *,
+    challenger_daily_returns: list[Decimal],
+    control_daily_returns: list[Decimal],
+    n_trials: int = 1,
+    max_lag: int | None = None,
+) -> PairedDailyAlphaResult:
+    """Evaluate paired daily return differences using Newey–West HAC SE, annualized Sharpe, and DSR."""
+    n = min(len(challenger_daily_returns), len(control_daily_returns))
+    if n < 5:
+        return PairedDailyAlphaResult(
+            n_days=n,
+            mean_daily_diff_pct=Decimal("0.0000"),
+            annualized_sharpe=Decimal("0.00"),
+            hac_t_stat=0.0,
+            one_sided_p_value=1.0,
+            dsr_probability=0.0,
+            hac_lags_used=0,
+        )
+
+    diffs_dec = [challenger_daily_returns[i] - control_daily_returns[i] for i in range(n)]
+    mean_dec = sum(diffs_dec, Decimal("0")) / Decimal(n)
+    diffs_f = [float(x) for x in diffs_dec]
+    mean_f = sum(diffs_f) / n
+
+    # Annualized calendar Sharpe of challenger daily return stream (sqrt(365))
+    chal_slice = challenger_daily_returns[:n]
+    chal_mean = sum(chal_slice, Decimal("0")) / Decimal(n)
+    chal_var = sum(((x - chal_mean) ** 2 for x in chal_slice), Decimal("0")) / Decimal(n - 1)
+    if chal_var > Decimal("0"):
+        ann_sharpe = ((chal_mean / chal_var.sqrt()) * Decimal("365").sqrt()).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_EVEN
+        )
+    else:
+        ann_sharpe = Decimal("0.00")
+
+    # Newey–West HAC variance with Bartlett kernel weights
+    lags = (
+        max(0, min(n - 1, int(max_lag)))
+        if max_lag is not None
+        else min(n - 1, max(1, int(4.0 * ((n / 100.0) ** (2.0 / 9.0)))))
+    )
+    centered = [x - mean_f for x in diffs_f]
+    gamma0 = sum(c * c for c in centered) / n
+    lrv = gamma0
+    for ell in range(1, lags + 1):
+        weight = 1.0 - (ell / (lags + 1.0))
+        gamma_l = sum(centered[t] * centered[t - ell] for t in range(ell, n)) / n
+        lrv += 2.0 * weight * gamma_l
+    # Protect against small-sample non-PSD HAC estimate by flooring at plain sample variance / 4
+    lrv = max(lrv, gamma0 * 0.25)
+
+    if lrv <= 1e-12:
+        t_stat = 6.0 if mean_f > 0.0 else (-6.0 if mean_f < 0.0 else 0.0)
+    else:
+        se = math.sqrt(lrv / n)
+        t_stat = mean_f / se
+
+    # One-sided H0: E[delta_r] <= 0 -> small p-value means challenger significantly outperforms control
+    p_val = max(0.0, min(1.0, 1.0 - _norm_cdf(t_stat)))
+    dsr = compute_deflated_sharpe_prob(diffs=diffs_f, n_trials=max(1, n_trials))
+
+    return PairedDailyAlphaResult(
+        n_days=n,
+        mean_daily_diff_pct=mean_dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN),
+        annualized_sharpe=ann_sharpe,
+        hac_t_stat=round(t_stat, 4),
+        one_sided_p_value=round(p_val, 6),
+        dsr_probability=dsr,
+        hac_lags_used=lags,
     )

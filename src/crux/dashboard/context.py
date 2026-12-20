@@ -24,6 +24,7 @@ from ..daemon.watchers import execute_watch_sweep_with_actions
 from ..ledger.scoring import ResolvedForecast
 from ..ledger.store import HashChainLedger, LedgerTamperError
 from ..opportunities.charts import parse_invalidation_price_decimal
+from ..opportunities.funding import compute_trade_accrued_funding_usd
 from ..opportunities.paper_trader import (
     derive_optional_target_price_str,
     evaluate_open_journal_triggers,
@@ -448,6 +449,17 @@ async def build_journal_payload(
                     exit_or_mark_price_usd=live_px,
                     size_usd=sz if sz > Decimal("0") else None,
                 )
+                accrued_fund = compute_trade_accrued_funding_usd(store=store, trade=item)
+                item["accrued_funding_usd"] = str(accrued_fund)
+                if accrued_fund != Decimal("0.00"):
+                    item["funding_usd"] = str(accrued_fund)
+                    if u_usd is not None:
+                        u_usd = (u_usd + accrued_fund).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                        orig_sz = to_decimal(item.get("size_usd"), default=sz)
+                        if orig_sz > Decimal("0"):
+                            u_pct = ((u_usd / orig_sz) * Decimal("100")).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                            )
                 item["live_price_usd"] = str(live_px)
                 item["unrealized_pnl_pct"] = str(u_pct)
                 item["unrealized_pnl_usd"] = str(u_usd) if u_usd is not None else None
@@ -455,6 +467,10 @@ async def build_journal_payload(
                     total_unrealized_usd += u_usd
                     has_unrealized_usd = True
             else:
+                accrued_fund = compute_trade_accrued_funding_usd(store=store, trade=item)
+                item["accrued_funding_usd"] = str(accrued_fund)
+                if accrued_fund != Decimal("0.00"):
+                    item["funding_usd"] = str(accrued_fund)
                 item["live_price_usd"] = None
                 item["unrealized_pnl_pct"] = None
                 item["unrealized_pnl_usd"] = None

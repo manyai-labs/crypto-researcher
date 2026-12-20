@@ -27,6 +27,7 @@ from ..ledger.scoring import (
     evaluate_candle_path_execution,
 )
 from ..ledger.store import HashChainLedger, LedgerTamperError
+from ..ratchet.stats_gate import compute_deflated_sharpe_prob
 from ..storage.factory import get_store
 from .charts import fetch_asset_mini_chart
 
@@ -161,6 +162,9 @@ class WalkForwardBacktestReport(BaseModel):
     oos_calibrated_metrics: SplitMetrics
     oos_return_delta_pct: Decimal
     calibration_applied: bool
+    grid_trials_evaluated: int = 0
+    calibration_dsr_prob: Decimal | None = None
+    calibration_overfit_warning: str | None = None
     feature_ics: list[FeatureICRow] = Field(default_factory=list)
     by_engine_oos: list[EngineBacktestSummary] = Field(default_factory=list)
     sample_trades: list[BacktestTradeRecord] = Field(default_factory=list)
@@ -193,9 +197,11 @@ def score_feature_snapshot(snapshot: dict[str, Any], weights: ScorerWeights) -> 
     regime = str(snapshot.get("btc_regime") or "CHOP_NEUTRAL").upper()
     direction = str(snapshot.get("direction") or "LONG").upper()
     is_short = "SHORT" in direction
-    if (regime == "UPTREND_RISK_ON" and not is_short) or (regime == "DOWNTREND_RISK_OFF" and is_short):
+    is_bull_regime = regime in {"RISK_ON_BULL", "UPTREND_RISK_ON"}
+    is_bear_regime = regime in {"RISK_OFF_BEAR", "DOWNTREND_RISK_OFF"}
+    if (is_bull_regime and not is_short) or (is_bear_regime and is_short):
         delta += weights.regime_align_bonus
-    elif (regime == "DOWNTREND_RISK_OFF" and not is_short) or (regime == "UPTREND_RISK_ON" and is_short):
+    elif (is_bear_regime and not is_short) or (is_bull_regime and is_short):
         delta -= weights.regime_align_bonus
 
     clamped = max(_ZERO, min(_HUNDRED, stored_score + delta))
@@ -252,14 +258,38 @@ def compute_split_metrics(trades: list[BacktestTradeRecord]) -> SplitMetrics:
     elif gross_wins > _ZERO:
         profit_factor = Decimal("99.99")
 
+    # Calendar-annualized Sharpe (sqrt(365)) over daily return buckets to avoid trade-count inflation
     sharpe = _ZERO
     if n >= 2:
-        mean_exact = sum(returns, _ZERO) / n_dec
-        var = sum(((r - mean_exact) ** 2 for r in returns), _ZERO) / Decimal(n - 1)
-        if var > _ZERO:
-            std = var.sqrt()
-            if std > _ZERO:
-                sharpe = ((mean_exact / std) * n_dec.sqrt()).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+        daily_sums: dict[datetime, Decimal] = {}
+        for tr in trades:
+            dt = _parse_iso_utc(tr.outcome_available_at_utc) or _parse_iso_utc(tr.captured_at_utc)
+            if dt is None:
+                continue
+            day_key = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            daily_sums[day_key] = daily_sums.get(day_key, _ZERO) + tr.net_exec_return_pct
+        if len(daily_sums) >= 2:
+            first_day = min(daily_sums)
+            last_day = max(daily_sums)
+            span_days = max(2, (last_day - first_day).days + 1)
+            day_series: list[Decimal] = [
+                daily_sums.get(first_day + timedelta(days=offset), _ZERO) for offset in range(span_days)
+            ]
+            d_n = Decimal(len(day_series))
+            d_mean = sum(day_series, _ZERO) / d_n
+            d_var = sum(((x - d_mean) ** 2 for x in day_series), _ZERO) / Decimal(len(day_series) - 1)
+            if d_var > _ZERO:
+                d_std = d_var.sqrt()
+                if d_std > _ZERO:
+                    sharpe = ((d_mean / d_std) * Decimal("365").sqrt()).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+        else:
+            # Same-day fallback: uninflated per-trade Sharpe (mean / std, NOT * sqrt(n))
+            mean_exact = sum(returns, _ZERO) / n_dec
+            var = sum(((r - mean_exact) ** 2 for r in returns), _ZERO) / Decimal(n - 1)
+            if var > _ZERO:
+                std = var.sqrt()
+                if std > _ZERO:
+                    sharpe = (mean_exact / std).quantize(_Q2, rounding=ROUND_HALF_EVEN)
 
     return SplitMetrics(
         n_trades=n,
@@ -509,14 +539,15 @@ def _dedupe_chronological_snapshots(
 def _grid_calibrate_weights_on_train(
     train_pairs: list[tuple[dict[str, Any], BacktestTradeRecord]],
     baseline: ScorerWeights,
-) -> tuple[ScorerWeights, bool]:
+) -> tuple[ScorerWeights, bool, int]:
     """Deterministically grid-search ScorerWeights STRICTLY on the purged chronological training fold."""
     if len(train_pairs) < 4:
-        return baseline, False
+        return baseline, False, 0
 
     min_required_trades = max(3, len(train_pairs) // 4)
     best_weights = baseline
     improved = False
+    trials_evaluated = 0
 
     def _score_candidate(w: ScorerWeights) -> tuple[Decimal, int]:
         admitted: list[BacktestTradeRecord] = []
@@ -544,6 +575,7 @@ def _grid_calibrate_weights_on_train(
             for cex_m in (Decimal("0.50"), Decimal("1.00"), Decimal("1.50")):
                 for regime_b in (Decimal("0.00"), Decimal("4.00"), Decimal("8.00")):
                     for thresh in thresh_candidates:
+                        trials_evaluated += 1
                         cand = ScorerWeights(
                             whale_mult=whale_m,
                             fee_mult=fee_m,
@@ -558,7 +590,7 @@ def _grid_calibrate_weights_on_train(
                             best_weights = cand
                             improved = True
 
-    return best_weights, improved
+    return best_weights, improved, trials_evaluated
 
 
 def run_deterministic_walk_forward(
@@ -710,7 +742,7 @@ def run_deterministic_walk_forward(
         purged_train_pairs.append((snap, tr))
     purged_train_count = len(raw_train_pairs) - len(purged_train_pairs)
 
-    calibrated_w, cal_applied = _grid_calibrate_weights_on_train(purged_train_pairs, base_w)
+    calibrated_w, cal_applied, grid_trials = _grid_calibrate_weights_on_train(purged_train_pairs, base_w)
 
     def _apply_weights(pairs: list[tuple[dict[str, Any], BacktestTradeRecord]], w: ScorerWeights) -> list[BacktestTradeRecord]:
         admitted: list[BacktestTradeRecord] = []
@@ -724,6 +756,22 @@ def run_deterministic_walk_forward(
     train_cal_trades = _apply_weights(purged_train_pairs, calibrated_w)
     oos_base_trades = _apply_weights(test_pairs, base_w)
     oos_cal_trades = _apply_weights(test_pairs, calibrated_w)
+
+    # Compute multiple-testing Deflated Sharpe Ratio on OOS paired per-opportunity deltas
+    cal_dsr_prob: Decimal | None = None
+    cal_overfit_warn: str | None = None
+    if cal_applied and grid_trials > 0:
+        base_by_id = {t.snapshot_id: t.net_exec_return_pct for t in oos_base_trades}
+        cal_by_id = {t.snapshot_id: t.net_exec_return_pct for t in oos_cal_trades}
+        paired_ids = sorted(set(base_by_id) | set(cal_by_id))
+        oos_diffs = [cal_by_id.get(sid, _ZERO) - base_by_id.get(sid, _ZERO) for sid in paired_ids]
+        raw_dsr = compute_deflated_sharpe_prob(diffs=oos_diffs, n_trials=max(1, grid_trials))
+        cal_dsr_prob = Decimal(str(raw_dsr)).quantize(_Q4, rounding=ROUND_HALF_EVEN)
+        if raw_dsr < 0.95:
+            cal_overfit_warn = (
+                f"Grid calibration searched {grid_trials} combinations (OOS DSR={cal_dsr_prob} < 0.95); "
+                "treat calibrated weights as exploratory until forward Paper Arena soak passes."
+            )
 
     train_base_m = compute_split_metrics(train_base_trades)
     train_cal_m = compute_split_metrics(train_cal_trades)
@@ -768,6 +816,9 @@ def run_deterministic_walk_forward(
         oos_calibrated_metrics=oos_cal_m,
         oos_return_delta_pct=(oos_cal_m.avg_exec_return_pct - oos_base_m.avg_exec_return_pct).quantize(_Q2, rounding=ROUND_HALF_EVEN),
         calibration_applied=cal_applied,
+        grid_trials_evaluated=grid_trials,
+        calibration_dsr_prob=cal_dsr_prob,
+        calibration_overfit_warning=cal_overfit_warn,
         feature_ics=ics,
         by_engine_oos=by_engine_oos,
         sample_trades=sample_trades,
