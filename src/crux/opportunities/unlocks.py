@@ -20,6 +20,7 @@ from ..proxy.clients.transport import proxy_aware_get
 from ..registry import ProtocolEntry
 from ..schemas.opportunity import SetupDirection
 from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
+from ..storage.factory import CruxStore
 from .universe import make_canonical_asset_for_signal, to_decimal
 
 _SCRIPT_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).exists() else "0" * 64
@@ -295,6 +296,25 @@ def compute_unlock_score_adjustment(
     return Decimal("0.0"), None
 
 
+def _prune_emissions_payload_for_cache(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the metadata/supplyMetrics fields needed by `parse_upcoming_unlock_cliffs`."""
+    raw_meta = payload.get("metadata")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    raw_supply = payload.get("supplyMetrics")
+    supply: dict[str, Any] = raw_supply if isinstance(raw_supply, dict) else {}
+    return {
+        "metadata": {
+            "events": meta.get("events") if isinstance(meta.get("events"), list) else [],
+            "total": meta.get("total"),
+            "overrideMaxSupply": meta.get("overrideMaxSupply"),
+        },
+        "supplyMetrics": {
+            "adjustedSupply": supply.get("adjustedSupply"),
+            "maxSupply": supply.get("maxSupply"),
+        },
+    }
+
+
 async def fetch_unlock_cliff_for_asset(
     *,
     asset_symbol: str,
@@ -304,8 +324,10 @@ async def fetch_unlock_cliff_for_asset(
     reference_price_usd: Decimal | None = None,
     window_days: int = 30,
     now: datetime | None = None,
+    store: CruxStore | None = None,
+    cache_ttl_sec: int = 21600,
 ) -> tuple[UnlockCliffSummary | None, EvidenceReceipt | None]:
-    """Fetch upcoming 30-day unlock cliff schedule from DefiLlama emissions dataset ($0)."""
+    """Fetch upcoming 30-day unlock cliff schedule from DefiLlama emissions dataset ($0) with 6h DB cache."""
     candidates = resolve_emissions_slug_candidates(
         asset_symbol=asset_symbol,
         entry=entry,
@@ -315,29 +337,95 @@ async def fetch_unlock_cliff_for_asset(
     if not candidates:
         return None, None
 
+    ref_now = now or datetime.now(timezone.utc)
+    cache_key = f"unlock_cliff_cache_v1:{asset_symbol.strip().upper()}"
     payload: dict[str, Any] | None = None
     matched_slug: str | None = None
-    for cand in candidates:
-        url = f"{_EMISSIONS_BASE}/{cand}"
+    cache_hit = False
+
+    if store is not None and cache_ttl_sec > 0:
         try:
-            resp = await proxy_aware_get(
-                url,
-                allow_hosts={"defillama-datasets.llama.fi"},
-                timeout_s=10.0,
-            )
-            if resp.status_code == 200 and isinstance(resp.data, dict) and (
-                "metadata" in resp.data or "documentedData" in resp.data
-            ):
-                payload = resp.data
-                matched_slug = cand
-                break
+            raw_cached = store.get_state(cache_key)
+            if raw_cached:
+                cached_obj = json.loads(raw_cached)
+                fetched_raw = str(cached_obj.get("fetched_at_utc") or "")
+                fetched_dt = datetime.fromisoformat(fetched_raw.replace("Z", "+00:00"))
+                if fetched_dt.tzinfo is None:
+                    fetched_dt = fetched_dt.replace(tzinfo=timezone.utc)
+                age_sec = (ref_now - fetched_dt).total_seconds()
+                if 0 <= age_sec <= cache_ttl_sec and cached_obj.get("candidates") == candidates:
+                    cache_hit = True
+                    cached_slug = cached_obj.get("matched_slug")
+                    cached_payload = cached_obj.get("payload")
+                    if cached_slug is None:
+                        return None, None
+                    if isinstance(cached_slug, str) and isinstance(cached_payload, dict):
+                        matched_slug = cached_slug
+                        payload = cached_payload
+                    else:
+                        cache_hit = False
         except Exception:
-            continue
+            cache_hit = False
+
+    if not cache_hit:
+        all_confirmed_not_found = True
+        for cand in candidates:
+            url = f"{_EMISSIONS_BASE}/{cand}"
+            try:
+                resp = await proxy_aware_get(
+                    url,
+                    allow_hosts={"defillama-datasets.llama.fi"},
+                    timeout_s=10.0,
+                )
+                if resp.status_code == 200 and isinstance(resp.data, dict) and (
+                    "metadata" in resp.data or "documentedData" in resp.data
+                ):
+                    payload = resp.data
+                    matched_slug = cand
+                    break
+                if resp.status_code not in {404, 410}:
+                    all_confirmed_not_found = False
+            except Exception:
+                all_confirmed_not_found = False
+                continue
+
+        if store is not None and cache_ttl_sec > 0:
+            if payload is not None and matched_slug is not None:
+                try:
+                    store.set_state(
+                        cache_key,
+                        json.dumps(
+                            {
+                                "fetched_at_utc": ref_now.isoformat(),
+                                "candidates": candidates,
+                                "matched_slug": matched_slug,
+                                "payload": _prune_emissions_payload_for_cache(payload),
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                except Exception:
+                    pass
+            elif all_confirmed_not_found:
+                try:
+                    store.set_state(
+                        cache_key,
+                        json.dumps(
+                            {
+                                "fetched_at_utc": ref_now.isoformat(),
+                                "candidates": candidates,
+                                "matched_slug": None,
+                                "payload": None,
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                except Exception:
+                    pass
 
     if payload is None or matched_slug is None:
         return None, None
 
-    ref_now = now or datetime.now(timezone.utc)
     summary = parse_upcoming_unlock_cliffs(
         emissions_slug=matched_slug,
         payload=payload,

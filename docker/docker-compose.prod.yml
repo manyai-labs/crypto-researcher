@@ -20,6 +20,7 @@
 services:
   postgres:
     image: timescale/timescaledb:latest-pg16
+    mem_limit: 1536m
     environment:
       - POSTGRES_DB=${CRUX_POSTGRES_DB:-crux}
       - POSTGRES_USER=${CRUX_POSTGRES_USER:-crux}
@@ -40,6 +41,7 @@ services:
 
   data-proxy:
     profiles: ["sandbox"]
+    mem_limit: 512m
     build:
       context: ..
       dockerfile: docker/sandbox.Dockerfile
@@ -67,6 +69,7 @@ services:
     restart: unless-stopped
 
   crux-dashboard:
+    mem_limit: 768m
     build:
       context: ..
       dockerfile: docker/sandbox.Dockerfile
@@ -131,6 +134,7 @@ services:
     restart: unless-stopped
 
   crux-worker:
+    mem_limit: 1024m
     build:
       context: ..
       dockerfile: docker/sandbox.Dockerfile

@@ -25,6 +25,10 @@ from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
 from ..storage.bitemporal import compute_trade_pnl_decimal
 from ..storage.factory import CruxStore
 from .charts import fetch_live_hl_mark_prices, parse_invalidation_price_decimal
+from .funding import (
+    compute_trade_accrued_funding_detail,
+    ensure_settled_hl_funding_history,
+)
 from .universe import make_canonical_asset_for_signal, to_decimal
 
 DEFAULT_PAPER_SIZE_USD = Decimal("1000")
@@ -43,7 +47,18 @@ TRAILING_LOCK_FRACTION = Decimal("0.65")  # Lock 65% of peak favorable gain
 TRAILING_MIN_ROOM_R = Decimal("0.65")  # Maintain at least 0.65R breathing room below/above peak
 MAX_FALLBACK_REF_AGE_MINUTES = 30
 PAPER_ROUNDTRIP_COST_BPS = Decimal("12.0")  # 7 bps HL taker (2x 3.5) + 5 bps slippage
+PEAK_WRITE_DEADBAND_PCT = Decimal("0.25")  # Skip peak-only DB writes on <0.25% micro-ticks (stops/stages write immediately)
 _SCRIPT_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).exists() else "0" * 64
+
+
+def _peak_exceeds_deadband(stored_peak: Decimal, new_peak: Decimal) -> bool:
+    """Return True when `new_peak` moves past `stored_peak` by >= PEAK_WRITE_DEADBAND_PCT (or peak uninitialized)."""
+    if new_peak <= Decimal("0"):
+        return False
+    if stored_peak <= Decimal("0"):
+        return True
+    delta_pct = (abs(new_peak - stored_peak) / stored_peak) * Decimal("100")
+    return delta_pct >= PEAK_WRITE_DEADBAND_PCT
 
 
 def is_auto_paper_enabled() -> bool:
@@ -840,14 +855,21 @@ async def evaluate_open_journal_triggers(
                 tp1_already_hit=bool(trade.get("tp1_hit_at_utc")),
             )
             if not is_paper:
-                if not preview_only and ratchet["peak_improved"]:
+                if (
+                    not preview_only
+                    and ratchet["peak_improved"]
+                    and _peak_exceeds_deadband(peak_px_stored, ratchet["peak_favorable_price_usd"])
+                ):
                     store.update_journal_trailing_state(
                         str(trade["trade_id"]),
                         peak_favorable_price_usd=ratchet["peak_favorable_price_usd"],
                     )
                 continue
 
-            needs_persist = ratchet["peak_improved"] or ratchet["stop_tightened"] or ratchet["stage_upgraded"]
+            peak_worth_writing = ratchet["peak_improved"] and _peak_exceeds_deadband(
+                peak_px_stored, ratchet["peak_favorable_price_usd"]
+            )
+            needs_persist = peak_worth_writing or ratchet["stop_tightened"] or ratchet["stage_upgraded"]
             if not needs_persist:
                 continue
 
@@ -994,6 +1016,35 @@ async def evaluate_open_journal_triggers(
                 fee_usd = ((rem_size_d * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_EVEN
                 )
+            # Best-effort sync of official settled HL fundingHistory in live mode (skip when mark_prices injected offline)
+            open_dt_parsed = _parse_iso_utc(trade.get("opened_at_utc"))
+            if mark_prices is None and open_dt_parsed is not None:
+                try:
+                    await ensure_settled_hl_funding_history(
+                        store,
+                        sym,
+                        opened_at_utc=open_dt_parsed,
+                        until_utc=ref_now,
+                    )
+                except Exception:
+                    pass
+            funding_detail = compute_trade_accrued_funding_detail(
+                store=store,
+                trade=trade,
+                until_utc=ref_now,
+                settled_only=True,
+            )
+            accrued_funding = funding_detail["funding_usd"]
+            # Preserve distinction between missing settlement history vs verified 0.00 funding
+            has_funding_coverage = (
+                funding_detail["expected_hours"] == 0
+                or funding_detail["covered_hours"] > 0
+            )
+            funding_param: Decimal | None = (
+                accrued_funding
+                if (accrued_funding != Decimal("0.00") or (apply_costs and has_funding_coverage and funding_detail["is_complete"]))
+                else None
+            )
             if trigger_kind == "stop":
                 profit_trail_thresh = (
                     entry_px * Decimal("0.995") if side == "SHORT" else entry_px * Decimal("1.005")
@@ -1003,7 +1054,7 @@ async def evaluate_open_journal_triggers(
                     or (side == "SHORT" and live_px <= profit_trail_thresh)
                 )
                 prior_tp1_usd = to_decimal(trade.get("tp1_realized_usd"), default=Decimal("0"))
-                est_rem_net = (pnl_usd or Decimal("0")) - (fee_usd or Decimal("0"))
+                est_rem_net = (pnl_usd or Decimal("0")) - (fee_usd or Decimal("0")) + accrued_funding
                 est_total_net = prior_tp1_usd + est_rem_net
                 fill_at_or_better_be = (
                     (side == "LONG" and live_px >= entry_px)
@@ -1041,6 +1092,7 @@ async def evaluate_open_journal_triggers(
                 notes=merged_notes,
                 closed_at_utc=ref_now,
                 fee_usd=fee_usd,
+                funding_usd=funding_param,
                 exit_reason=reason_code,
             )
             if not close_applied:

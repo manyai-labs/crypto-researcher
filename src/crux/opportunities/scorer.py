@@ -40,6 +40,7 @@ from ..schemas.receipts import EvidenceReceipt
 from ..storage.factory import get_store
 from .bear_check import run_blind_bear_check
 from .fee_breakouts import scan_fee_breakouts
+from .funding import record_hl_funding_snapshot_from_markets
 from .gov_catalysts import scan_governance_catalysts
 from .hl_whales import scan_hyperliquid_whales
 from .paper_trader import auto_log_paper_trades, is_auto_paper_enabled
@@ -373,6 +374,10 @@ async def run_opportunity_scan(
     btc_px: Decimal | None = None
     if isinstance(hl_res, tuple):
         all_hl_markets, liquid_hl_markets, btc_px, _ = hl_res
+        try:
+            record_hl_funding_snapshot_from_markets(store, all_hl_markets, now=now)
+        except Exception:
+            pass
 
     liquid_llama_protocols = []
     if isinstance(llama_res, tuple):
@@ -498,6 +503,7 @@ async def run_opportunity_scan(
                     dynamic_slugs=dslugs,
                     reference_price_usd=cur.reference_price_usd,
                     now=now,
+                    store=store,
                 )
 
             cex_out, unlock_out = await asyncio.gather(_run_cex(), _run_unlock(), return_exceptions=True)

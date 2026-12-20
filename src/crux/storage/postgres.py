@@ -265,6 +265,7 @@ POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
         avg_exec_return_pct TEXT,
         win_rate_pct TEXT,
         reason TEXT NOT NULL DEFAULT '',
+        qualifying_window_start_utc TEXT,
         updated_at_utc TEXT NOT NULL,
         PRIMARY KEY (engine, direction, source)
     )
@@ -300,6 +301,17 @@ POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_wallet_links_chain ON wallet_links(chain_type, created_at_utc DESC)",
     "CREATE INDEX IF NOT EXISTS idx_live_ticks_sym_ts ON live_price_ticks(symbol, ts_utc DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS hl_funding_history (
+        ts_utc TIMESTAMPTZ NOT NULL,
+        coin TEXT NOT NULL,
+        funding_1h_rate TEXT NOT NULL,
+        mark_price_usd TEXT,
+        source TEXT NOT NULL DEFAULT 'settled',
+        PRIMARY KEY (ts_utc, coin)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hl_funding_coin_ts ON hl_funding_history(coin, ts_utc DESC)",
 )
 
 
@@ -372,6 +384,8 @@ class PostgresStore:
                 "ALTER TABLE trade_journal ADD COLUMN IF NOT EXISTS initial_stop_price_usd TEXT",
                 "ALTER TABLE trade_journal ADD COLUMN IF NOT EXISTS peak_favorable_price_usd TEXT",
                 "ALTER TABLE trade_journal ADD COLUMN IF NOT EXISTS stop_ratchet_stage TEXT",
+                "ALTER TABLE engine_leg_policy ADD COLUMN IF NOT EXISTS qualifying_window_start_utc TEXT",
+                "ALTER TABLE hl_funding_history ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'settled'",
                 "UPDATE trade_journal SET initial_stop_price_usd = invalidation_price_usd WHERE initial_stop_price_usd IS NULL AND invalidation_price_usd IS NOT NULL AND tp1_hit_at_utc IS NULL",
                 "UPDATE trade_journal SET peak_favorable_price_usd = entry_price_usd WHERE status = 'OPEN' AND peak_favorable_price_usd IS NULL AND entry_price_usd IS NOT NULL",
                 "UPDATE trade_journal SET stop_ratchet_stage = CASE WHEN tp1_hit_at_utc IS NOT NULL THEN 'TRAILING' ELSE 'INITIAL' END WHERE status = 'OPEN' AND stop_ratchet_stage IS NULL",
@@ -387,6 +401,9 @@ class PostgresStore:
                 )
                 conn.execute(
                     "SELECT create_hypertable('live_price_ticks', 'ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
+                )
+                conn.execute(
+                    "SELECT create_hypertable('hl_funding_history', 'ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
                 )
                 conn.commit()
                 self.timescaledb_enabled = True
@@ -2015,25 +2032,33 @@ class PostgresStore:
         win_rate_pct: Decimal | None,
         reason: str = "",
         source: str = "ledger",
+        qualifying_window_start_utc: datetime | None = None,
         updated_at_utc: datetime | None = None,
     ) -> None:
         norm_dir = "SHORT" if "SHORT" in direction.upper() else ("WATCH" if "WATCH" in direction.upper() else "LONG")
         norm_mode = "SHADOW_ONLY" if mode.upper() == "SHADOW_ONLY" else "LIVE"
-        norm_source = "paper" if source.strip().lower() == "paper" else "ledger"
+        raw_source = source.strip().lower()
+        norm_source = raw_source if raw_source in {"paper", "arena", "ledger"} else "ledger"
         ts = (updated_at_utc or datetime.now(timezone.utc)).isoformat()
+        win_start_ts = (
+            qualifying_window_start_utc.astimezone(timezone.utc).isoformat()
+            if qualifying_window_start_utc is not None
+            else None
+        )
         with self._pool.connection() as conn:
             conn.execute(
                 """
                 INSERT INTO engine_leg_policy (
                     engine, direction, source, mode, resolved_n, avg_exec_return_pct,
-                    win_rate_pct, reason, updated_at_utc
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    win_rate_pct, reason, qualifying_window_start_utc, updated_at_utc
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(engine, direction, source) DO UPDATE SET
                     mode = EXCLUDED.mode,
                     resolved_n = EXCLUDED.resolved_n,
                     avg_exec_return_pct = EXCLUDED.avg_exec_return_pct,
                     win_rate_pct = EXCLUDED.win_rate_pct,
                     reason = EXCLUDED.reason,
+                    qualifying_window_start_utc = EXCLUDED.qualifying_window_start_utc,
                     updated_at_utc = EXCLUDED.updated_at_utc
                 """,
                 (
@@ -2045,6 +2070,7 @@ class PostgresStore:
                     str(avg_exec_return_pct) if avg_exec_return_pct is not None else None,
                     str(win_rate_pct) if win_rate_pct is not None else None,
                     reason[:300],
+                    win_start_ts,
                     ts,
                 ),
             )
@@ -2071,17 +2097,161 @@ class PostgresStore:
         ]
 
     def is_engine_leg_shadow_only(self, engine: str, direction: str) -> bool:
+        """Fail-closed quarantine check with Arena shadow-recovery unblocking (CRUX-40)."""
         norm_dir = "SHORT" if "SHORT" in direction.upper() else ("WATCH" if "WATCH" in direction.upper() else "LONG")
         with self._pool.connection() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT 1 FROM engine_leg_policy
-                WHERE engine = %s AND direction = %s AND UPPER(mode) = 'SHADOW_ONLY'
-                LIMIT 1
+                SELECT source, mode, resolved_n, qualifying_window_start_utc, updated_at_utc
+                FROM engine_leg_policy
+                WHERE engine = %s AND direction = %s
                 """,
                 (engine.strip().lower(), norm_dir),
-            ).fetchone()
-        return row is not None
+            ).fetchall()
+        shadow_dts: list[datetime] = []
+        arena_recovery_dt: datetime | None = None
+        epoch_fallback = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+        def _parse_ts(raw_val: Any) -> datetime:
+            s = str(raw_val or "").strip()
+            if not s:
+                return epoch_fallback
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return epoch_fallback
+
+        for r in rows:
+            src = str(r.get("source") or "ledger").strip().lower()
+            mode = str(r.get("mode") or "LIVE").strip().upper()
+            updated_dt = _parse_ts(r.get("updated_at_utc"))
+            res_n = int(r.get("resolved_n") or 0)
+            if mode == "SHADOW_ONLY":
+                shadow_dts.append(updated_dt)
+            elif src == "arena" and mode == "LIVE" and res_n >= 8:
+                win_start_raw = r.get("qualifying_window_start_utc")
+                eff_dt = _parse_ts(win_start_raw) if win_start_raw else updated_dt
+                if arena_recovery_dt is None or eff_dt > arena_recovery_dt:
+                    arena_recovery_dt = eff_dt
+        if not shadow_dts:
+            return False
+        if arena_recovery_dt is not None and all(arena_recovery_dt > st for st in shadow_dts):
+            return False
+        return True
+
+    def upsert_hl_funding_history(self, rows: list[dict[str, Any]]) -> int:
+        """Idempotently persist hourly Hyperliquid funding rows; never downgrades `'settled'` rows to `'estimate'`."""
+        if not rows:
+            return 0
+        payload: list[tuple[datetime, str, str, str | None, str]] = []
+        for item in rows:
+            coin = str(item.get("coin") or "").strip().upper()
+            raw_ts = item.get("ts_utc")
+            rate_raw = item.get("funding_1h_rate")
+            if not coin or raw_ts is None or rate_raw is None:
+                continue
+            try:
+                if isinstance(raw_ts, datetime):
+                    dt = raw_ts.astimezone(timezone.utc) if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=timezone.utc)
+                else:
+                    dt = datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+                    dt = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(minute=0, second=0, microsecond=0)
+                rate = Decimal(str(rate_raw))
+                if not rate.is_finite():
+                    continue
+            except (ValueError, InvalidOperation):
+                continue
+            mark_raw = item.get("mark_price_usd")
+            mark_str = str(mark_raw) if mark_raw is not None and str(mark_raw).strip() else None
+            raw_src = str(item.get("source") or "settled").strip().lower()
+            src = "estimate" if raw_src == "estimate" else "settled"
+            payload.append((dt, coin, str(rate), mark_str, src))
+        if not payload:
+            return 0
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO hl_funding_history (ts_utc, coin, funding_1h_rate, mark_price_usd, source)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT(ts_utc, coin) DO UPDATE SET
+                        funding_1h_rate = CASE
+                            WHEN hl_funding_history.source = 'settled' AND EXCLUDED.source != 'settled'
+                                THEN hl_funding_history.funding_1h_rate
+                            ELSE EXCLUDED.funding_1h_rate
+                        END,
+                        mark_price_usd = COALESCE(EXCLUDED.mark_price_usd, hl_funding_history.mark_price_usd),
+                        source = CASE
+                            WHEN hl_funding_history.source = 'settled' OR EXCLUDED.source = 'settled'
+                                THEN 'settled'
+                            ELSE EXCLUDED.source
+                        END
+                    """,
+                    payload,
+                )
+            conn.commit()
+        return len(payload)
+
+    def list_hl_funding_history(
+        self,
+        coin: str,
+        *,
+        since_utc: datetime | None = None,
+        until_utc: datetime | None = None,
+        limit: int = 720,
+        settled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return chronological ascending hourly HL funding history (`limit=0` returns all matching rows)."""
+        sym = coin.strip().upper()
+        if not sym:
+            return []
+        clauses = ["coin = %s"]
+        params: list[Any] = [sym]
+        if settled_only:
+            clauses.append("source = 'settled'")
+        if since_utc is not None:
+            dt_s = since_utc.astimezone(timezone.utc) if since_utc.tzinfo is not None else since_utc.replace(tzinfo=timezone.utc)
+            clauses.append("ts_utc >= %s")
+            params.append(dt_s)
+        if until_utc is not None:
+            dt_u = until_utc.astimezone(timezone.utc) if until_utc.tzinfo is not None else until_utc.replace(tzinfo=timezone.utc)
+            clauses.append("ts_utc <= %s")
+            params.append(dt_u)
+        where_sql = " AND ".join(clauses)
+        with self._pool.connection() as conn:
+            if int(limit) <= 0:
+                rows = conn.execute(
+                    cast(
+                        LiteralString,
+                        f"SELECT ts_utc, coin, funding_1h_rate, mark_price_usd, source FROM hl_funding_history WHERE {where_sql} ORDER BY ts_utc ASC",
+                    ),
+                    tuple(params),
+                ).fetchall()
+            else:
+                lim = max(1, min(int(limit), 50000))
+                rows = conn.execute(
+                    cast(
+                        LiteralString,
+                        f"SELECT ts_utc, coin, funding_1h_rate, mark_price_usd, source FROM hl_funding_history WHERE {where_sql} ORDER BY ts_utc ASC LIMIT %s",
+                    ),
+                    (*params, lim),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ts_val = r["ts_utc"]
+            ts_iso = ts_val.astimezone(timezone.utc).isoformat() if isinstance(ts_val, datetime) else str(ts_val)
+            out.append(
+                {
+                    "ts_utc": ts_iso,
+                    "coin": str(r["coin"]),
+                    "funding_1h_rate": str(r["funding_1h_rate"]),
+                    "mark_price_usd": r["mark_price_usd"],
+                    "source": str(r.get("source") or "settled"),
+                }
+            )
+        return out
 
     def upsert_live_mark_prices(
         self,
@@ -2155,17 +2325,34 @@ class PostgresStore:
         *,
         retention_days: int = 30,
         whale_retention_days: int = 90,
+        funding_retention_days: int = 90,
+        feature_retention_days: int = 180,
         now: datetime | None = None,
     ) -> dict[str, int]:
         ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         cutoff_iso = (ref_now - timedelta(days=max(1, retention_days))).isoformat()
         whale_cutoff_dt = ref_now - timedelta(days=max(7, whale_retention_days))
+        funding_cutoff_dt = ref_now - timedelta(days=max(7, funding_retention_days))
+        feature_cutoff_iso = (ref_now - timedelta(days=max(14, feature_retention_days))).isoformat()
         ticks_cutoff_dt = ref_now - timedelta(days=7)
 
         with self._pool.connection() as conn:
             try:
                 # Exclusive advisory lock coordinates with record_claim & upsert_opportunity_setup shared locks (#29)
                 conn.execute("SELECT pg_advisory_xact_lock(%s)", (_PG_PRUNE_ADVISORY_LOCK_KEY,))
+                # Preserve funding history needed by any currently OPEN trade
+                open_row = conn.execute(
+                    "SELECT MIN(opened_at_utc) AS oldest_open FROM trade_journal WHERE status = 'OPEN'"
+                ).fetchone()
+                if open_row is not None and open_row.get("oldest_open"):
+                    try:
+                        oldest_dt = datetime.fromisoformat(str(open_row["oldest_open"]).replace("Z", "+00:00"))
+                        oldest_dt = oldest_dt.astimezone(timezone.utc) if oldest_dt.tzinfo is not None else oldest_dt.replace(tzinfo=timezone.utc)
+                        protected_floor = oldest_dt - timedelta(hours=1)
+                        if protected_floor < funding_cutoff_dt:
+                            funding_cutoff_dt = protected_floor
+                    except ValueError:
+                        pass
                 referenced_rids: set[str] = set()
                 for r in conn.execute("SELECT receipt_ids_json FROM opportunity_setups WHERE status = 'OPEN'").fetchall():
                     try:
@@ -2196,12 +2383,16 @@ class PostgresStore:
                 cur_ev = conn.execute("DELETE FROM event_log WHERE observed_at_utc < %s", (cutoff_iso,))
                 cur_wh = conn.execute("DELETE FROM whale_position_snapshots WHERE snapshot_ts_utc < %s", (whale_cutoff_dt,))
                 cur_tk = conn.execute("DELETE FROM live_price_ticks WHERE ts_utc < %s", (ticks_cutoff_dt,))
+                cur_fn = conn.execute("DELETE FROM hl_funding_history WHERE ts_utc < %s", (funding_cutoff_dt,))
+                cur_ft = conn.execute("DELETE FROM market_feature_snapshots WHERE captured_at_utc < %s", (feature_cutoff_iso,))
                 conn.commit()
                 return {
                     "evidence_receipts_pruned": pruned_receipts,
                     "event_log_pruned": int(cur_ev.rowcount or 0),
                     "whale_snapshots_pruned": int(cur_wh.rowcount or 0),
                     "live_ticks_pruned": int(cur_tk.rowcount or 0),
+                    "funding_history_pruned": int(cur_fn.rowcount or 0),
+                    "feature_snapshots_pruned": int(cur_ft.rowcount or 0),
                 }
             except Exception:
                 conn.rollback()
