@@ -35,6 +35,25 @@ function cohortColor(cohortId: string, idx: number): string {
   return COHORT_COLORS[cohortId] ?? FALLBACK_PALETTE[idx % FALLBACK_PALETTE.length];
 }
 
+function parseMetaScore(val: unknown): string | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed !== '' && Number.isFinite(Number(trimmed))) return trimmed;
+  }
+  return null;
+}
+
+function formatTradeScoreBadge(meta: Record<string, unknown> | undefined | null): string | null {
+  if (!meta) return null;
+  const eff = parseMetaScore(meta.effective_score);
+  const raw = parseMetaScore(meta.raw_score);
+  if (eff && raw && eff !== raw) return `Score ${raw}→${eff}`;
+  if (eff) return `Score ${eff}`;
+  if (raw) return `Score ${raw}`;
+  return null;
+}
+
 function verdictPillClass(verdict: string): string {
   switch (verdict) {
     case 'PROMOTION_ELIGIBLE':
@@ -666,31 +685,42 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
                         </span>
                       </div>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        {drawerDetail.score_band_attribution.map((band) => (
-                          <div
-                            key={band.score_band}
-                            data-testid={`arena-score-band-${band.score_band}`}
-                            className="rounded-lg border border-white/[0.07] bg-[#090d15] p-2.5 font-mono text-[11.5px]"
-                          >
-                            <div className="flex items-center justify-between text-[10.5px] text-[#9aa6bc]">
-                              <span>Score {band.score_band}</span>
-                              <span className="text-[#7c889e]">
-                                {band.open_trades}o / {band.closed_trades}c
-                              </span>
+                        {drawerDetail.score_band_attribution.map((band) => {
+                          const isComplete = band.valuation_complete !== false && band.net_pnl_usd != null;
+                          return (
+                            <div
+                              key={band.score_band}
+                              data-testid={`arena-score-band-${band.score_band}`}
+                              className="rounded-lg border border-white/[0.07] bg-[#090d15] p-2.5 font-mono text-[11.5px]"
+                            >
+                              <div className="flex items-center justify-between text-[10.5px] text-[#9aa6bc]">
+                                <span>Score {band.score_band}</span>
+                                <span className="text-[#7c889e]">
+                                  {band.open_trades}o / {band.closed_trades}c
+                                </span>
+                              </div>
+                              {isComplete ? (
+                                <div className={`mt-1 text-[14px] font-semibold tabular-nums ${pnlTextColor(band.net_pnl_usd)}`}>
+                                  {fmtSignedUsd(band.net_pnl_usd!)}
+                                </div>
+                              ) : (
+                                <div className="mt-1 inline-flex items-center rounded border border-amber-400/35 bg-amber-400/10 px-1.5 py-0.5 text-[10.5px] font-semibold text-amber-300">
+                                  MARK PENDING ({band.missing_mark_trades ?? 1})
+                                </div>
+                              )}
+                              <div className="text-[10px] text-[#8d99ae]">
+                                {band.win_rate_pct != null
+                                  ? `${band.wins}/${band.closed_trades} wins (${band.win_rate_pct}%)`
+                                  : 'No closed trades yet'}
+                              </div>
+                              <div className="mt-0.5 text-[10px] text-[#6b768c] tabular-nums">
+                                {isComplete && band.unrealized_pnl_usd != null
+                                  ? `Real ${fmtSignedUsd(band.realized_pnl_usd)} · Open ${fmtSignedUsd(band.unrealized_pnl_usd)}`
+                                  : `Real ${fmtSignedUsd(band.realized_pnl_usd)} · Fund ${fmtSignedUsd(band.accrued_funding_usd ?? '0.00')}`}
+                              </div>
                             </div>
-                            <div className={`mt-1 text-[14px] font-semibold tabular-nums ${pnlTextColor(band.net_pnl_usd)}`}>
-                              {fmtSignedUsd(band.net_pnl_usd)}
-                            </div>
-                            <div className="text-[10px] text-[#8d99ae]">
-                              {band.win_rate_pct !== null
-                                ? `${band.wins}/${band.closed_trades} wins (${band.win_rate_pct}%)`
-                                : 'No closed trades yet'}
-                            </div>
-                            <div className="mt-0.5 text-[10px] text-[#6b768c] tabular-nums">
-                              Real {fmtSignedUsd(band.realized_pnl_usd)} · Open {fmtSignedUsd(band.unrealized_pnl_usd)}
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   ) : null}
@@ -754,11 +784,14 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
                                   </span>
                                   <span className="font-semibold text-[#eef1f6]">{tr.asset_symbol}</span>
                                   <span className="text-[#7c889e]">${tr.size_usd}</span>
-                                  {tr.decision_meta?.raw_score !== undefined && tr.decision_meta?.raw_score !== null ? (
-                                    <span className="rounded border border-white/[0.10] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-[#b6c0d2]">
-                                      Score {String(tr.decision_meta.raw_score)}
-                                    </span>
-                                  ) : null}
+                                  {(() => {
+                                    const badge = formatTradeScoreBadge(tr.decision_meta);
+                                    return badge ? (
+                                      <span className="rounded border border-white/[0.10] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-[#b6c0d2]">
+                                        {badge}
+                                      </span>
+                                    ) : null;
+                                  })()}
                                   {tr.stop_ratchet_stage === 'BREAKEVEN' ? (
                                     <span className="rounded bg-sky-400/15 px-1.5 py-0.5 text-[10px] text-sky-300">
                                       BE LOCKED

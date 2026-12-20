@@ -767,8 +767,11 @@ export interface ArenaCohortDetailResponse {
     wins: number;
     win_rate_pct: string | null;
     realized_pnl_usd: string;
-    unrealized_pnl_usd: string;
-    net_pnl_usd: string;
+    unrealized_pnl_usd: string | null;
+    accrued_funding_usd?: string;
+    net_pnl_usd: string | null;
+    missing_mark_trades?: number;
+    valuation_complete?: boolean;
   }>;
   trades: ArenaTradeItem[];
 }

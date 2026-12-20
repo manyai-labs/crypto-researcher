@@ -707,4 +707,114 @@ def test_wide_net_c4_cohort_score_band_attribution_and_paper_cap_ceilings(
     assert b0_det is not None
     assert b0_det["score_band_attribution"] == []
 
+    # 3. CodeRabbit PR #28 regression checks:
+    # (a) Legacy C1/C3 overlay reconstruction uses identical effective-score basis as new trades
+    leg_c1 = store.open_arena_trade(
+        cohort_id="c1-le-ou-funding",
+        asset_symbol="C1LEG",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        size_usd=Decimal("1000"),
+        decision_meta={"raw_score": "75.0", "ou_boost_pts": "5.0"},
+        opened_at_utc=t0,
+    )
+    store.close_arena_trade_with_status(
+        leg_c1["trade_id"],
+        exit_price_usd=Decimal("104"),
+        fee_usd=Decimal("1.20"),
+        exit_reason="TARGET_HIT",
+        closed_at_utc=t0 + timedelta(hours=1),
+    )
+    det_c1 = build_arena_cohort_detail_payload(store, "c1-le-ou-funding", mark_prices=marks, now=t0 + timedelta(hours=4))
+    assert det_c1 is not None
+    c1_bands = {r["score_band"]: r for r in det_c1["score_band_attribution"]}
+    assert "80+" in c1_bands and c1_bands["80+"]["closed_trades"] == 1
+
+    leg_c3 = store.open_arena_trade(
+        cohort_id="c3-lvr-defi-trap",
+        asset_symbol="C3LEG",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        size_usd=Decimal("1000"),
+        decision_meta={"raw_score": "82.0", "lvr_trap_applied": True, "lvr_penalty_pts": "10.0"},
+        opened_at_utc=t0,
+    )
+    store.close_arena_trade_with_status(
+        leg_c3["trade_id"],
+        exit_price_usd=Decimal("103"),
+        fee_usd=Decimal("1.20"),
+        exit_reason="TARGET_HIT",
+        closed_at_utc=t0 + timedelta(hours=1),
+    )
+    det_c3 = build_arena_cohort_detail_payload(store, "c3-lvr-defi-trap", mark_prices=marks, now=t0 + timedelta(hours=4))
+    assert det_c3 is not None
+    c3_bands = {r["score_band"]: r for r in det_c3["score_band_attribution"]}
+    assert "70-74" in c3_bands and c3_bands["70-74"]["closed_trades"] == 1
+
+    # (b) Open trade with TP1 partial + settled funding + missing mark reports valuation_complete=False (not fake $0 net)
+    tp1_open = store.open_arena_trade(
+        cohort_id="c4-all-signals-50",
+        asset_symbol="NOMARK",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        tp1_price_usd=Decimal("106"),
+        size_usd=Decimal("1000"),
+        decision_meta={"raw_score": "42.0", "score_band": "<50"},
+        opened_at_utc=t0,
+    )
+    store.record_arena_tp1_partial(tp1_open["trade_id"], tp1_fill_price_usd=Decimal("106"), hit_at_utc=t0 + timedelta(hours=1))
+    store.upsert_hl_funding_history(
+        [{"ts_utc": t0 + timedelta(hours=2), "coin": "NOMARK", "funding_1h_rate": "-0.0020", "source": "settled"}]
+    )
+    det_inc = build_arena_cohort_detail_payload(
+        store, "c4-all-signals-50", mark_prices=marks, now=t0 + timedelta(hours=4)
+    )
+    assert det_inc is not None
+    lt50 = next(r for r in det_inc["score_band_attribution"] if r["score_band"] == "<50")
+    assert lt50["valuation_complete"] is False
+    assert lt50["missing_mark_trades"] == 1
+    assert lt50["unrealized_pnl_usd"] is None
+    assert lt50["net_pnl_usd"] is None
+    assert Decimal(lt50["realized_pnl_usd"]) > Decimal("0")  # TP1 partial preserved
+    assert Decimal(lt50["accrued_funding_usd"]) > Decimal("0")  # Settled funding preserved
+
+    # When mark IS provided, valuation_complete becomes True and net = realized + unrealized
+    det_comp = build_arena_cohort_detail_payload(
+        store, "c4-all-signals-50", mark_prices=marks | {"NOMARK": Decimal("110")}, now=t0 + timedelta(hours=4)
+    )
+    assert det_comp is not None
+    lt50_ok = next(r for r in det_comp["score_band_attribution"] if r["score_band"] == "<50")
+    assert lt50_ok["valuation_complete"] is True
+    assert lt50_ok["missing_mark_trades"] == 0
+    assert lt50_ok["unrealized_pnl_usd"] is not None
+    assert Decimal(lt50_ok["net_pnl_usd"]) == Decimal(lt50_ok["realized_pnl_usd"]) + Decimal(lt50_ok["unrealized_pnl_usd"])
+
+    # (c) >250 trades: attribution aggregates full history (260 closed) while returned trades list stays capped at 250
+    store_big = BiTemporalStore(tmp_path / "arena_big.db")
+    ensure_wave1_cohorts_registered(store_big, now=t0)
+    for i in range(260):
+        tr_i = store_big.open_arena_trade(
+            cohort_id="c4-all-signals-50",
+            asset_symbol=f"SYM{i}",
+            direction="LONG",
+            entry_price_usd=Decimal("100"),
+            size_usd=Decimal("1000"),
+            decision_meta={"raw_score": "65.0", "score_band": "60-69"},
+            opened_at_utc=t0 + timedelta(minutes=i),
+        )
+        store_big.close_arena_trade_with_status(
+            tr_i["trade_id"],
+            exit_price_usd=Decimal("101"),
+            fee_usd=Decimal("1.00"),
+            exit_reason="TARGET_HIT",
+            closed_at_utc=t0 + timedelta(minutes=i + 1),
+        )
+    det_big = build_arena_cohort_detail_payload(store_big, "c4-all-signals-50", mark_prices={}, now=t0 + timedelta(hours=10))
+    assert det_big is not None
+    assert len(det_big["trades"]) == 250
+    b60 = next(r for r in det_big["score_band_attribution"] if r["score_band"] == "60-69")
+    assert b60["closed_trades"] == 260
+    assert b60["wins"] == 260
+
+
 

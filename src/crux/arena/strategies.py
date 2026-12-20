@@ -32,6 +32,8 @@ SCORE_BAND_ORDER: tuple[str, ...] = ("80+", "75-79", "70-74", "60-69", "50-59", 
 
 def classify_score_band(score: Decimal) -> str:
     """Bucket a numeric setup score into a canonical attribution band using pure Decimal comparisons."""
+    if not score.is_finite():
+        return "<50"
     if score >= Decimal("80"):
         return "80+"
     if score >= Decimal("75"):
@@ -129,6 +131,8 @@ def _select_control_candidates(
         if open_count >= hard_cap:
             break
         raw_score = to_decimal(setup.get("score"))
+        if not raw_score.is_finite():
+            continue
         resolve_dt = _parse_iso_utc(setup.get("resolve_at_utc"))
         if resolve_dt is not None and resolve_dt <= ref_now:
             continue
@@ -149,6 +153,9 @@ def _select_control_candidates(
             eff_score, extra_meta = res
             decision_meta.update(extra_meta)
 
+        if not eff_score.is_finite():
+            continue
+        decision_meta["effective_score"] = str(eff_score)
         decision_meta["raw_score_band"] = classify_score_band(raw_score)
         decision_meta["score_band"] = classify_score_band(eff_score)
 

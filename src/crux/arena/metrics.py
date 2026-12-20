@@ -405,6 +405,32 @@ def build_arena_overview_payload(
     }
 
 
+def _resolve_trade_score_band(meta: dict[str, Any]) -> str | None:
+    """Resolve effective score band identically across new trades (`score_band`) and legacy trades (`raw_score` + overlays)."""
+    raw_band = meta.get("score_band")
+    if isinstance(raw_band, str) and raw_band in SCORE_BAND_ORDER:
+        return raw_band
+    if meta.get("effective_score") is not None:
+        eff_val = to_decimal(meta.get("effective_score"), default=Decimal("-1"))
+        if eff_val.is_finite() and eff_val >= _ZERO:
+            return classify_score_band(eff_val)
+    if meta.get("raw_score") is None:
+        return None
+    raw_val = to_decimal(meta.get("raw_score"), default=Decimal("-1"))
+    if not raw_val.is_finite() or raw_val < _ZERO:
+        return None
+    eff_val = raw_val
+    if meta.get("ou_boost_pts") is not None:
+        boost = to_decimal(meta.get("ou_boost_pts"), default=_ZERO)
+        if boost.is_finite() and boost != _ZERO:
+            eff_val = min(_HUNDRED, eff_val + boost)
+    if bool(meta.get("lvr_trap_applied")):
+        pen = to_decimal(meta.get("lvr_penalty_pts"), default=Decimal("10.0"))
+        if pen.is_finite() and pen > _ZERO:
+            eff_val = max(_ZERO, eff_val - pen)
+    return classify_score_band(eff_val)
+
+
 def build_arena_cohort_detail_payload(
     store: CruxStore,
     cohort_id: str,
@@ -430,14 +456,7 @@ def build_arena_cohort_detail_payload(
         item = dict(tr)
         raw_meta = item.get("decision_meta")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-        band_key: str | None = None
-        raw_band = meta.get("score_band")
-        if isinstance(raw_band, str) and raw_band in SCORE_BAND_ORDER:
-            band_key = raw_band
-        elif meta.get("raw_score") is not None:
-            parsed_score = to_decimal(meta.get("raw_score"), default=Decimal("-1"))
-            if parsed_score.is_finite() and parsed_score >= _ZERO:
-                band_key = classify_score_band(parsed_score)
+        band_key = _resolve_trade_score_band(meta)
 
         if item["status"] == "OPEN":
             sym = str(item["asset_symbol"]).upper()
@@ -446,26 +465,28 @@ def build_arena_cohort_detail_payload(
                 "funding_usd"
             ]
             item["accrued_funding_usd"] = str(accrued)
+            entry_px = to_decimal(item.get("entry_price_usd"), default=_ZERO)
+            rem_raw = item.get("remaining_size_usd") if item.get("remaining_size_usd") is not None else item.get("size_usd")
+            rem_sz = to_decimal(rem_raw, default=_ZERO)
             open_unreal = accrued
-            if live_px is not None and live_px > _ZERO:
-                entry_px = to_decimal(item["entry_price_usd"], default=_ZERO)
-                rem_sz = to_decimal(item.get("remaining_size_usd") or item.get("size_usd"), default=_ZERO)
-                if entry_px > _ZERO and rem_sz > _ZERO:
-                    u_pct, u_usd_raw = compute_trade_pnl_decimal(
-                        direction=str(item["direction"]),
-                        entry_price_usd=entry_px,
-                        exit_or_mark_price_usd=live_px,
-                        size_usd=rem_sz,
-                    )
-                    if u_usd_raw is not None:
-                        open_unreal = u_usd_raw + accrued
-                        u_usd = open_unreal.quantize(_Q2, rounding=ROUND_HALF_EVEN)
-                        u_pct = ((u_usd / rem_sz) * _HUNDRED).quantize(_Q2, rounding=ROUND_HALF_EVEN)
-                    else:
-                        u_usd = None
-                    item["live_price_usd"] = str(live_px)
-                    item["unrealized_pnl_pct"] = str(u_pct)
-                    item["unrealized_pnl_usd"] = str(u_usd) if u_usd is not None else None
+            mark_valued = rem_sz <= _ZERO
+            if live_px is not None and live_px > _ZERO and entry_px > _ZERO and rem_sz > _ZERO:
+                u_pct, u_usd_raw = compute_trade_pnl_decimal(
+                    direction=str(item["direction"]),
+                    entry_price_usd=entry_px,
+                    exit_or_mark_price_usd=live_px,
+                    size_usd=rem_sz,
+                )
+                if u_usd_raw is not None:
+                    open_unreal = u_usd_raw + accrued
+                    u_usd = open_unreal.quantize(_Q2, rounding=ROUND_HALF_EVEN)
+                    u_pct = ((u_usd / rem_sz) * _HUNDRED).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+                    mark_valued = True
+                else:
+                    u_usd = None
+                item["live_price_usd"] = str(live_px)
+                item["unrealized_pnl_pct"] = str(u_pct)
+                item["unrealized_pnl_usd"] = str(u_usd) if u_usd is not None else None
             if band_key is not None:
                 b_entry = score_buckets.setdefault(
                     band_key,
@@ -473,14 +494,20 @@ def build_arena_cohort_detail_payload(
                         "open_trades": 0,
                         "closed_trades": 0,
                         "wins": 0,
+                        "missing_mark_trades": 0,
                         "realized_pnl_usd": _ZERO,
                         "unrealized_pnl_usd": _ZERO,
+                        "accrued_funding_usd": _ZERO,
                     },
                 )
                 b_entry["open_trades"] += 1
                 if item.get("tp1_realized_usd") is not None:
                     b_entry["realized_pnl_usd"] += to_decimal(item.get("tp1_realized_usd"), default=_ZERO)
-                b_entry["unrealized_pnl_usd"] += open_unreal
+                b_entry["accrued_funding_usd"] += accrued
+                if mark_valued:
+                    b_entry["unrealized_pnl_usd"] += open_unreal
+                else:
+                    b_entry["missing_mark_trades"] += 1
         else:
             reg_key = str(item.get("btc_regime_at_entry") or "CHOP_NEUTRAL").upper()
             realized_val = to_decimal(item.get("realized_pnl_usd"), default=_ZERO)
@@ -492,8 +519,10 @@ def build_arena_cohort_detail_payload(
                         "open_trades": 0,
                         "closed_trades": 0,
                         "wins": 0,
+                        "missing_mark_trades": 0,
                         "realized_pnl_usd": _ZERO,
                         "unrealized_pnl_usd": _ZERO,
+                        "accrued_funding_usd": _ZERO,
                     },
                 )
                 b_entry["closed_trades"] += 1
@@ -526,9 +555,18 @@ def build_arena_cohort_detail_payload(
             continue
         closed_n = int(bucket["closed_trades"])
         wins_n = int(bucket["wins"])
+        missing_n = int(bucket["missing_mark_trades"])
+        valuation_complete = missing_n == 0
         real_usd = bucket["realized_pnl_usd"].quantize(_Q2, rounding=ROUND_HALF_EVEN)
-        unreal_usd = bucket["unrealized_pnl_usd"].quantize(_Q2, rounding=ROUND_HALF_EVEN)
-        net_usd = (real_usd + unreal_usd).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+        accrued_fund_usd = bucket["accrued_funding_usd"].quantize(_Q2, rounding=ROUND_HALF_EVEN)
+        if valuation_complete:
+            unreal_usd = bucket["unrealized_pnl_usd"].quantize(_Q2, rounding=ROUND_HALF_EVEN)
+            net_usd = (real_usd + unreal_usd).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+            unreal_str: str | None = str(unreal_usd)
+            net_str: str | None = str(net_usd)
+        else:
+            unreal_str = None
+            net_str = None
         wr_band = (
             ((Decimal(wins_n) / Decimal(closed_n)) * _HUNDRED).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
             if closed_n > 0
@@ -542,8 +580,11 @@ def build_arena_cohort_detail_payload(
                 "wins": wins_n,
                 "win_rate_pct": str(wr_band) if wr_band is not None else None,
                 "realized_pnl_usd": str(real_usd),
-                "unrealized_pnl_usd": str(unreal_usd),
-                "net_pnl_usd": str(net_usd),
+                "unrealized_pnl_usd": unreal_str,
+                "accrued_funding_usd": str(accrued_fund_usd),
+                "net_pnl_usd": net_str,
+                "missing_mark_trades": missing_n,
+                "valuation_complete": valuation_complete,
             }
         )
 
