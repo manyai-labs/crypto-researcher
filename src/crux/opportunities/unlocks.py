@@ -344,9 +344,9 @@ async def fetch_unlock_cliff_for_asset(
     cache_hit = False
 
     if store is not None and cache_ttl_sec > 0:
-        raw_cached = store.get_state(cache_key)
-        if raw_cached:
-            try:
+        try:
+            raw_cached = store.get_state(cache_key)
+            if raw_cached:
                 cached_obj = json.loads(raw_cached)
                 fetched_raw = str(cached_obj.get("fetched_at_utc") or "")
                 fetched_dt = datetime.fromisoformat(fetched_raw.replace("Z", "+00:00"))
@@ -364,11 +364,11 @@ async def fetch_unlock_cliff_for_asset(
                         payload = cached_payload
                     else:
                         cache_hit = False
-            except Exception:
-                cache_hit = False
+        except Exception:
+            cache_hit = False
 
     if not cache_hit:
-        had_transport_error = False
+        all_confirmed_not_found = True
         for cand in candidates:
             url = f"{_EMISSIONS_BASE}/{cand}"
             try:
@@ -383,8 +383,10 @@ async def fetch_unlock_cliff_for_asset(
                     payload = resp.data
                     matched_slug = cand
                     break
+                if resp.status_code not in {404, 410}:
+                    all_confirmed_not_found = False
             except Exception:
-                had_transport_error = True
+                all_confirmed_not_found = False
                 continue
 
         if store is not None and cache_ttl_sec > 0:
@@ -404,7 +406,7 @@ async def fetch_unlock_cliff_for_asset(
                     )
                 except Exception:
                     pass
-            elif not had_transport_error:
+            elif all_confirmed_not_found:
                 try:
                     store.set_state(
                         cache_key,

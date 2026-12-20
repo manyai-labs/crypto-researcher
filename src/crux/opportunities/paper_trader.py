@@ -25,7 +25,10 @@ from ..schemas.receipts import EvidenceReceipt, EvidenceStatus
 from ..storage.bitemporal import compute_trade_pnl_decimal
 from ..storage.factory import CruxStore
 from .charts import fetch_live_hl_mark_prices, parse_invalidation_price_decimal
-from .funding import compute_trade_accrued_funding_usd
+from .funding import (
+    compute_trade_accrued_funding_detail,
+    ensure_settled_hl_funding_history,
+)
 from .universe import make_canonical_asset_for_signal, to_decimal
 
 DEFAULT_PAPER_SIZE_USD = Decimal("1000")
@@ -1013,14 +1016,33 @@ async def evaluate_open_journal_triggers(
                 fee_usd = ((rem_size_d * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_EVEN
                 )
-            accrued_funding = compute_trade_accrued_funding_usd(
+            # Best-effort sync of official settled HL fundingHistory in live mode (skip when mark_prices injected offline)
+            open_dt_parsed = _parse_iso_utc(trade.get("opened_at_utc"))
+            if mark_prices is None and open_dt_parsed is not None:
+                try:
+                    await ensure_settled_hl_funding_history(
+                        store,
+                        sym,
+                        opened_at_utc=open_dt_parsed,
+                        until_utc=ref_now,
+                    )
+                except Exception:
+                    pass
+            funding_detail = compute_trade_accrued_funding_detail(
                 store=store,
                 trade=trade,
                 until_utc=ref_now,
+                settled_only=True,
+            )
+            accrued_funding = funding_detail["funding_usd"]
+            # Preserve distinction between missing settlement history vs verified 0.00 funding
+            has_funding_coverage = (
+                funding_detail["expected_hours"] == 0
+                or funding_detail["covered_hours"] > 0
             )
             funding_param: Decimal | None = (
                 accrued_funding
-                if (accrued_funding != Decimal("0.00") or apply_costs)
+                if (accrued_funding != Decimal("0.00") or (apply_costs and has_funding_coverage and funding_detail["is_complete"]))
                 else None
             )
             if trigger_kind == "stop":

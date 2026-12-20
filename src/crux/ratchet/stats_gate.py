@@ -205,28 +205,36 @@ def evaluate_candidate_promotion(
     )
 
 
-def compute_bh_fdr_qvalues(p_values: dict[str, float]) -> dict[str, float]:
-    """Benjamini–Hochberg step-up FDR adjusted q-values across simultaneous strategy hypotheses."""
+def compute_bh_fdr_qvalues(p_values: dict[str, Decimal | float]) -> dict[str, Decimal]:
+    """Benjamini–Hochberg step-up FDR adjusted q-values strictly in exact Decimal."""
     if not p_values:
         return {}
-    cleaned: list[tuple[str, float]] = []
+    zero = Decimal("0")
+    one = Decimal("1")
+    q6 = Decimal("0.000001")
+    cleaned: list[tuple[str, Decimal]] = []
     for k, raw_p in p_values.items():
-        p = 1.0 if (not math.isfinite(raw_p)) else max(0.0, min(1.0, float(raw_p)))
+        try:
+            d = raw_p if isinstance(raw_p, Decimal) else Decimal(str(raw_p))
+            p = one if (not d.is_finite()) else max(zero, min(one, d))
+        except Exception:
+            p = one
         cleaned.append((k, p))
     m = len(cleaned)
+    m_dec = Decimal(m)
     cleaned.sort(key=lambda kv: (kv[1], kv[0]))
 
-    raw_q = [0.0] * m
+    raw_q: list[Decimal] = [zero] * m
     for idx, (_k, p) in enumerate(cleaned):
-        rank = idx + 1
-        raw_q[idx] = min(1.0, (p * m) / rank)
+        rank = Decimal(idx + 1)
+        raw_q[idx] = min(one, (p * m_dec) / rank)
 
     # Enforce monotonic right-to-left cumulative minimum
-    adj_q = [0.0] * m
-    running_min = 1.0
+    adj_q: list[Decimal] = [zero] * m
+    running_min = one
     for idx in range(m - 1, -1, -1):
         running_min = min(running_min, raw_q[idx])
-        adj_q[idx] = round(max(0.0, min(1.0, running_min)), 6)
+        adj_q[idx] = max(zero, min(one, running_min)).quantize(q6, rounding=ROUND_HALF_EVEN)
 
     return {cleaned[idx][0]: adj_q[idx] for idx in range(m)}
 
@@ -283,9 +291,9 @@ class PairedDailyAlphaResult:
     n_days: int
     mean_daily_diff_pct: Decimal
     annualized_sharpe: Decimal
-    hac_t_stat: float
-    one_sided_p_value: float
-    dsr_probability: float
+    hac_t_stat: Decimal
+    one_sided_p_value: Decimal
+    dsr_probability: Decimal
     hac_lags_used: int
 
 
@@ -296,67 +304,73 @@ def evaluate_paired_daily_alpha(
     n_trials: int = 1,
     max_lag: int | None = None,
 ) -> PairedDailyAlphaResult:
-    """Evaluate paired daily return differences using Newey–West HAC SE, annualized Sharpe, and DSR."""
+    """Evaluate paired daily return differences using pure-Decimal Newey–West HAC SE, annualized Sharpe, and DSR."""
     n = min(len(challenger_daily_returns), len(control_daily_returns))
+    zero = Decimal("0")
+    one = Decimal("1")
     if n < 5:
         return PairedDailyAlphaResult(
             n_days=n,
             mean_daily_diff_pct=Decimal("0.0000"),
             annualized_sharpe=Decimal("0.00"),
-            hac_t_stat=0.0,
-            one_sided_p_value=1.0,
-            dsr_probability=0.0,
+            hac_t_stat=Decimal("0.0000"),
+            one_sided_p_value=Decimal("1.000000"),
+            dsr_probability=Decimal("0.0000"),
             hac_lags_used=0,
         )
 
+    n_dec = Decimal(n)
     diffs_dec = [challenger_daily_returns[i] - control_daily_returns[i] for i in range(n)]
-    mean_dec = sum(diffs_dec, Decimal("0")) / Decimal(n)
-    diffs_f = [float(x) for x in diffs_dec]
-    mean_f = sum(diffs_f) / n
+    mean_dec = sum(diffs_dec, zero) / n_dec
 
     # Annualized calendar Sharpe of challenger daily return stream (sqrt(365))
     chal_slice = challenger_daily_returns[:n]
-    chal_mean = sum(chal_slice, Decimal("0")) / Decimal(n)
-    chal_var = sum(((x - chal_mean) ** 2 for x in chal_slice), Decimal("0")) / Decimal(n - 1)
-    if chal_var > Decimal("0"):
+    chal_mean = sum(chal_slice, zero) / n_dec
+    chal_var = sum(((x - chal_mean) ** 2 for x in chal_slice), zero) / Decimal(n - 1)
+    if chal_var > zero:
         ann_sharpe = ((chal_mean / chal_var.sqrt()) * Decimal("365").sqrt()).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_EVEN
         )
     else:
         ann_sharpe = Decimal("0.00")
 
-    # Newey–West HAC variance with Bartlett kernel weights
+    # Pure-Decimal Newey–West HAC variance with Bartlett kernel weights
     lags = (
         max(0, min(n - 1, int(max_lag)))
         if max_lag is not None
         else min(n - 1, max(1, int(4.0 * ((n / 100.0) ** (2.0 / 9.0)))))
     )
-    centered = [x - mean_f for x in diffs_f]
-    gamma0 = sum(c * c for c in centered) / n
+    centered = [x - mean_dec for x in diffs_dec]
+    gamma0 = sum((c * c for c in centered), zero) / n_dec
     lrv = gamma0
+    lag_denom = Decimal(lags + 1)
+    two = Decimal("2")
     for ell in range(1, lags + 1):
-        weight = 1.0 - (ell / (lags + 1.0))
-        gamma_l = sum(centered[t] * centered[t - ell] for t in range(ell, n)) / n
-        lrv += 2.0 * weight * gamma_l
+        weight = one - (Decimal(ell) / lag_denom)
+        gamma_l = sum((centered[t] * centered[t - ell] for t in range(ell, n)), zero) / n_dec
+        lrv += two * weight * gamma_l
     # Protect against small-sample non-PSD HAC estimate by flooring at plain sample variance / 4
-    lrv = max(lrv, gamma0 * 0.25)
+    lrv = max(lrv, gamma0 * Decimal("0.25"))
 
-    if lrv <= 1e-12:
-        t_stat = 6.0 if mean_f > 0.0 else (-6.0 if mean_f < 0.0 else 0.0)
+    # Handle genuinely zero variance separately; any positive variance uses exact Decimal SE
+    if lrv <= zero:
+        t_stat_dec = Decimal("6.0000") if mean_dec > zero else (Decimal("-6.0000") if mean_dec < zero else Decimal("0.0000"))
     else:
-        se = math.sqrt(lrv / n)
-        t_stat = mean_f / se
+        se_dec = (lrv / n_dec).sqrt()
+        t_stat_dec = mean_dec / se_dec
 
     # One-sided H0: E[delta_r] <= 0 -> small p-value means challenger significantly outperforms control
-    p_val = max(0.0, min(1.0, 1.0 - _norm_cdf(t_stat)))
-    dsr = compute_deflated_sharpe_prob(diffs=diffs_f, n_trials=max(1, n_trials))
+    p_val_raw = max(0.0, min(1.0, 1.0 - _norm_cdf(float(t_stat_dec))))
+    p_val_dec = Decimal(f"{p_val_raw:.6f}").quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
+    dsr_raw = compute_deflated_sharpe_prob(diffs=diffs_dec, n_trials=max(1, n_trials))
+    dsr_dec = Decimal(f"{dsr_raw:.4f}").quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
 
     return PairedDailyAlphaResult(
         n_days=n,
         mean_daily_diff_pct=mean_dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN),
         annualized_sharpe=ann_sharpe,
-        hac_t_stat=round(t_stat, 4),
-        one_sided_p_value=round(p_val, 6),
-        dsr_probability=dsr,
+        hac_t_stat=t_stat_dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN),
+        one_sided_p_value=p_val_dec,
+        dsr_probability=dsr_dec,
         hac_lags_used=lags,
     )

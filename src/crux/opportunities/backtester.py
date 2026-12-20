@@ -258,22 +258,24 @@ def compute_split_metrics(trades: list[BacktestTradeRecord]) -> SplitMetrics:
     elif gross_wins > _ZERO:
         profit_factor = Decimal("99.99")
 
-    # Calendar-annualized Sharpe (sqrt(365)) over daily return buckets to avoid trade-count inflation
+    # Calendar-annualized Sharpe (sqrt(365)) over compounded daily return buckets (matches equity curve)
     sharpe = _ZERO
     if n >= 2:
-        daily_sums: dict[datetime, Decimal] = {}
+        daily_factors: dict[datetime, Decimal] = {}
         for tr in trades:
             dt = _parse_iso_utc(tr.outcome_available_at_utc) or _parse_iso_utc(tr.captured_at_utc)
             if dt is None:
                 continue
             day_key = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-            daily_sums[day_key] = daily_sums.get(day_key, _ZERO) + tr.net_exec_return_pct
-        if len(daily_sums) >= 2:
-            first_day = min(daily_sums)
-            last_day = max(daily_sums)
+            step_factor = max(_ZERO, _ONE + (tr.net_exec_return_pct / _HUNDRED))
+            daily_factors[day_key] = daily_factors.get(day_key, _ONE) * step_factor
+        if len(daily_factors) >= 2:
+            first_day = min(daily_factors)
+            last_day = max(daily_factors)
             span_days = max(2, (last_day - first_day).days + 1)
             day_series: list[Decimal] = [
-                daily_sums.get(first_day + timedelta(days=offset), _ZERO) for offset in range(span_days)
+                (daily_factors.get(first_day + timedelta(days=offset), _ONE) - _ONE) * _HUNDRED
+                for offset in range(span_days)
             ]
             d_n = Decimal(len(day_series))
             d_mean = sum(day_series, _ZERO) / d_n
@@ -767,7 +769,7 @@ def run_deterministic_walk_forward(
         oos_diffs = [cal_by_id.get(sid, _ZERO) - base_by_id.get(sid, _ZERO) for sid in paired_ids]
         raw_dsr = compute_deflated_sharpe_prob(diffs=oos_diffs, n_trials=max(1, grid_trials))
         cal_dsr_prob = Decimal(str(raw_dsr)).quantize(_Q4, rounding=ROUND_HALF_EVEN)
-        if raw_dsr < 0.95:
+        if cal_dsr_prob < Decimal("0.95"):
             cal_overfit_warn = (
                 f"Grid calibration searched {grid_trials} combinations (OOS DSR={cal_dsr_prob} < 0.95); "
                 "treat calibrated weights as exploratory until forward Paper Arena soak passes."

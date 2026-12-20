@@ -72,7 +72,12 @@ fi
 TS="$(date -u '+%Y%m%dT%H%M%SZ')"
 CONTAINER_TMP="/tmp/crux-backup-${TS}"
 
-# 1. Dump TimescaleDB PG16 (primary v3 store) when running
+# 1. Detect active storage backend and dump TimescaleDB PG16 when running
+DB_URL="$(read_env_var CRUX_DATABASE_URL)"
+REQUIRE_POSTGRES=0
+if [[ -n "$DB_URL" && "$DB_URL" == postgres* ]]; then
+  REQUIRE_POSTGRES=1
+fi
 HAS_POSTGRES=0
 PG_USER="$(read_env_var CRUX_POSTGRES_USER)"
 PG_USER="${PG_USER:-crux}"
@@ -85,15 +90,18 @@ if docker inspect -f '{{.State.Running}}' "$PG_CONTAINER" 2>/dev/null | grep -qx
     echo "ERROR: crux_postgres.dump is empty" >&2
     exit 1
   fi
+elif [[ "$REQUIRE_POSTGRES" == "1" ]]; then
+  echo "ERROR: CRUX_DATABASE_URL selects PostgreSQL but container ${PG_CONTAINER} is not running" >&2
+  exit 1
 fi
 
 # 2. Perform WAL-safe online SQLite backups + SHA-256 ledger snapshot inside container (-i required for stdin heredoc)
-SNAP_OUT="$(docker exec -i "$CONTAINER" python - "$CONTAINER_TMP" "$HAS_POSTGRES" <<'PY'
+SNAP_OUT="$(docker exec -i "$CONTAINER" python - "$CONTAINER_TMP" "$REQUIRE_POSTGRES" <<'PY'
 import shutil, sqlite3, sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
-has_postgres = sys.argv[2] == "1"
+require_postgres = sys.argv[2] == "1"
 out_dir.mkdir(parents=True, exist_ok=True)
 
 for db_name in ("crux.db", "shadow_ratchet.db"):
@@ -112,8 +120,8 @@ if ledger_path.exists():
     shutil.copy2(ledger_path, out_dir / "ledger.jsonl")
 
 files = sorted(p.name for p in out_dir.iterdir())
-if not has_postgres and "crux.db" not in files:
-    raise SystemExit(f"Expected crux.db in backup snapshot, found: {files}")
+if not require_postgres and "crux.db" not in files:
+    raise SystemExit(f"Expected crux.db in backup snapshot for SQLite backend, found: {files}")
 print("SNAP_OK", files)
 PY
 )"
@@ -136,11 +144,12 @@ tar -C "$TMP_DIR" -czf - . | \
   openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:${KEY_FILE}" -out "$ARCHIVE_OUT"
 chmod 600 "$ARCHIVE_OUT"
 
-# 4. Verify encrypted backup decrypts cleanly and lists valid tar contents
+# 4. Verify encrypted backup decrypts cleanly and lists required backend snapshot files
 FILE_LIST="$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:${KEY_FILE}" -in "$ARCHIVE_OUT" | tar -tzf -)"
 if [[ "$HAS_POSTGRES" == "1" ]]; then
   echo "$FILE_LIST" | grep -q "crux_postgres.dump"
-else
+fi
+if [[ "$REQUIRE_POSTGRES" == "0" ]]; then
   echo "$FILE_LIST" | grep -q "crux.db"
 fi
 sha256sum "$ARCHIVE_OUT" > "${ARCHIVE_OUT}.sha256"

@@ -455,9 +455,8 @@ async def build_journal_payload(
                     item["funding_usd"] = str(accrued_fund)
                     if u_usd is not None:
                         u_usd = (u_usd + accrued_fund).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-                        orig_sz = to_decimal(item.get("size_usd"), default=sz)
-                        if orig_sz > Decimal("0"):
-                            u_pct = ((u_usd / orig_sz) * Decimal("100")).quantize(
+                        if sz > Decimal("0"):
+                            u_pct = ((u_usd / sz) * Decimal("100")).quantize(
                                 Decimal("0.01"), rounding=ROUND_HALF_EVEN
                             )
                 item["live_price_usd"] = str(live_px)
