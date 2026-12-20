@@ -312,6 +312,78 @@ POSTGRES_DDL_STATEMENTS: tuple[LiteralString, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_hl_funding_coin_ts ON hl_funding_history(coin, ts_utc DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS strategy_cohorts (
+        cohort_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        paper_ref TEXT,
+        paradigm TEXT NOT NULL,
+        strategy_key TEXT NOT NULL,
+        parent_cohort_id TEXT,
+        config_json TEXT NOT NULL,
+        config_sha256 TEXT NOT NULL,
+        starting_equity_usd TEXT NOT NULL DEFAULT '10000.00',
+        status TEXT NOT NULL DEFAULT 'SHADOW_ACTIVE',
+        trial_number INTEGER NOT NULL DEFAULT 0,
+        registered_at_utc TEXT NOT NULL,
+        paused_at_utc TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS arena_trades (
+        trade_id TEXT PRIMARY KEY,
+        cohort_id TEXT NOT NULL REFERENCES strategy_cohorts(cohort_id) ON DELETE RESTRICT,
+        setup_id TEXT,
+        asset_symbol TEXT NOT NULL,
+        protocol_slug TEXT,
+        display_name TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        entry_price_usd TEXT NOT NULL,
+        invalidation_price_usd TEXT,
+        initial_stop_price_usd TEXT,
+        tp1_price_usd TEXT,
+        target_price_usd TEXT,
+        peak_favorable_price_usd TEXT,
+        stop_ratchet_stage TEXT NOT NULL DEFAULT 'INITIAL',
+        size_usd TEXT NOT NULL,
+        remaining_size_usd TEXT NOT NULL,
+        primary_engine TEXT,
+        btc_regime_at_entry TEXT,
+        decision_meta_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'OPEN',
+        opened_at_utc TEXT NOT NULL,
+        closed_at_utc TEXT,
+        exit_price_usd TEXT,
+        tp1_hit_at_utc TEXT,
+        tp1_realized_usd TEXT,
+        fee_usd TEXT,
+        funding_usd TEXT,
+        realized_pnl_pct TEXT,
+        realized_pnl_usd TEXT,
+        exit_reason TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_arena_trades_cohort_status ON arena_trades(cohort_id, status, opened_at_utc DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_arena_trades_open_unique ON arena_trades(cohort_id, UPPER(asset_symbol), direction) WHERE status = 'OPEN'",
+    """
+    CREATE TABLE IF NOT EXISTS arena_daily_nav (
+        cohort_id TEXT NOT NULL REFERENCES strategy_cohorts(cohort_id) ON DELETE RESTRICT,
+        day_utc TEXT NOT NULL,
+        equity_usd TEXT NOT NULL,
+        daily_return_pct TEXT NOT NULL,
+        realized_pnl_usd TEXT NOT NULL,
+        unrealized_pnl_usd TEXT NOT NULL,
+        cumulative_fees_usd TEXT NOT NULL DEFAULT '0.00',
+        cumulative_funding_usd TEXT NOT NULL DEFAULT '0.00',
+        ce_risk_haircut_usd TEXT,
+        btc_daily_return_pct TEXT,
+        btc_regime TEXT NOT NULL DEFAULT 'CHOP_NEUTRAL',
+        open_positions INTEGER NOT NULL DEFAULT 0,
+        updated_at_utc TEXT NOT NULL,
+        PRIMARY KEY (cohort_id, day_utc)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_arena_nav_day ON arena_daily_nav(day_utc ASC)",
 )
 
 
@@ -2340,19 +2412,20 @@ class PostgresStore:
             try:
                 # Exclusive advisory lock coordinates with record_claim & upsert_opportunity_setup shared locks (#29)
                 conn.execute("SELECT pg_advisory_xact_lock(%s)", (_PG_PRUNE_ADVISORY_LOCK_KEY,))
-                # Preserve funding history needed by any currently OPEN trade
-                open_row = conn.execute(
-                    "SELECT MIN(opened_at_utc) AS oldest_open FROM trade_journal WHERE status = 'OPEN'"
-                ).fetchone()
-                if open_row is not None and open_row.get("oldest_open"):
-                    try:
-                        oldest_dt = datetime.fromisoformat(str(open_row["oldest_open"]).replace("Z", "+00:00"))
-                        oldest_dt = oldest_dt.astimezone(timezone.utc) if oldest_dt.tzinfo is not None else oldest_dt.replace(tzinfo=timezone.utc)
-                        protected_floor = oldest_dt - timedelta(hours=1)
-                        if protected_floor < funding_cutoff_dt:
-                            funding_cutoff_dt = protected_floor
-                    except ValueError:
-                        pass
+                # Preserve funding history needed by any currently OPEN journal or Arena trade
+                for open_tbl in ("trade_journal", "arena_trades"):
+                    open_row = conn.execute(
+                        cast(LiteralString, f"SELECT MIN(opened_at_utc) AS oldest_open FROM {open_tbl} WHERE status = 'OPEN'")
+                    ).fetchone()
+                    if open_row is not None and open_row.get("oldest_open"):
+                        try:
+                            oldest_dt = datetime.fromisoformat(str(open_row["oldest_open"]).replace("Z", "+00:00"))
+                            oldest_dt = oldest_dt.astimezone(timezone.utc) if oldest_dt.tzinfo is not None else oldest_dt.replace(tzinfo=timezone.utc)
+                            protected_floor = oldest_dt - timedelta(hours=1)
+                            if protected_floor < funding_cutoff_dt:
+                                funding_cutoff_dt = protected_floor
+                        except ValueError:
+                            pass
                 referenced_rids: set[str] = set()
                 for r in conn.execute("SELECT receipt_ids_json FROM opportunity_setups WHERE status = 'OPEN'").fetchall():
                     try:
@@ -2598,6 +2671,691 @@ class PostgresStore:
             cur = conn.execute("DELETE FROM wallet_links WHERE wallet_id = %s", (wallet_id,))
             conn.commit()
         return cur.rowcount > 0
+
+    # --- Paper Strategy Arena (CRUX-43: Isolated Multi-Cohort Shadow Paper Ledger) ---
+    def register_strategy_cohort(
+        self,
+        *,
+        cohort_id: str,
+        display_name: str,
+        paradigm: str,
+        strategy_key: str,
+        config: dict[str, Any],
+        paper_ref: str | None = None,
+        parent_cohort_id: str | None = None,
+        starting_equity_usd: Decimal = Decimal("10000.00"),
+        registered_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        cid = cohort_id.strip().lower()
+        if not cid or len(cid) > 64:
+            raise ValueError("cohort_id must be 1-64 chars")
+        norm_paradigm = paradigm.strip().upper()
+        if norm_paradigm == "HFT_MAKER" or norm_paradigm not in {"TAKER_SWING", "BENCHMARK"}:
+            raise ValueError(
+                f"Unsupported or excluded Arena paradigm: {paradigm!r} (only TAKER_SWING and BENCHMARK are allowed)"
+            )
+        if starting_equity_usd <= Decimal("0"):
+            raise ValueError("starting_equity_usd must be > 0")
+        cfg_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
+        cfg_sha = hashlib.sha256(cfg_json.encode("utf-8")).hexdigest()
+        reg_ts = (registered_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        eq_str = str(starting_equity_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+
+        with self._pool.connection() as conn:
+            try:
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (_PG_DDL_ADVISORY_LOCK_KEY + 7,))
+                existing = conn.execute("SELECT * FROM strategy_cohorts WHERE cohort_id = %s", (cid,)).fetchone()
+                if existing is not None:
+                    if str(existing["config_sha256"]) != cfg_sha:
+                        conn.rollback()
+                        raise ValueError(
+                            f"Cohort '{cid}' already registered with immutable config_sha256={existing['config_sha256']}; "
+                            "register a new versioned cohort_id instead of mutating live config."
+                        )
+                    conn.commit()
+                    return self._row_to_cohort_dict(existing)
+
+                if norm_paradigm == "BENCHMARK":
+                    trial_num = 0
+                else:
+                    max_row = conn.execute(
+                        "SELECT COALESCE(MAX(trial_number), 0) AS mx FROM strategy_cohorts WHERE paradigm != 'BENCHMARK'"
+                    ).fetchone()
+                    trial_num = int(max_row["mx"] or 0) + 1 if max_row is not None else 1
+
+                conn.execute(
+                    """
+                    INSERT INTO strategy_cohorts (
+                        cohort_id, display_name, paper_ref, paradigm, strategy_key,
+                        parent_cohort_id, config_json, config_sha256, starting_equity_usd,
+                        status, trial_number, registered_at_utc
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'SHADOW_ACTIVE', %s, %s)
+                    """,
+                    (
+                        cid,
+                        display_name.strip()[:120],
+                        paper_ref.strip()[:80] if paper_ref else None,
+                        norm_paradigm,
+                        strategy_key.strip().lower()[:64],
+                        parent_cohort_id.strip().lower() if parent_cohort_id else None,
+                        cfg_json,
+                        cfg_sha,
+                        eq_str,
+                        trial_num,
+                        reg_ts,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM strategy_cohorts WHERE cohort_id = %s", (cid,)).fetchone()
+                conn.commit()
+                assert row is not None
+                return self._row_to_cohort_dict(row)
+            except Exception:
+                conn.rollback()
+                raise
+
+    def get_strategy_cohort(self, cohort_id: str) -> dict[str, Any] | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM strategy_cohorts WHERE cohort_id = %s",
+                (cohort_id.strip().lower(),),
+            ).fetchone()
+        return self._row_to_cohort_dict(row) if row is not None else None
+
+    def list_strategy_cohorts(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM strategy_cohorts WHERE status = %s ORDER BY paradigm DESC, trial_number ASC, cohort_id ASC",
+                    (status.strip().upper(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM strategy_cohorts ORDER BY paradigm DESC, trial_number ASC, cohort_id ASC"
+                ).fetchall()
+        return [self._row_to_cohort_dict(r) for r in rows]
+
+    def update_strategy_cohort_status(
+        self,
+        cohort_id: str,
+        status: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        norm_status = status.strip().upper()
+        if norm_status not in {"SHADOW_ACTIVE", "PAUSED", "RETIRED", "PROMOTED"}:
+            raise ValueError(f"Unsupported cohort status: {status!r}")
+        cid = cohort_id.strip().lower()
+        ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        with self._pool.connection() as conn:
+            try:
+                row = conn.execute(
+                    "SELECT * FROM strategy_cohorts WHERE cohort_id = %s FOR UPDATE",
+                    (cid,),
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise KeyError(f"Cohort '{cid}' not found")
+                if str(row["status"]).upper() == "RETIRED" and norm_status != "RETIRED":
+                    conn.rollback()
+                    raise ValueError(f"Retired cohort '{cid}' cannot be reactivated; register a new trial instead.")
+                paused_ts = ts if norm_status in {"PAUSED", "RETIRED"} else None
+                conn.execute(
+                    "UPDATE strategy_cohorts SET status = %s, paused_at_utc = %s WHERE cohort_id = %s",
+                    (norm_status, paused_ts, cid),
+                )
+                updated = conn.execute("SELECT * FROM strategy_cohorts WHERE cohort_id = %s", (cid,)).fetchone()
+                conn.commit()
+                assert updated is not None
+                return self._row_to_cohort_dict(updated)
+            except Exception:
+                conn.rollback()
+                raise
+
+    def get_arena_cumulative_trials(self) -> int:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(trial_number), 0) AS mx FROM strategy_cohorts WHERE paradigm != 'BENCHMARK'"
+            ).fetchone()
+        return int(row["mx"] or 0) if row is not None else 0
+
+    def open_arena_trade(
+        self,
+        *,
+        cohort_id: str,
+        asset_symbol: str,
+        direction: str,
+        entry_price_usd: Decimal,
+        size_usd: Decimal,
+        display_name: str | None = None,
+        setup_id: str | None = None,
+        protocol_slug: str | None = None,
+        invalidation_price_usd: Decimal | None = None,
+        tp1_price_usd: Decimal | None = None,
+        target_price_usd: Decimal | None = None,
+        primary_engine: str | None = None,
+        btc_regime_at_entry: str | None = None,
+        decision_meta: dict[str, Any] | None = None,
+        opened_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        if entry_price_usd <= Decimal("0") or size_usd <= Decimal("0"):
+            raise ValueError("entry_price_usd and size_usd must be > 0")
+        now = (opened_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cid = cohort_id.strip().lower()
+        sym = asset_symbol.strip().upper()
+        norm_dir = "SHORT" if "SHORT" in direction.strip().upper() else "LONG"
+        tid = f"ARN-{now.strftime('%Y%m%d')}-{secrets.token_hex(4)}"
+        size_str = str(size_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+        meta_json = json.dumps(decision_meta or {}, sort_keys=True, separators=(",", ":"))
+        with self._pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO arena_trades (
+                    trade_id, cohort_id, setup_id, asset_symbol, protocol_slug, display_name,
+                    direction, entry_price_usd, invalidation_price_usd, initial_stop_price_usd,
+                    tp1_price_usd, target_price_usd, peak_favorable_price_usd, stop_ratchet_stage,
+                    size_usd, remaining_size_usd, primary_engine, btc_regime_at_entry,
+                    decision_meta_json, status, opened_at_utc
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'INITIAL', %s, %s, %s, %s, %s, 'OPEN', %s)
+                """,
+                (
+                    tid,
+                    cid,
+                    setup_id,
+                    sym,
+                    protocol_slug,
+                    (display_name or sym).strip(),
+                    norm_dir,
+                    str(entry_price_usd),
+                    str(invalidation_price_usd) if invalidation_price_usd is not None else None,
+                    str(invalidation_price_usd) if invalidation_price_usd is not None else None,
+                    str(tp1_price_usd) if tp1_price_usd is not None else None,
+                    str(target_price_usd) if target_price_usd is not None else None,
+                    str(entry_price_usd),
+                    size_str,
+                    size_str,
+                    primary_engine,
+                    btc_regime_at_entry,
+                    meta_json,
+                    now.isoformat(),
+                ),
+            )
+            row = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s", (tid,)).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._row_to_arena_trade_dict(row)
+
+    def get_arena_trade(self, trade_id: str) -> dict[str, Any] | None:
+        with self._pool.connection() as conn:
+            row = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s", (trade_id,)).fetchone()
+        return self._row_to_arena_trade_dict(row) if row is not None else None
+
+    def list_arena_trades(
+        self,
+        *,
+        cohort_id: str | None = None,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if cohort_id:
+            clauses.append("cohort_id = %s")
+            params.append(cohort_id.strip().lower())
+        if status:
+            clauses.append("status = %s")
+            params.append(status.strip().upper())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._pool.connection() as conn:
+            if int(limit) > 0:
+                rows = conn.execute(
+                    cast(LiteralString, f"SELECT * FROM arena_trades {where_sql} ORDER BY opened_at_utc DESC LIMIT %s"),
+                    (*params, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    cast(LiteralString, f"SELECT * FROM arena_trades {where_sql} ORDER BY opened_at_utc DESC"),
+                    tuple(params),
+                ).fetchall()
+        return [self._row_to_arena_trade_dict(r) for r in rows]
+
+    def has_open_arena_trade(self, cohort_id: str, asset_symbol: str, *, direction: str | None = None) -> bool:
+        cid = cohort_id.strip().lower()
+        sym = asset_symbol.strip().upper()
+        with self._pool.connection() as conn:
+            if direction:
+                norm_dir = "SHORT" if "SHORT" in direction.strip().upper() else "LONG"
+                row = conn.execute(
+                    "SELECT 1 FROM arena_trades WHERE cohort_id = %s AND status = 'OPEN' AND UPPER(asset_symbol) = %s AND direction = %s LIMIT 1",
+                    (cid, sym, norm_dir),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM arena_trades WHERE cohort_id = %s AND status = 'OPEN' AND UPPER(asset_symbol) = %s LIMIT 1",
+                    (cid, sym),
+                ).fetchone()
+        return row is not None
+
+    def has_arena_trade_for_setup(self, cohort_id: str, setup_id: str) -> bool:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM arena_trades WHERE cohort_id = %s AND setup_id = %s LIMIT 1",
+                (cohort_id.strip().lower(), setup_id),
+            ).fetchone()
+        return row is not None
+
+    def has_recent_arena_stop_loss(
+        self,
+        cohort_id: str,
+        asset_symbol: str,
+        *,
+        direction: str,
+        within_hours: int = 48,
+        now: datetime | None = None,
+    ) -> bool:
+        if within_hours <= 0:
+            return False
+        cid = cohort_id.strip().lower()
+        sym = asset_symbol.strip().upper()
+        norm_dir = "SHORT" if "SHORT" in direction.strip().upper() else "LONG"
+        ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = ref_now - timedelta(hours=within_hours)
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT closed_at_utc, exit_reason, realized_pnl_usd, realized_pnl_pct
+                FROM arena_trades
+                WHERE cohort_id = %s AND status = 'CLOSED'
+                  AND UPPER(asset_symbol) = %s AND direction = %s
+                  AND closed_at_utc IS NOT NULL
+                ORDER BY closed_at_utc DESC
+                """,
+                (cid, sym, norm_dir),
+            ).fetchall()
+        for r in rows:
+            try:
+                closed_dt = datetime.fromisoformat(str(r["closed_at_utc"]).replace("Z", "+00:00"))
+                closed_dt = closed_dt.astimezone(timezone.utc) if closed_dt.tzinfo is not None else closed_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if closed_dt < cutoff or closed_dt > ref_now:
+                continue
+            reason = str(r.get("exit_reason") or "").upper()
+            if reason not in {"STOP_HIT", "BREAKEVEN_STOP", "TP1_THEN_BREAKEVEN", "TRAILING_STOP_PROFIT"}:
+                continue
+            pnl_usd = Decimal(str(r["realized_pnl_usd"])) if r.get("realized_pnl_usd") is not None else None
+            pnl_pct = Decimal(str(r["realized_pnl_pct"])) if r.get("realized_pnl_pct") is not None else Decimal("0")
+            if (pnl_usd < Decimal("0")) if pnl_usd is not None else (pnl_pct < Decimal("0")):
+                return True
+        return False
+
+    def record_arena_tp1_partial(
+        self,
+        trade_id: str,
+        *,
+        tp1_fill_price_usd: Decimal,
+        partial_fraction: Decimal = Decimal("0.5"),
+        fee_usd: Decimal = Decimal("0.00"),
+        hit_at_utc: datetime | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        ts = (hit_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        with self._pool.connection() as conn:
+            try:
+                row = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s FOR UPDATE", (trade_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise KeyError(f"Arena trade '{trade_id}' not found")
+                trade = self._row_to_arena_trade_dict(row)
+                if trade["status"] != "OPEN" or trade.get("tp1_hit_at_utc"):
+                    conn.rollback()
+                    return trade, False
+                entry_px = Decimal(str(trade["entry_price_usd"]))
+                norm_dir = "SHORT" if "SHORT" in str(trade["direction"]).upper() else "LONG"
+                total_size = Decimal(str(trade["remaining_size_usd"] or trade["size_usd"]))
+                booked_size = (total_size * partial_fraction).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                rem_size = max(Decimal("0.00"), (total_size - booked_size).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+                _, gross_partial = compute_trade_pnl_decimal(
+                    direction=norm_dir,
+                    entry_price_usd=entry_px,
+                    exit_or_mark_price_usd=tp1_fill_price_usd,
+                    size_usd=booked_size if booked_size > Decimal("0") else None,
+                )
+                net_partial = ((gross_partial or Decimal("0.00")) - fee_usd).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                be_mult = Decimal("0.9975") if norm_dir == "SHORT" else Decimal("1.0025")
+                q_prec = Decimal("0.01") if entry_px >= Decimal("100") else (Decimal("0.0001") if entry_px >= Decimal("1") else Decimal("0.000001"))
+                be_stop = (entry_px * be_mult).quantize(q_prec, rounding=ROUND_HALF_EVEN)
+                be_stop_str = format(be_stop, "f")
+                if "." in be_stop_str:
+                    be_stop_str = be_stop_str.rstrip("0").rstrip(".")
+                be_stop_str = be_stop_str or "0"
+                peak_px = tp1_fill_price_usd
+                if trade.get("peak_favorable_price_usd"):
+                    cur_pk = Decimal(str(trade["peak_favorable_price_usd"]))
+                    if (norm_dir == "LONG" and cur_pk > peak_px) or (norm_dir == "SHORT" and Decimal("0") < cur_pk < peak_px):
+                        peak_px = cur_pk
+                cur = conn.execute(
+                    """
+                    UPDATE arena_trades
+                    SET tp1_hit_at_utc = %s, tp1_realized_usd = %s, remaining_size_usd = %s,
+                        invalidation_price_usd = %s, peak_favorable_price_usd = %s,
+                        stop_ratchet_stage = 'TRAILING', fee_usd = %s
+                    WHERE trade_id = %s AND status = 'OPEN' AND tp1_hit_at_utc IS NULL
+                    """,
+                    (
+                        ts,
+                        str(net_partial),
+                        str(rem_size),
+                        be_stop_str,
+                        str(peak_px),
+                        str(fee_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
+                        trade_id,
+                    ),
+                )
+                updated = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s", (trade_id,)).fetchone()
+                conn.commit()
+                assert updated is not None
+                return self._row_to_arena_trade_dict(updated), (cur.rowcount == 1)
+            except Exception:
+                conn.rollback()
+                raise
+
+    def update_arena_trailing_state(
+        self,
+        trade_id: str,
+        *,
+        peak_favorable_price_usd: Decimal | None = None,
+        new_stop_price_usd: Decimal | None = None,
+        stop_ratchet_stage: str | None = None,
+    ) -> tuple[dict[str, Any], bool, bool]:
+        stage_rank = {"INITIAL": 0, "BREAKEVEN": 1, "TRAILING": 2}
+        with self._pool.connection() as conn:
+            try:
+                row = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s FOR UPDATE", (trade_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise KeyError(f"Arena trade '{trade_id}' not found")
+                trade = self._row_to_arena_trade_dict(row)
+                if trade["status"] != "OPEN":
+                    conn.rollback()
+                    return trade, False, False
+                norm_dir = "SHORT" if "SHORT" in str(trade["direction"]).upper() else "LONG"
+                cur_peak = Decimal(str(trade.get("peak_favorable_price_usd") or trade["entry_price_usd"]))
+                next_peak = cur_peak
+                changed = False
+                if peak_favorable_price_usd is not None and peak_favorable_price_usd > Decimal("0"):
+                    if (norm_dir == "LONG" and peak_favorable_price_usd > cur_peak) or (
+                        norm_dir == "SHORT" and peak_favorable_price_usd < cur_peak
+                    ):
+                        next_peak = peak_favorable_price_usd
+                        changed = True
+                cur_stop = Decimal(str(trade["invalidation_price_usd"])) if trade.get("invalidation_price_usd") else None
+                next_stop = cur_stop
+                if new_stop_price_usd is not None and new_stop_price_usd > Decimal("0"):
+                    if cur_stop is None or (
+                        (norm_dir == "LONG" and new_stop_price_usd > cur_stop)
+                        or (norm_dir == "SHORT" and new_stop_price_usd < cur_stop)
+                    ):
+                        next_stop = new_stop_price_usd
+                        changed = True
+                cur_stage = str(trade.get("stop_ratchet_stage") or "INITIAL").upper()
+                next_stage = cur_stage
+                stage_upgraded = False
+                if stop_ratchet_stage:
+                    cand_stage = stop_ratchet_stage.strip().upper()
+                    if stage_rank.get(cand_stage, 0) > stage_rank.get(cur_stage, 0):
+                        next_stage = cand_stage
+                        stage_upgraded = True
+                        changed = True
+                if not changed:
+                    conn.rollback()
+                    return trade, False, False
+                conn.execute(
+                    """
+                    UPDATE arena_trades
+                    SET peak_favorable_price_usd = %s, invalidation_price_usd = %s, stop_ratchet_stage = %s
+                    WHERE trade_id = %s AND status = 'OPEN'
+                    """,
+                    (
+                        str(next_peak),
+                        str(next_stop) if next_stop is not None else None,
+                        next_stage,
+                        trade_id,
+                    ),
+                )
+                updated = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s", (trade_id,)).fetchone()
+                conn.commit()
+                assert updated is not None
+                return self._row_to_arena_trade_dict(updated), True, stage_upgraded
+            except Exception:
+                conn.rollback()
+                raise
+
+    def close_arena_trade_with_status(
+        self,
+        trade_id: str,
+        *,
+        exit_price_usd: Decimal,
+        closed_at_utc: datetime | None = None,
+        fee_usd: Decimal | None = None,
+        funding_usd: Decimal | None = None,
+        exit_reason: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        if exit_price_usd <= Decimal("0"):
+            raise ValueError("exit_price_usd must be > 0")
+        now = (closed_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self._pool.connection() as conn:
+            try:
+                row = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s FOR UPDATE", (trade_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise KeyError(f"Arena trade '{trade_id}' not found")
+                trade = self._row_to_arena_trade_dict(row)
+                if trade["status"] == "CLOSED":
+                    conn.rollback()
+                    return trade, False
+                entry_px = Decimal(str(trade["entry_price_usd"]))
+                orig_size = Decimal(str(trade["size_usd"]))
+                rem_size = Decimal(str(trade["remaining_size_usd"] or trade["size_usd"]))
+                pnl_pct, rem_pnl_usd = compute_trade_pnl_decimal(
+                    direction=str(trade["direction"]),
+                    entry_price_usd=entry_px,
+                    exit_or_mark_price_usd=exit_price_usd,
+                    size_usd=rem_size,
+                )
+                prior_tp1 = Decimal(str(trade["tp1_realized_usd"])) if trade.get("tp1_realized_usd") else Decimal("0.00")
+                prior_fee = Decimal(str(trade["fee_usd"])) if trade.get("fee_usd") else Decimal("0.00")
+                added_fee = fee_usd if fee_usd is not None else Decimal("0.00")
+                total_fee = (prior_fee + added_fee).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                fund_usd = (funding_usd if funding_usd is not None else Decimal("0.00")).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                )
+                pnl_usd = (prior_tp1 + (rem_pnl_usd or Decimal("0.00")) - added_fee + fund_usd).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                )
+                if orig_size > Decimal("0"):
+                    pnl_pct = ((pnl_usd / orig_size) * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                cur = conn.execute(
+                    """
+                    UPDATE arena_trades
+                    SET status = 'CLOSED', closed_at_utc = %s, exit_price_usd = %s,
+                        realized_pnl_pct = %s, realized_pnl_usd = %s, remaining_size_usd = '0.00',
+                        fee_usd = %s, funding_usd = %s, exit_reason = %s
+                    WHERE trade_id = %s AND status = 'OPEN'
+                    """,
+                    (
+                        now.isoformat(),
+                        str(exit_price_usd),
+                        str(pnl_pct),
+                        str(pnl_usd),
+                        str(total_fee),
+                        str(fund_usd),
+                        exit_reason,
+                        trade_id,
+                    ),
+                )
+                updated = conn.execute("SELECT * FROM arena_trades WHERE trade_id = %s", (trade_id,)).fetchone()
+                conn.commit()
+                assert updated is not None
+                return self._row_to_arena_trade_dict(updated), (cur.rowcount == 1)
+            except Exception:
+                conn.rollback()
+                raise
+
+    def upsert_arena_daily_nav(
+        self,
+        *,
+        cohort_id: str,
+        day_utc: str,
+        equity_usd: Decimal,
+        daily_return_pct: Decimal,
+        realized_pnl_usd: Decimal,
+        unrealized_pnl_usd: Decimal,
+        cumulative_fees_usd: Decimal = Decimal("0.00"),
+        cumulative_funding_usd: Decimal = Decimal("0.00"),
+        ce_risk_haircut_usd: Decimal | None = None,
+        btc_daily_return_pct: Decimal | None = None,
+        btc_regime: str = "CHOP_NEUTRAL",
+        open_positions: int = 0,
+        updated_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        cid = cohort_id.strip().lower()
+        ts = (updated_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        with self._pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO arena_daily_nav (
+                    cohort_id, day_utc, equity_usd, daily_return_pct, realized_pnl_usd,
+                    unrealized_pnl_usd, cumulative_fees_usd, cumulative_funding_usd,
+                    ce_risk_haircut_usd, btc_daily_return_pct, btc_regime, open_positions, updated_at_utc
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(cohort_id, day_utc) DO UPDATE SET
+                    equity_usd = EXCLUDED.equity_usd,
+                    daily_return_pct = EXCLUDED.daily_return_pct,
+                    realized_pnl_usd = EXCLUDED.realized_pnl_usd,
+                    unrealized_pnl_usd = EXCLUDED.unrealized_pnl_usd,
+                    cumulative_fees_usd = EXCLUDED.cumulative_fees_usd,
+                    cumulative_funding_usd = EXCLUDED.cumulative_funding_usd,
+                    ce_risk_haircut_usd = EXCLUDED.ce_risk_haircut_usd,
+                    btc_daily_return_pct = EXCLUDED.btc_daily_return_pct,
+                    btc_regime = EXCLUDED.btc_regime,
+                    open_positions = EXCLUDED.open_positions,
+                    updated_at_utc = EXCLUDED.updated_at_utc
+                """,
+                (
+                    cid,
+                    day_utc.strip(),
+                    str(equity_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
+                    str(daily_return_pct.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)),
+                    str(realized_pnl_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
+                    str(unrealized_pnl_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
+                    str(cumulative_fees_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
+                    str(cumulative_funding_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
+                    str(ce_risk_haircut_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+                    if ce_risk_haircut_usd is not None
+                    else None,
+                    str(btc_daily_return_pct.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+                    if btc_daily_return_pct is not None
+                    else None,
+                    btc_regime.strip().upper() or "CHOP_NEUTRAL",
+                    int(open_positions),
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM arena_daily_nav WHERE cohort_id = %s AND day_utc = %s",
+                (cid, day_utc.strip()),
+            ).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._row_to_arena_nav_dict(row)
+
+    def list_arena_daily_nav(self, *, cohort_id: str | None = None, limit: int = 365) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            if cohort_id:
+                rows = conn.execute(
+                    "SELECT * FROM arena_daily_nav WHERE cohort_id = %s ORDER BY day_utc ASC LIMIT %s",
+                    (cohort_id.strip().lower(), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM arena_daily_nav ORDER BY day_utc ASC, cohort_id ASC LIMIT %s",
+                    (max(1, int(limit) * 20),),
+                ).fetchall()
+        return [self._row_to_arena_nav_dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_cohort_dict(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "cohort_id": str(row["cohort_id"]),
+            "display_name": str(row["display_name"]),
+            "paper_ref": row.get("paper_ref"),
+            "paradigm": str(row["paradigm"]),
+            "strategy_key": str(row["strategy_key"]),
+            "parent_cohort_id": row.get("parent_cohort_id"),
+            "config": json.loads(str(row["config_json"])),
+            "config_sha256": str(row["config_sha256"]),
+            "starting_equity_usd": str(row["starting_equity_usd"]),
+            "status": str(row["status"]),
+            "trial_number": int(row["trial_number"]),
+            "registered_at_utc": str(row["registered_at_utc"]),
+            "paused_at_utc": row.get("paused_at_utc"),
+        }
+
+    @staticmethod
+    def _row_to_arena_trade_dict(row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            meta = json.loads(str(row.get("decision_meta_json") or "{}"))
+        except json.JSONDecodeError:
+            meta = {}
+        return {
+            "trade_id": str(row["trade_id"]),
+            "cohort_id": str(row["cohort_id"]),
+            "setup_id": row.get("setup_id"),
+            "asset_symbol": str(row["asset_symbol"]),
+            "protocol_slug": row.get("protocol_slug"),
+            "display_name": str(row["display_name"]),
+            "direction": str(row["direction"]),
+            "entry_price_usd": str(row["entry_price_usd"]),
+            "invalidation_price_usd": row.get("invalidation_price_usd"),
+            "initial_stop_price_usd": row.get("initial_stop_price_usd"),
+            "tp1_price_usd": row.get("tp1_price_usd"),
+            "target_price_usd": row.get("target_price_usd"),
+            "peak_favorable_price_usd": row.get("peak_favorable_price_usd"),
+            "stop_ratchet_stage": str(row.get("stop_ratchet_stage") or "INITIAL"),
+            "size_usd": str(row["size_usd"]),
+            "remaining_size_usd": str(row["remaining_size_usd"]),
+            "primary_engine": row.get("primary_engine"),
+            "btc_regime_at_entry": row.get("btc_regime_at_entry"),
+            "decision_meta": meta if isinstance(meta, dict) else {},
+            "status": str(row["status"]),
+            "opened_at_utc": str(row["opened_at_utc"]),
+            "closed_at_utc": row.get("closed_at_utc"),
+            "exit_price_usd": row.get("exit_price_usd"),
+            "tp1_hit_at_utc": row.get("tp1_hit_at_utc"),
+            "tp1_realized_usd": row.get("tp1_realized_usd"),
+            "fee_usd": row.get("fee_usd"),
+            "funding_usd": row.get("funding_usd"),
+            "realized_pnl_pct": row.get("realized_pnl_pct"),
+            "realized_pnl_usd": row.get("realized_pnl_usd"),
+            "exit_reason": row.get("exit_reason"),
+        }
+
+    @staticmethod
+    def _row_to_arena_nav_dict(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "cohort_id": str(row["cohort_id"]),
+            "day_utc": str(row["day_utc"]),
+            "equity_usd": str(row["equity_usd"]),
+            "daily_return_pct": str(row["daily_return_pct"]),
+            "realized_pnl_usd": str(row["realized_pnl_usd"]),
+            "unrealized_pnl_usd": str(row["unrealized_pnl_usd"]),
+            "cumulative_fees_usd": str(row["cumulative_fees_usd"]),
+            "cumulative_funding_usd": str(row["cumulative_funding_usd"]),
+            "ce_risk_haircut_usd": row.get("ce_risk_haircut_usd"),
+            "btc_daily_return_pct": row.get("btc_daily_return_pct"),
+            "btc_regime": str(row["btc_regime"]),
+            "open_positions": int(row["open_positions"]),
+            "updated_at_utc": str(row["updated_at_utc"]),
+        }
 
     @staticmethod
     def _row_to_wallet_dict(row: dict[str, Any]) -> dict[str, Any]:

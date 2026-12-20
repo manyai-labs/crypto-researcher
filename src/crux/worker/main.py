@@ -20,6 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..arena.runner import evaluate_open_arena_triggers
 from ..daemon.briefing import run_daily_autopilot
 from ..daemon.filter_pipeline import MaterialityFilterPipeline
 from ..daemon.telegram_bot import poll_telegram_updates_once
@@ -129,6 +130,17 @@ class CruxWorker:
                 raise
             except Exception as exc:
                 self.last_errors["journal_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+            try:
+                await evaluate_open_arena_triggers(
+                    store=store,
+                    mark_prices=mids,
+                    sync_settled_funding_on_close=True,
+                    now=now,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_errors["arena_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
     def _resolve_target_slugs(self, store: CruxStore) -> list[str] | None:
         if self.scope == "all":
@@ -226,6 +238,19 @@ class CruxWorker:
                     raise
                 except Exception as exc:
                     self.last_errors["journal_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+                try:
+                    ws_store = self._store()
+                    fallback_marks = ws_store.get_live_mark_prices(max_age_sec=300)
+                    if fallback_marks:
+                        await evaluate_open_arena_triggers(
+                            store=ws_store,
+                            mark_prices=fallback_marks,
+                            sync_settled_funding_on_close=True,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.last_errors["arena_triggers"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=float(self.watchdog_interval_sec))

@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_EVEN, Decimal
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ..ledger.scoring import CalibrationReport, ResolvedForecast, compute_calibration_report
 from .shadow_runner import PairedShadowObservation
@@ -205,7 +205,7 @@ def evaluate_candidate_promotion(
     )
 
 
-def compute_bh_fdr_qvalues(p_values: dict[str, Decimal | float]) -> dict[str, Decimal]:
+def compute_bh_fdr_qvalues(p_values: Mapping[str, Decimal | float]) -> dict[str, Decimal]:
     """Benjamini–Hochberg step-up FDR adjusted q-values strictly in exact Decimal."""
     if not p_values:
         return {}

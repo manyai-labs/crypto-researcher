@@ -38,6 +38,7 @@ from .context import (
     _resolve_landing_asset_path,
 )
 from .routes import (
+    build_arena_router,
     build_auth_router,
     build_backtest_router,
     build_journal_router,
@@ -126,6 +127,7 @@ def create_dashboard_app(
     app.include_router(build_opportunities_router(ctx))
     app.include_router(build_journal_router(ctx))
     app.include_router(build_backtest_router(ctx))
+    app.include_router(build_arena_router(ctx))
     app.include_router(build_system_router(ctx))
     app.include_router(build_ws_router(ctx))
 

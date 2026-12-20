@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch, useLiveSocket } from './api';
 import { AddProtocolDrawer, AlphaHudDrawer, ProofDrawer } from './components/Drawers';
 import { Topbar } from './components/Topbar';
+import { PaperArenaSurface } from './surfaces/PaperArenaSurface';
 import { PortfolioRiskSurface } from './surfaces/PortfolioRiskSurface';
 import { ProofStrategyLabSurface } from './surfaces/ProofStrategyLabSurface';
 import { TradeDeskSurface } from './surfaces/TradeDeskSurface';
@@ -296,6 +297,8 @@ export function CockpitApp() {
             onDeleteTrade={handleDeleteTrade}
           />
         ) : null}
+
+        {surface === 'arena' ? <PaperArenaSurface onToast={showToast} /> : null}
       </main>
 
       <AlphaHudDrawer

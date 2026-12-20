@@ -1,0 +1,734 @@
+"""Pre-Registered Wave 1 Arena Strategies & Null Benchmarks (CRUX-44).
+
+Every challenger cohort is a strict single-factor `+1 Paper` ablation over frozen `C0: control-v3`
+sharing identical taker execution costs (12 bps roundtrip + realized hourly HL funding) and exit physics.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
+from typing import Any
+
+from ..opportunities.paper_trader import (
+    ALERT_PRIORITY_MIN_SCORE,
+    DEFAULT_FALLBACK_STOP_PCT,
+    MAX_FALLBACK_REF_AGE_MINUTES,
+    _format_level_decimal,
+    compute_stop_and_target_for_setup,
+)
+from ..opportunities.universe import to_decimal
+from ..storage.factory import CruxStore
+from .models import compute_feys_varclock_size, fit_le_ou_funding_model
+from .protocol import ArenaEntryOrder, ArenaStrategy
+from .tape import SharedMarketTape
+
+_ZERO = Decimal("0")
+_HUNDRED = Decimal("100")
+_EIGHT_HOURS_IN_BPS = Decimal("80000")
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _horizon_hours(horizon_label: Any) -> int:
+    raw = str(horizon_label or "3d").strip().lower()
+    if raw.endswith("d") and raw[:-1].isdigit():
+        return max(1, int(raw[:-1]) * 24)
+    if raw.endswith("h") and raw[:-1].isdigit():
+        return max(1, int(raw[:-1]))
+    return 72
+
+
+def _default_exit_levels(
+    order: ArenaEntryOrder,
+    entry_price_usd: Decimal,
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    if order.is_benchmark_hold:
+        return None, None, None
+    norm_dir = "SHORT" if "SHORT" in order.direction.upper() else "LONG"
+    stop_px, target_px = compute_stop_and_target_for_setup(
+        entry_price_usd=entry_price_usd,
+        direction=norm_dir,
+        invalidation_condition=order.invalidation_condition if order.use_setup_levels else None,
+        metrics=order.metrics if order.use_setup_levels else None,
+    )
+    risk = abs(entry_price_usd - stop_px)
+    tp1_px = _format_level_decimal(
+        max(entry_price_usd * Decimal("0.15"), entry_price_usd - risk)
+        if norm_dir == "SHORT"
+        else (entry_price_usd + risk)
+    )
+    if order.use_setup_levels and isinstance(order.metrics, dict) and order.metrics.get("tp1_price_usd"):
+        cand_tp1 = to_decimal(order.metrics.get("tp1_price_usd"), default=_ZERO)
+        min_sep = entry_price_usd * Decimal("0.01")
+        if (norm_dir == "SHORT" and _ZERO < cand_tp1 < entry_price_usd - min_sep) or (
+            norm_dir == "LONG" and cand_tp1 > entry_price_usd + min_sep
+        ):
+            tp1_px = _format_level_decimal(cand_tp1)
+    return stop_px, tp1_px, target_px
+
+
+def _select_control_candidates(
+    *,
+    tape: SharedMarketTape,
+    open_trades: list[dict[str, Any]],
+    cohort_row: dict[str, Any],
+    store: CruxStore,
+    enforce_dir_cap: bool = True,
+    score_override_fn: Any = None,
+    direction_override_fn: Any = None,
+) -> list[ArenaEntryOrder]:
+    cfg = cohort_row.get("config") or {}
+    cid = str(cohort_row["cohort_id"])
+    score_floor = to_decimal(cfg.get("min_score"), default=Decimal("75"))
+    open_cap = int(cfg.get("max_open", 12))
+    reserve = int(cfg.get("alert_reserve", 6))
+    dir_cap = int(cfg.get("max_same_direction", 4))
+    cooldown_h = int(cfg.get("stop_cooldown_hours", 48))
+    hard_cap = open_cap + reserve
+    ref_now = tape.scanned_at_utc
+
+    open_count = len(open_trades)
+    if open_count >= hard_cap:
+        return []
+    open_dir_counts: dict[str, int] = {"LONG": 0, "SHORT": 0}
+    open_sym_dirs: set[tuple[str, str]] = set()
+    for t in open_trades:
+        td = "SHORT" if "SHORT" in str(t.get("direction") or "").upper() else "LONG"
+        open_dir_counts[td] += 1
+        open_sym_dirs.add((str(t.get("asset_symbol") or "").upper(), td))
+
+    ordered_setups = sorted(tape.setups, key=lambda s: to_decimal(s.get("score")), reverse=True)
+    orders: list[ArenaEntryOrder] = []
+    for setup in ordered_setups:
+        if open_count >= hard_cap:
+            break
+        raw_score = to_decimal(setup.get("score"))
+        resolve_dt = _parse_iso_utc(setup.get("resolve_at_utc"))
+        if resolve_dt is not None and resolve_dt <= ref_now:
+            continue
+        sym = str(setup.get("asset_symbol") or "").strip().upper()
+        raw_dir = str(setup.get("direction") or "LONG").strip().upper()
+        if not sym or "WATCH" in raw_dir:
+            continue
+        norm_dir = "SHORT" if "SHORT" in raw_dir else "LONG"
+        if direction_override_fn is not None:
+            norm_dir = direction_override_fn(sym, norm_dir, setup, tape)
+
+        decision_meta: dict[str, Any] = {"raw_score": str(raw_score)}
+        eff_score = raw_score
+        if score_override_fn is not None:
+            res = score_override_fn(sym, norm_dir, raw_score, setup, tape)
+            if res is None:
+                continue  # Vetoed by paper overlay
+            eff_score, extra_meta = res
+            decision_meta.update(extra_meta)
+
+        if eff_score < score_floor:
+            continue
+        is_alert_grade = eff_score >= ALERT_PRIORITY_MIN_SCORE
+        if not is_alert_grade and open_count >= open_cap:
+            continue
+        if enforce_dir_cap:
+            eff_dir_cap = dir_cap + (2 if is_alert_grade else 0)
+            if open_dir_counts.get(norm_dir, 0) >= eff_dir_cap:
+                continue
+
+        setup_id = str(setup.get("setup_id") or "").strip() or None
+        if (sym, norm_dir) in open_sym_dirs:
+            continue
+        if setup_id and store.has_arena_trade_for_setup(cid, setup_id):
+            continue
+        if store.has_open_arena_trade(cid, sym, direction=norm_dir):
+            continue
+        if cooldown_h > 0 and store.has_recent_arena_stop_loss(
+            cid, sym, direction=norm_dir, within_hours=cooldown_h, now=ref_now
+        ):
+            continue
+
+        # Forward-only entry price gate (Gate V5.1)
+        live_px = tape.mark_prices.get(sym)
+        created_dt = _parse_iso_utc(setup.get("created_at_utc"))
+        if live_px is not None and live_px > _ZERO:
+            use_setup_levels = (
+                created_dt is not None and (ref_now - created_dt) <= timedelta(minutes=MAX_FALLBACK_REF_AGE_MINUTES)
+            )
+        else:
+            if created_dt is not None and (ref_now - created_dt) > timedelta(minutes=MAX_FALLBACK_REF_AGE_MINUTES):
+                continue
+            ref_px = to_decimal(setup.get("reference_price_usd"), default=_ZERO)
+            if ref_px <= _ZERO:
+                continue
+            use_setup_levels = True
+
+        inv_obj = setup.get("invalidation")
+        inv_cond = str(inv_obj.get("condition") or "") if isinstance(inv_obj, dict) else None
+        raw_metrics = setup.get("metrics")
+        metrics: dict[str, Any] = dict(raw_metrics) if isinstance(raw_metrics, dict) else {}
+        engine = str(setup.get("primary_engine") or "scanner").strip().lower()
+        orders.append(
+            ArenaEntryOrder(
+                asset_symbol=sym,
+                direction=norm_dir,
+                display_name=str(setup.get("display_name") or sym),
+                setup_id=setup_id,
+                protocol_slug=setup.get("protocol_slug"),
+                primary_engine=engine,
+                invalidation_condition=inv_cond,
+                metrics=metrics,
+                score=eff_score,
+                use_setup_levels=use_setup_levels,
+                decision_meta=decision_meta,
+            )
+        )
+        open_count += 1
+        open_dir_counts[norm_dir] = open_dir_counts.get(norm_dir, 0) + 1
+        open_sym_dirs.add((sym, norm_dir))
+
+    return orders
+
+
+class ControlV3Strategy:
+    """C0: Exact frozen production Alpha Engine v2 rules (`Score >= 75`, flat $1,000, 3-stage ratchet)."""
+
+    strategy_key = "control_v3"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        return _select_control_candidates(
+            tape=tape, open_trades=open_trades, cohort_row=cohort_row, store=store, enforce_dir_cap=True
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        return to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (tape, cohort_row)
+        return _default_exit_levels(order, entry_price_usd)
+
+
+class BtcBuyHoldBenchmark:
+    """B0: Passive 1x BTC buy-and-hold perp benchmark on the exact same forward-only clock & $10K base."""
+
+    strategy_key = "btc_buy_hold"
+    paradigm = "BENCHMARK"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        cid = str(cohort_row["cohort_id"])
+        if open_trades or store.has_open_arena_trade(cid, "BTC", direction="LONG"):
+            return []
+        if tape.mark_prices.get("BTC", _ZERO) <= _ZERO:
+            return []
+        return [
+            ArenaEntryOrder(
+                asset_symbol="BTC",
+                direction="LONG",
+                display_name="Bitcoin Benchmark",
+                primary_engine="benchmark",
+                use_setup_levels=False,
+                is_benchmark_hold=True,
+                decision_meta={"benchmark": "btc_buy_hold"},
+            )
+        ]
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, open_trades)
+        start_eq = to_decimal(cohort_row.get("starting_equity_usd"), default=Decimal("10000.00"))
+        return max(Decimal("100.00"), equity_usd if equity_usd > _ZERO else start_eq)
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (order, entry_price_usd, tape, cohort_row)
+        return None, None, None
+
+
+class EqualWeightPerpsBenchmark:
+    """B1: Passive equal-weight LONG basket across the top-8 most liquid HL perps."""
+
+    strategy_key = "ew_perp_universe"
+    paradigm = "BENCHMARK"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        cfg = cohort_row.get("config") or {}
+        basket_n = max(1, min(12, int(cfg.get("basket_size", 8))))
+        cid = str(cohort_row["cohort_id"])
+        open_syms = {str(t.get("asset_symbol") or "").upper() for t in open_trades}
+        if len(open_syms) >= basket_n:
+            return []
+        ranked = sorted(
+            (m for m in tape.all_hl_markets.values() if m.mark_price_usd > _ZERO and m.day_volume_usd > _ZERO),
+            key=lambda m: m.day_volume_usd,
+            reverse=True,
+        )
+        orders: list[ArenaEntryOrder] = []
+        for m in ranked:
+            if len(open_syms) + len(orders) >= basket_n:
+                break
+            sym = m.coin.strip().upper()
+            if sym in open_syms or store.has_open_arena_trade(cid, sym, direction="LONG"):
+                continue
+            orders.append(
+                ArenaEntryOrder(
+                    asset_symbol=sym,
+                    direction="LONG",
+                    display_name=sym,
+                    primary_engine="benchmark",
+                    use_setup_levels=False,
+                    is_benchmark_hold=True,
+                    decision_meta={"benchmark": "ew_perp_universe", "day_vol_usd": str(m.day_volume_usd)},
+                )
+            )
+        return orders
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, open_trades)
+        cfg = cohort_row.get("config") or {}
+        basket_n = Decimal(max(1, min(12, int(cfg.get("basket_size", 8)))))
+        start_eq = to_decimal(cohort_row.get("starting_equity_usd"), default=Decimal("10000.00"))
+        base = equity_usd if equity_usd > _ZERO else start_eq
+        return (base / basket_n).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (order, entry_price_usd, tape, cohort_row)
+        return None, None, None
+
+
+class RandomSignBenchmark:
+    """B2: Deterministic SHA-256 coin-flip direction placebo on identical eligible setups & exits as C0."""
+
+    strategy_key = "random_sign"
+    paradigm = "BENCHMARK"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        day_str = tape.scanned_at_utc.strftime("%Y-%m-%d")
+
+        def _det_flip(sym: str, _orig_dir: str, _setup: dict[str, Any], _tape: SharedMarketTape) -> str:
+            digest = hashlib.sha256(f"crux-b2-null:{day_str}:{sym}".encode("utf-8")).digest()
+            return "LONG" if (digest[0] % 2 == 0) else "SHORT"
+
+        return _select_control_candidates(
+            tape=tape,
+            open_trades=open_trades,
+            cohort_row=cohort_row,
+            store=store,
+            enforce_dir_cap=True,
+            direction_override_fn=_det_flip,
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        return to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        # Random direction may flip setup direction -> derive symmetric stop/target cleanly from entry
+        _ = (tape, cohort_row)
+        clean_order = ArenaEntryOrder(
+            asset_symbol=order.asset_symbol,
+            direction=order.direction,
+            display_name=order.display_name,
+            use_setup_levels=False,
+        )
+        return _default_exit_levels(clean_order, entry_price_usd)
+
+
+class LeOuFundingStrategy:
+    """C1 (`arXiv:2605.06405v1`): Single-factor OU+Jump funding carry EV gate & crowding-shock boost over C0."""
+
+    strategy_key = "le_ou_funding"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        cfg = cohort_row.get("config") or {}
+        drag_r_limit = to_decimal(cfg.get("max_carry_drag_r_frac"), default=Decimal("0.35"))
+        jump_thresh = to_decimal(cfg.get("jump_posterior_min"), default=Decimal("0.70"))
+        jump_boost_pts = to_decimal(cfg.get("jump_boost_pts"), default=Decimal("5.0"))
+
+        def _ou_eval(
+            sym: str,
+            norm_dir: str,
+            raw_score: Decimal,
+            setup: dict[str, Any],
+            cur_tape: SharedMarketTape,
+        ) -> tuple[Decimal, dict[str, Any]] | None:
+            hist = cur_tape.funding_history_by_coin.get(sym, ())
+            mkt = cur_tape.all_hl_markets.get(sym)
+            cur_rate = (
+                (mkt.funding_8h_bps / _EIGHT_HOURS_IN_BPS)
+                if mkt is not None
+                else None
+            )
+            h_hours = _horizon_hours(setup.get("horizon"))
+            fit = fit_le_ou_funding_model(hist, horizon_hours=h_hours, current_rate_override=cur_rate)
+            if fit is None:
+                return raw_score, {"ou_status": "insufficient_history"}
+
+            # Positive HL rate: SHORT receives (+), LONG pays (-)
+            exp_carry_pct = (
+                (fit.expected_cum_rate * _HUNDRED)
+                if norm_dir == "SHORT"
+                else (-fit.expected_cum_rate * _HUNDRED)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+            raw_m = setup.get("metrics")
+            metrics_map: dict[str, Any] = raw_m if isinstance(raw_m, dict) else {}
+            r_pct = to_decimal(metrics_map.get("invalidation_buffer_pct"), default=DEFAULT_FALLBACK_STOP_PCT)
+            if r_pct <= _ZERO:
+                r_pct = DEFAULT_FALLBACK_STOP_PCT
+            max_drag_pct = (r_pct * drag_r_limit).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+            if exp_carry_pct < -max_drag_pct:
+                return None  # Veto: expected cumulative funding drag exceeds 0.35R
+
+            boost = _ZERO
+            aligned_shock = (norm_dir == "SHORT" and fit.latest_shock_sign > 0) or (
+                norm_dir == "LONG" and fit.latest_shock_sign < 0
+            )
+            if fit.jump_posterior >= jump_thresh and aligned_shock:
+                boost = jump_boost_pts
+
+            new_score = min(_HUNDRED, raw_score + boost).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+            return new_score, {
+                "ou_status": "fitted",
+                "ou_kappa": str(fit.kappa_per_hour),
+                "ou_half_life_h": str(fit.half_life_hours),
+                "ou_f_bar_1h": str(fit.f_bar_1h),
+                "ou_exp_carry_pct": str(exp_carry_pct),
+                "ou_jump_post": str(fit.jump_posterior),
+                "ou_boost_pts": str(boost),
+            }
+
+        return _select_control_candidates(
+            tape=tape,
+            open_trades=open_trades,
+            cohort_row=cohort_row,
+            store=store,
+            enforce_dir_cap=True,
+            score_override_fn=_ou_eval,
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        return to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (tape, cohort_row)
+        return _default_exit_levels(order, entry_price_usd)
+
+
+class FeysVarClockSizingStrategy:
+    """C2 (`arXiv:2606.01477v1`): Single-factor equity-scaled variance-clock sizing replacing flat $1K & count cap."""
+
+    strategy_key = "feys_varclock_sizing"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        # Single-factor delta: remove arbitrary max_same_direction count cap; covariance QV budget governs crowding
+        return _select_control_candidates(
+            tape=tape, open_trades=open_trades, cohort_row=cohort_row, store=store, enforce_dir_cap=False
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        cfg = cohort_row.get("config") or {}
+        gamma = to_decimal(cfg.get("gamma"), default=Decimal("2.5"))
+        target_vol = to_decimal(cfg.get("target_vol_budget"), default=Decimal("0.0055"))
+        min_w = to_decimal(cfg.get("min_weight"), default=Decimal("0.03"))
+        max_w = to_decimal(cfg.get("max_weight"), default=Decimal("0.15"))
+        qv_cap = to_decimal(cfg.get("max_portfolio_qv_ratio"), default=Decimal("0.018"))
+
+        # Derive fallback daily vol from 24h % move when hourly series is short
+        fallback_vols: dict[str, Decimal] = {}
+        for coin, mkt in tape.all_hl_markets.items():
+            abs_chg = abs(mkt.change_24h_pct) / _HUNDRED
+            if abs_chg > Decimal("0.01"):
+                fallback_vols[coin.upper()] = max(Decimal("0.02"), min(Decimal("0.20"), abs_chg))
+
+        res = compute_feys_varclock_size(
+            candidate_symbol=order.asset_symbol,
+            candidate_direction=order.direction,
+            equity_usd=equity_usd,
+            open_trades=open_trades,
+            hourly_returns_by_coin={k: v for k, v in tape.hourly_returns_by_coin.items()},
+            fallback_daily_vol_by_coin=fallback_vols,
+            gamma=gamma,
+            target_vol_budget=target_vol,
+            min_weight=min_w,
+            max_weight=max_w,
+            max_portfolio_qv_ratio=qv_cap,
+        )
+        # Attach Feys telemetry into order decision_meta dict in-place (dict is mutable on frozen dataclass)
+        order.decision_meta["feys_sigma_daily"] = str(res.sigma_daily)
+        order.decision_meta["feys_corr_book"] = str(res.corr_with_book)
+        order.decision_meta["feys_ce_haircut_usd"] = str(res.ce_risk_haircut_usd)
+        order.decision_meta["feys_capped_by_qv"] = res.capped_by_qv
+        return res.size_usd
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (tape, cohort_row)
+        return _default_exit_levels(order, entry_price_usd)
+
+
+_STRATEGY_REGISTRY: dict[str, ArenaStrategy] = {
+    "control_v3": ControlV3Strategy(),
+    "btc_buy_hold": BtcBuyHoldBenchmark(),
+    "ew_perp_universe": EqualWeightPerpsBenchmark(),
+    "random_sign": RandomSignBenchmark(),
+    "le_ou_funding": LeOuFundingStrategy(),
+    "feys_varclock_sizing": FeysVarClockSizingStrategy(),
+}
+
+
+def get_strategy_for_key(strategy_key: str) -> ArenaStrategy:
+    key = strategy_key.strip().lower()
+    if key not in _STRATEGY_REGISTRY:
+        raise KeyError(f"Unknown Arena strategy_key: {strategy_key!r}")
+    return _STRATEGY_REGISTRY[key]
+
+
+WAVE1_COHORT_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "cohort_id": "control-v3",
+        "display_name": "C0: Control v3 (Frozen Prod)",
+        "paper_ref": "Crux Alpha Engine v2",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "control_v3",
+        "parent_cohort_id": None,
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "flat_size_usd": "1000.00",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "max_same_direction": 4,
+            "stop_cooldown_hours": 48,
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "c1-le-ou-funding",
+        "display_name": "C1: Le OU+Jump Funding",
+        "paper_ref": "arXiv:2605.06405v1",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "le_ou_funding",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "flat_size_usd": "1000.00",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "max_same_direction": 4,
+            "stop_cooldown_hours": 48,
+            "max_carry_drag_r_frac": "0.35",
+            "jump_posterior_min": "0.70",
+            "jump_boost_pts": "5.0",
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "c2-feys-varclock",
+        "display_name": "C2: Feys VarClock Sizing",
+        "paper_ref": "arXiv:2606.01477v1",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "feys_varclock_sizing",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "stop_cooldown_hours": 48,
+            "gamma": "2.5",
+            "target_vol_budget": "0.0055",
+            "min_weight": "0.03",
+            "max_weight": "0.15",
+            "max_portfolio_qv_ratio": "0.018",
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "b0-btc-hodl",
+        "display_name": "B0: BTC Buy & Hold",
+        "paper_ref": "Passive Macro Beta",
+        "paradigm": "BENCHMARK",
+        "strategy_key": "btc_buy_hold",
+        "parent_cohort_id": None,
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {"version": "1.0", "asset": "BTC", "leverage": "1.0"},
+    },
+    {
+        "cohort_id": "b1-ew-perps",
+        "display_name": "B1: Equal-Weight Top-8 Perps",
+        "paper_ref": "Broad Perp Beta",
+        "paradigm": "BENCHMARK",
+        "strategy_key": "ew_perp_universe",
+        "parent_cohort_id": None,
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {"version": "1.0", "basket_size": 8, "leverage": "1.0"},
+    },
+    {
+        "cohort_id": "b2-random-sign",
+        "display_name": "B2: Deterministic Random-Sign",
+        "paper_ref": "Null Skill Placebo",
+        "paradigm": "BENCHMARK",
+        "strategy_key": "random_sign",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "flat_size_usd": "1000.00",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "max_same_direction": 4,
+            "stop_cooldown_hours": 48,
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+)

@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..arena.runner import snapshot_arena_daily_nav
 from ..dashboard.analytics import (
     build_investor_summary,
     friendly_chain_name,
@@ -358,6 +359,11 @@ async def run_daily_autopilot(
 
         store = get_store(db_path, database_url=database_url)
         if commit_resolutions:
+            try:
+                live_marks = store.get_live_mark_prices(max_age_sec=900)
+                meta["arena_daily_nav"] = snapshot_arena_daily_nav(store=store, mark_prices=live_marks)
+            except Exception:
+                pass
             try:
                 meta["retention_pruned"] = store.prune_old_runtime_rows(retention_days=30)
             except Exception:
