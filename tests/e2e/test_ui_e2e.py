@@ -560,14 +560,19 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         page.locator("[data-testid='btn-run-backtest']").click()
         page.wait_for_selector("[data-testid='backtest-panel']:has-text('Out-of-Sample Calibrated')", timeout=10000)
 
-        # 7b. Surface 4 (Paper Strategy Arena): Normalized $10K chart, 7 Wave 1 cohorts (incl. C3 LVR), Noise Guardrail & Drawer
+        # 7b. Surface 4 (Paper Strategy Arena): Normalized $10K chart, 8 Wave 1 cohorts (incl. C3 LVR & C4 Wide-Net), Noise Guardrail & Drawer
         page.locator("[data-testid='nav-surface-arena']").click()
         page.wait_for_selector("[data-testid='surface-arena']", state="visible", timeout=10000)
         page.wait_for_selector("[data-testid='arena-equity-chart'] canvas", timeout=10000)
         page.wait_for_selector("[data-testid='arena-leaderboard-table'] tbody tr", timeout=10000)
-        assert page.locator("[data-testid='arena-leaderboard-table'] tbody tr").count() == 7
+        assert page.locator("[data-testid='arena-leaderboard-table'] tbody tr").count() == 8
         page.wait_for_selector("[data-testid='arena-row-c3-lvr-defi-trap']:has-text('CALIBRATING / NOISE')", timeout=10000)
+        page.wait_for_selector("[data-testid='arena-row-c4-all-signals-50']:has-text('CALIBRATING / NOISE')", timeout=10000)
         page.wait_for_selector("[data-testid='arena-row-c1-le-ou-funding']:has-text('CALIBRATING / NOISE')", timeout=10000)
+        page.locator("[data-testid='arena-row-c4-all-signals-50']").click()
+        page.wait_for_selector("[data-testid='arena-cohort-drawer']:has-text('Wide-Net Score-Band Audit (50+)')", timeout=10000)
+        page.keyboard.press("Escape")
+        page.wait_for_selector("[data-testid='arena-cohort-drawer']", state="detached", timeout=5000)
         page.locator("[data-testid='arena-row-c1-le-ou-funding']").click()
         page.wait_for_selector("[data-testid='arena-cohort-drawer']:has-text('arXiv:2605.06405v1')", timeout=10000)
         page.keyboard.press("Escape")

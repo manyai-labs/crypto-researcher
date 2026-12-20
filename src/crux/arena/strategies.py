@@ -27,6 +27,24 @@ from .tape import SharedMarketTape
 _ZERO = Decimal("0")
 _HUNDRED = Decimal("100")
 _EIGHT_HOURS_IN_BPS = Decimal("80000")
+SCORE_BAND_ORDER: tuple[str, ...] = ("80+", "75-79", "70-74", "60-69", "50-59", "<50")
+
+
+def classify_score_band(score: Decimal) -> str:
+    """Bucket a numeric setup score into a canonical attribution band using pure Decimal comparisons."""
+    if not score.is_finite():
+        return "<50"
+    if score >= Decimal("80"):
+        return "80+"
+    if score >= Decimal("75"):
+        return "75-79"
+    if score >= Decimal("70"):
+        return "70-74"
+    if score >= Decimal("60"):
+        return "60-69"
+    if score >= Decimal("50"):
+        return "50-59"
+    return "<50"
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -113,6 +131,8 @@ def _select_control_candidates(
         if open_count >= hard_cap:
             break
         raw_score = to_decimal(setup.get("score"))
+        if not raw_score.is_finite():
+            continue
         resolve_dt = _parse_iso_utc(setup.get("resolve_at_utc"))
         if resolve_dt is not None and resolve_dt <= ref_now:
             continue
@@ -132,6 +152,12 @@ def _select_control_candidates(
                 continue  # Vetoed by paper overlay
             eff_score, extra_meta = res
             decision_meta.update(extra_meta)
+
+        if not eff_score.is_finite():
+            continue
+        decision_meta["effective_score"] = str(eff_score)
+        decision_meta["raw_score_band"] = classify_score_band(raw_score)
+        decision_meta["score_band"] = classify_score_band(eff_score)
 
         if eff_score < score_floor:
             continue
@@ -687,6 +713,49 @@ class LvrDefiTrapStrategy:
         return _default_exit_levels(order, entry_price_usd)
 
 
+class WideNetAllSignalsStrategy:
+    """C4: Wide-net audit trading every directional signal (`Score >= 50`, no direction cap) with score-band attribution."""
+
+    strategy_key = "wide_net_all_signals"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        return _select_control_candidates(
+            tape=tape, open_trades=open_trades, cohort_row=cohort_row, store=store, enforce_dir_cap=False
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        return to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (tape, cohort_row)
+        return _default_exit_levels(order, entry_price_usd)
+
+
 _STRATEGY_REGISTRY: dict[str, ArenaStrategy] = {
     "control_v3": ControlV3Strategy(),
     "btc_buy_hold": BtcBuyHoldBenchmark(),
@@ -695,6 +764,7 @@ _STRATEGY_REGISTRY: dict[str, ArenaStrategy] = {
     "le_ou_funding": LeOuFundingStrategy(),
     "feys_varclock_sizing": FeysVarClockSizingStrategy(),
     "lvr_defi_trap": LvrDefiTrapStrategy(),
+    "wide_net_all_signals": WideNetAllSignalsStrategy(),
 }
 
 
@@ -786,6 +856,24 @@ WAVE1_COHORT_SPECS: tuple[dict[str, Any], ...] = (
             "max_same_direction": 4,
             "stop_cooldown_hours": 48,
             "lvr_long_penalty_pts": "10.0",
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "c4-all-signals-50",
+        "display_name": "C4: All-Signals Wide-Net (50+)",
+        "paper_ref": "Wide-Net Score-Band Audit (50+)",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "wide_net_all_signals",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "50",
+            "flat_size_usd": "1000.00",
+            "max_open": 50,
+            "alert_reserve": 10,
+            "stop_cooldown_hours": 6,
             "roundtrip_cost_bps": "12.0",
         },
     },
