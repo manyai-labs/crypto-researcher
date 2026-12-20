@@ -23,6 +23,7 @@ const COHORT_COLORS: Record<string, string> = {
   'c1-le-ou-funding': '#38bdf8',
   'c2-feys-varclock': '#a78bfa',
   'c3-lvr-defi-trap': '#f472b6',
+  'c4-all-signals-50': '#22d3ee',
   'b0-btc-hodl': '#f59e0b',
   'b1-ew-perps': '#94a3b8',
   'b2-random-sign': '#fb7185',
@@ -189,7 +190,15 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [visibleIds, setVisibleIds] = useState<Set<string>>(
-    () => new Set(['control-v3', 'c1-le-ou-funding', 'c2-feys-varclock', 'b0-btc-hodl', 'b2-random-sign'])
+    () =>
+      new Set([
+        'control-v3',
+        'c1-le-ou-funding',
+        'c2-feys-varclock',
+        'c3-lvr-defi-trap',
+        'c4-all-signals-50',
+        'b0-btc-hodl',
+      ])
   );
   const [drawerCohortId, setDrawerCohortId] = useState<string | null>(null);
   const [drawerDetail, setDrawerDetail] = useState<ArenaCohortDetailResponse | null>(null);
@@ -642,6 +651,50 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
                     </pre>
                   </div>
 
+                  {/* Score-Band Attribution */}
+                  {drawerDetail.score_band_attribution && drawerDetail.score_band_attribution.length > 0 ? (
+                    <div
+                      data-testid="arena-score-band-attribution"
+                      className="rounded-xl border border-white/[0.08] bg-[#0c1018] p-4"
+                    >
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] uppercase tracking-wider text-[#8d99ae]">
+                          Score-Band Profitability Breakdown
+                        </span>
+                        <span className="font-mono text-[10px] text-[#6b768c]">
+                          All open + closed trades
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        {drawerDetail.score_band_attribution.map((band) => (
+                          <div
+                            key={band.score_band}
+                            data-testid={`arena-score-band-${band.score_band}`}
+                            className="rounded-lg border border-white/[0.07] bg-[#090d15] p-2.5 font-mono text-[11.5px]"
+                          >
+                            <div className="flex items-center justify-between text-[10.5px] text-[#9aa6bc]">
+                              <span>Score {band.score_band}</span>
+                              <span className="text-[#7c889e]">
+                                {band.open_trades}o / {band.closed_trades}c
+                              </span>
+                            </div>
+                            <div className={`mt-1 text-[14px] font-semibold tabular-nums ${pnlTextColor(band.net_pnl_usd)}`}>
+                              {fmtSignedUsd(band.net_pnl_usd)}
+                            </div>
+                            <div className="text-[10px] text-[#8d99ae]">
+                              {band.win_rate_pct !== null
+                                ? `${band.wins}/${band.closed_trades} wins (${band.win_rate_pct}%)`
+                                : 'No closed trades yet'}
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-[#6b768c] tabular-nums">
+                              Real {fmtSignedUsd(band.realized_pnl_usd)} · Open {fmtSignedUsd(band.unrealized_pnl_usd)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
                   {/* Regime Attribution */}
                   {drawerDetail.regime_attribution.length > 0 ? (
                     <div className="rounded-xl border border-white/[0.08] bg-[#0c1018] p-4">
@@ -701,6 +754,11 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
                                   </span>
                                   <span className="font-semibold text-[#eef1f6]">{tr.asset_symbol}</span>
                                   <span className="text-[#7c889e]">${tr.size_usd}</span>
+                                  {tr.decision_meta?.raw_score !== undefined && tr.decision_meta?.raw_score !== null ? (
+                                    <span className="rounded border border-white/[0.10] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-[#b6c0d2]">
+                                      Score {String(tr.decision_meta.raw_score)}
+                                    </span>
+                                  ) : null}
                                   {tr.stop_ratchet_stage === 'BREAKEVEN' ? (
                                     <span className="rounded bg-sky-400/15 px-1.5 py-0.5 text-[10px] text-sky-300">
                                       BE LOCKED

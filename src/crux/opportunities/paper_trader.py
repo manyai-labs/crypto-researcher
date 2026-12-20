@@ -78,7 +78,7 @@ def get_paper_max_same_direction() -> int:
         parsed = int(raw) if raw else DEFAULT_PAPER_MAX_SAME_DIR
     except ValueError:
         parsed = DEFAULT_PAPER_MAX_SAME_DIR
-    return max(1, min(parsed, 15))
+    return max(1, min(parsed, 30))
 
 
 def is_leg_quarantine_enabled() -> bool:
@@ -96,7 +96,7 @@ def get_paper_size_usd() -> Decimal:
 def get_paper_min_score() -> Decimal:
     raw = os.getenv("CRUX_PAPER_MIN_SCORE", "").strip()
     val = to_decimal(raw, default=DEFAULT_PAPER_MIN_SCORE) if raw else DEFAULT_PAPER_MIN_SCORE
-    if not val.is_finite() or val < Decimal("50") or val > Decimal("100"):
+    if not val.is_finite() or val < Decimal("40") or val > Decimal("100"):
         return DEFAULT_PAPER_MIN_SCORE
     return val
 
@@ -107,7 +107,7 @@ def get_paper_max_open() -> int:
         parsed = int(raw) if raw else DEFAULT_PAPER_MAX_OPEN
     except ValueError:
         parsed = DEFAULT_PAPER_MAX_OPEN
-    return max(1, min(parsed, 30))
+    return max(1, min(parsed, 50))
 
 
 def get_paper_alert_reserve() -> int:

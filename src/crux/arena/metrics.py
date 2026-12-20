@@ -28,6 +28,7 @@ from ..ratchet.stats_gate import (
 from ..storage.bitemporal import compute_trade_pnl_decimal
 from ..storage.factory import CruxStore
 from .runner import compute_cohort_mark_to_market, ensure_wave1_cohorts_registered
+from .strategies import SCORE_BAND_ORDER, classify_score_band
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
@@ -420,12 +421,24 @@ def build_arena_cohort_detail_payload(
     overview = build_arena_overview_payload(store, mark_prices=marks, now=ref_now)
     summary_row = next((c for c in overview["leaderboard"] if c["cohort_id"] == cohort["cohort_id"]), None)
     daily_nav = store.list_arena_daily_nav(cohort_id=cohort["cohort_id"], limit=365)
-    raw_trades = store.list_arena_trades(cohort_id=cohort["cohort_id"], status=None, limit=250)
+    raw_trades = store.list_arena_trades(cohort_id=cohort["cohort_id"], status=None, limit=0)
 
     enriched_trades: list[dict[str, Any]] = []
     regime_buckets: dict[str, list[Decimal]] = {}
-    for tr in raw_trades:
+    score_buckets: dict[str, dict[str, Any]] = {}
+    for idx, tr in enumerate(raw_trades):
         item = dict(tr)
+        raw_meta = item.get("decision_meta")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        band_key: str | None = None
+        raw_band = meta.get("score_band")
+        if isinstance(raw_band, str) and raw_band in SCORE_BAND_ORDER:
+            band_key = raw_band
+        elif meta.get("raw_score") is not None:
+            parsed_score = to_decimal(meta.get("raw_score"), default=Decimal("-1"))
+            if parsed_score.is_finite() and parsed_score >= _ZERO:
+                band_key = classify_score_band(parsed_score)
+
         if item["status"] == "OPEN":
             sym = str(item["asset_symbol"]).upper()
             live_px = marks.get(sym)
@@ -433,26 +446,62 @@ def build_arena_cohort_detail_payload(
                 "funding_usd"
             ]
             item["accrued_funding_usd"] = str(accrued)
+            open_unreal = accrued
             if live_px is not None and live_px > _ZERO:
                 entry_px = to_decimal(item["entry_price_usd"], default=_ZERO)
                 rem_sz = to_decimal(item.get("remaining_size_usd") or item.get("size_usd"), default=_ZERO)
-                u_pct, u_usd = compute_trade_pnl_decimal(
-                    direction=str(item["direction"]),
-                    entry_price_usd=entry_px,
-                    exit_or_mark_price_usd=live_px,
-                    size_usd=rem_sz if rem_sz > _ZERO else None,
-                )
-                if u_usd is not None:
-                    u_usd = (u_usd + accrued).quantize(_Q2, rounding=ROUND_HALF_EVEN)
-                    if rem_sz > _ZERO:
+                if entry_px > _ZERO and rem_sz > _ZERO:
+                    u_pct, u_usd_raw = compute_trade_pnl_decimal(
+                        direction=str(item["direction"]),
+                        entry_price_usd=entry_px,
+                        exit_or_mark_price_usd=live_px,
+                        size_usd=rem_sz,
+                    )
+                    if u_usd_raw is not None:
+                        open_unreal = u_usd_raw + accrued
+                        u_usd = open_unreal.quantize(_Q2, rounding=ROUND_HALF_EVEN)
                         u_pct = ((u_usd / rem_sz) * _HUNDRED).quantize(_Q2, rounding=ROUND_HALF_EVEN)
-                item["live_price_usd"] = str(live_px)
-                item["unrealized_pnl_pct"] = str(u_pct)
-                item["unrealized_pnl_usd"] = str(u_usd) if u_usd is not None else None
+                    else:
+                        u_usd = None
+                    item["live_price_usd"] = str(live_px)
+                    item["unrealized_pnl_pct"] = str(u_pct)
+                    item["unrealized_pnl_usd"] = str(u_usd) if u_usd is not None else None
+            if band_key is not None:
+                b_entry = score_buckets.setdefault(
+                    band_key,
+                    {
+                        "open_trades": 0,
+                        "closed_trades": 0,
+                        "wins": 0,
+                        "realized_pnl_usd": _ZERO,
+                        "unrealized_pnl_usd": _ZERO,
+                    },
+                )
+                b_entry["open_trades"] += 1
+                if item.get("tp1_realized_usd") is not None:
+                    b_entry["realized_pnl_usd"] += to_decimal(item.get("tp1_realized_usd"), default=_ZERO)
+                b_entry["unrealized_pnl_usd"] += open_unreal
         else:
             reg_key = str(item.get("btc_regime_at_entry") or "CHOP_NEUTRAL").upper()
-            regime_buckets.setdefault(reg_key, []).append(to_decimal(item.get("realized_pnl_usd"), default=_ZERO))
-        enriched_trades.append(item)
+            realized_val = to_decimal(item.get("realized_pnl_usd"), default=_ZERO)
+            regime_buckets.setdefault(reg_key, []).append(realized_val)
+            if band_key is not None:
+                b_entry = score_buckets.setdefault(
+                    band_key,
+                    {
+                        "open_trades": 0,
+                        "closed_trades": 0,
+                        "wins": 0,
+                        "realized_pnl_usd": _ZERO,
+                        "unrealized_pnl_usd": _ZERO,
+                    },
+                )
+                b_entry["closed_trades"] += 1
+                if realized_val > _ZERO:
+                    b_entry["wins"] += 1
+                b_entry["realized_pnl_usd"] += realized_val
+        if idx < 250:
+            enriched_trades.append(item)
 
     regime_attribution: list[dict[str, Any]] = []
     for reg_key, pnls in sorted(regime_buckets.items()):
@@ -470,11 +519,40 @@ def build_arena_cohort_detail_payload(
             }
         )
 
+    score_band_attribution: list[dict[str, Any]] = []
+    for b_key in SCORE_BAND_ORDER:
+        bucket = score_buckets.get(b_key)
+        if not bucket:
+            continue
+        closed_n = int(bucket["closed_trades"])
+        wins_n = int(bucket["wins"])
+        real_usd = bucket["realized_pnl_usd"].quantize(_Q2, rounding=ROUND_HALF_EVEN)
+        unreal_usd = bucket["unrealized_pnl_usd"].quantize(_Q2, rounding=ROUND_HALF_EVEN)
+        net_usd = (real_usd + unreal_usd).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+        wr_band = (
+            ((Decimal(wins_n) / Decimal(closed_n)) * _HUNDRED).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+            if closed_n > 0
+            else None
+        )
+        score_band_attribution.append(
+            {
+                "score_band": b_key,
+                "open_trades": int(bucket["open_trades"]),
+                "closed_trades": closed_n,
+                "wins": wins_n,
+                "win_rate_pct": str(wr_band) if wr_band is not None else None,
+                "realized_pnl_usd": str(real_usd),
+                "unrealized_pnl_usd": str(unreal_usd),
+                "net_pnl_usd": str(net_usd),
+            }
+        )
+
     return {
         "as_of_utc": ref_now.isoformat(),
         "cohort": cohort,
         "summary": summary_row,
         "daily_nav": daily_nav,
         "regime_attribution": regime_attribution,
+        "score_band_attribution": score_band_attribution,
         "trades": enriched_trades,
     }

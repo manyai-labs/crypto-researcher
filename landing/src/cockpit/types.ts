@@ -760,5 +760,15 @@ export interface ArenaCohortDetailResponse {
     win_rate_pct: string;
     net_pnl_usd: string;
   }>;
+  score_band_attribution?: Array<{
+    score_band: string;
+    open_trades: number;
+    closed_trades: number;
+    wins: number;
+    win_rate_pct: string | null;
+    realized_pnl_usd: string;
+    unrealized_pnl_usd: string;
+    net_pnl_usd: string;
+  }>;
   trades: ArenaTradeItem[];
 }

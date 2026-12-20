@@ -54,14 +54,14 @@ def test_hft_maker_hard_rejected_and_immutable_config_monotonic_trials(tmp_path:
         )
 
     cohorts = ensure_wave1_cohorts_registered(store)
-    assert len(cohorts) == 7
-    # 4 TAKER_SWING cohorts (C0, C1, C2, C3) -> N_trials == 4; benchmarks (B0..B2) do not inflate N_trials
-    assert store.get_arena_cumulative_trials() == 4
+    assert len(cohorts) == 8
+    # 5 TAKER_SWING cohorts (C0, C1, C2, C3, C4) -> N_trials == 5; benchmarks (B0..B2) do not inflate N_trials
+    assert store.get_arena_cumulative_trials() == 5
 
     # Idempotent re-registration with identical config succeeds
     c0_again = ensure_wave1_cohorts_registered(store)
-    assert len(c0_again) == 7
-    assert store.get_arena_cumulative_trials() == 4
+    assert len(c0_again) == 8
+    assert store.get_arena_cumulative_trials() == 5
 
     # Mutating config on an existing cohort_id is rejected
     with pytest.raises(ValueError, match="immutable config_sha256"):
@@ -76,7 +76,7 @@ def test_hft_maker_hard_rejected_and_immutable_config_monotonic_trials(tmp_path:
     # Retiring a cohort is terminal and NEVER decrements N_trials
     retired = store.update_strategy_cohort_status("c2-feys-varclock", "RETIRED")
     assert retired["status"] == "RETIRED"
-    assert store.get_arena_cumulative_trials() == 4
+    assert store.get_arena_cumulative_trials() == 5
     with pytest.raises(ValueError, match="cannot be reactivated"):
         store.update_strategy_cohort_status("c2-feys-varclock", "SHADOW_ACTIVE")
 
@@ -218,7 +218,7 @@ def test_shared_tape_arena_scan_isolation_triggers_nav_and_quarantine_recovery(t
         now=t0,
     )
     scan_out = run_arena_scan_pass(store, tape, now=t0)
-    assert scan_out["cohorts_evaluated"] == 7
+    assert scan_out["cohorts_evaluated"] == 8
     assert scan_out["errors"] == {}
 
     # Hard Isolation Invariant: live trade_journal MUST remain 100% untouched (0 rows)
@@ -256,7 +256,7 @@ def test_shared_tape_arena_scan_isolation_triggers_nav_and_quarantine_recovery(t
         btc_regime="RISK_ON_BULL",
         now=t0 + timedelta(hours=3),
     )
-    assert nav_res["cohorts_snapshotted"] == 7
+    assert nav_res["cohorts_snapshotted"] == 8
     ov = build_arena_overview_payload(
         store,
         mark_prices={"BTC": Decimal("91000"), "ETH": Decimal("3050"), "DRAGCOIN": Decimal("107"), "JUMPSHORT": Decimal("49")},
@@ -373,8 +373,8 @@ def test_arena_api_public_read_and_admin_write_guards_and_pg_parity(
     r_ov = client.get("/api/arena/overview")
     assert r_ov.status_code == 200
     body = r_ov.json()
-    assert body["n_trials_cumulative"] == 4
-    assert len(body["leaderboard"]) == 7
+    assert body["n_trials_cumulative"] == 5
+    assert len(body["leaderboard"]) == 8
 
     r_det = client.get("/api/arena/cohorts/c1-le-ou-funding")
     assert r_det.status_code == 200
@@ -534,4 +534,177 @@ def test_arena_coderabbit_hardening_invariants(tmp_path: Path) -> None:
     cap_open = store.list_arena_trades(cohort_id="cap-test", status="OPEN")
     assert len(cap_open) == 1
     assert cap_open[0]["asset_symbol"] == "ETH"
+
+
+def test_wide_net_c4_cohort_score_band_attribution_and_paper_cap_ceilings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Option 2 paper-cap ceilings, C4 wide-net (Score >= 50, no dir cap), and exact score-band attribution."""
+    from crux.opportunities.paper_trader import (
+        DEFAULT_PAPER_MIN_SCORE,
+        get_paper_max_open,
+        get_paper_max_same_direction,
+        get_paper_min_score,
+    )
+
+    # 1. Verify raised main-book env ceilings while rejecting out-of-range values
+    monkeypatch.setenv("CRUX_PAPER_MAX_OPEN", "25")
+    assert get_paper_max_open() == 25
+    monkeypatch.setenv("CRUX_PAPER_MAX_OPEN", "99")
+    assert get_paper_max_open() == 50
+
+    monkeypatch.setenv("CRUX_PAPER_MAX_SAME_DIR", "10")
+    assert get_paper_max_same_direction() == 10
+    monkeypatch.setenv("CRUX_PAPER_MAX_SAME_DIR", "99")
+    assert get_paper_max_same_direction() == 30
+
+    monkeypatch.setenv("CRUX_PAPER_MIN_SCORE", "45")
+    assert get_paper_min_score() == Decimal("45")
+    monkeypatch.setenv("CRUX_PAPER_MIN_SCORE", "35")
+    assert get_paper_min_score() == DEFAULT_PAPER_MIN_SCORE
+
+    # 2. Verify C4 opens all directional setups >= 50 (including >4 same-direction) while ignoring WATCH & <50
+    store = BiTemporalStore(tmp_path / "arena_c4.db")
+    t0 = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    markets = {
+        "BTC": _mk_market("BTC", "90000"),
+        "C84": _mk_market("C84", "100"),
+        "C76": _mk_market("C76", "100"),
+        "C72": _mk_market("C72", "100"),
+        "C64": _mk_market("C64", "100"),
+        "C53": _mk_market("C53", "100"),
+        "C51": _mk_market("C51", "100"),
+        "C48": _mk_market("C48", "100"),
+        "CWATCH": _mk_market("CWATCH", "100"),
+    }
+    setups = [
+        {
+            "setup_id": f"OPP-{sym}",
+            "asset_symbol": sym,
+            "display_name": sym,
+            "direction": direction,
+            "primary_engine": "hl_whales",
+            "score": score,
+            "horizon": "3d",
+            "reference_price_usd": "100",
+            "created_at_utc": t0.isoformat(),
+            "resolve_at_utc": (t0 + timedelta(days=3)).isoformat(),
+            "invalidation": {"condition": "below $94" if direction == "LONG" else "above $106"},
+            "metrics": {"invalidation_buffer_pct": "6.0"},
+        }
+        for sym, direction, score in (
+            ("C84", "LONG", "84.0"),
+            ("C76", "LONG", "76.0"),
+            ("C72", "LONG", "72.0"),
+            ("C64", "LONG", "64.0"),
+            ("C53", "LONG", "53.0"),
+            ("C51", "SHORT", "51.0"),
+            ("C48", "LONG", "48.0"),  # < 50 -> skipped even by C4
+            ("CWATCH", "WATCH", "82.0"),  # WATCH -> skipped by all
+        )
+    ]
+
+    tape = build_shared_market_tape(
+        store,
+        all_hl_markets=markets,
+        setups=setups,
+        btc_price_usd=Decimal("90000"),
+        btc_regime="CHOP_NEUTRAL",
+        now=t0,
+    )
+    out = run_arena_scan_pass(store, tape, now=t0)
+    assert out["errors"] == {}
+
+    c0_syms = {t["asset_symbol"] for t in store.list_arena_trades(cohort_id="control-v3", status="OPEN")}
+    c4_open = store.list_arena_trades(cohort_id="c4-all-signals-50", status="OPEN")
+    c4_syms = {t["asset_symbol"] for t in c4_open}
+
+    # C0 only opens >= 75
+    assert c0_syms == {"C84", "C76"}
+    # C4 opens all 6 directional >= 50 setups (5 LONGs proving enforce_dir_cap=False + 1 SHORT), skips C48 & CWATCH
+    assert c4_syms == {"C84", "C76", "C72", "C64", "C53", "C51"}
+    by_sym = {t["asset_symbol"]: t for t in c4_open}
+    assert by_sym["C84"]["decision_meta"]["score_band"] == "80+"
+    assert by_sym["C72"]["decision_meta"]["score_band"] == "70-74"
+    assert by_sym["C53"]["decision_meta"]["score_band"] == "50-59"
+
+    # Close C72 as a win (+$100 - $1.20 fee = +$98.80) and C53 as a loss (-$60 - $1.20 fee = -$61.20)
+    store.close_arena_trade_with_status(
+        by_sym["C72"]["trade_id"],
+        exit_price_usd=Decimal("110"),
+        fee_usd=Decimal("1.20"),
+        exit_reason="TARGET_HIT",
+        closed_at_utc=t0 + timedelta(hours=2),
+    )
+    store.close_arena_trade_with_status(
+        by_sym["C53"]["trade_id"],
+        exit_price_usd=Decimal("94"),
+        fee_usd=Decimal("1.20"),
+        exit_reason="STOP_HIT",
+        closed_at_utc=t0 + timedelta(hours=2),
+    )
+
+    # Also test backward-compatible legacy trade with only raw_score (no score_band key) in 75-79
+    legacy_tr = store.open_arena_trade(
+        cohort_id="c4-all-signals-50",
+        asset_symbol="LEGACY",
+        direction="LONG",
+        entry_price_usd=Decimal("100"),
+        size_usd=Decimal("1000"),
+        decision_meta={"raw_score": "77.5"},
+        opened_at_utc=t0 + timedelta(hours=1),
+    )
+    store.close_arena_trade_with_status(
+        legacy_tr["trade_id"],
+        exit_price_usd=Decimal("105"),
+        fee_usd=Decimal("1.20"),
+        exit_reason="TARGET_HIT",
+        closed_at_utc=t0 + timedelta(hours=3),
+    )
+
+    marks = {
+        "BTC": Decimal("90000"),
+        "C84": Decimal("108"),  # +$80 unrealized
+        "C76": Decimal("100"),
+        "C64": Decimal("100"),
+        "C51": Decimal("100"),
+    }
+    det = build_arena_cohort_detail_payload(
+        store,
+        "c4-all-signals-50",
+        mark_prices=marks,
+        now=t0 + timedelta(hours=4),
+    )
+    assert det is not None
+    bands = {row["score_band"]: row for row in det["score_band_attribution"]}
+    assert list(bands.keys()) == ["80+", "75-79", "70-74", "60-69", "50-59"]
+
+    assert bands["80+"]["open_trades"] == 1
+    assert bands["80+"]["closed_trades"] == 0
+    assert bands["80+"]["win_rate_pct"] is None
+    assert bands["80+"]["unrealized_pnl_usd"] == "80.00"
+    assert bands["80+"]["net_pnl_usd"] == "80.00"
+
+    assert bands["75-79"]["open_trades"] == 1
+    assert bands["75-79"]["closed_trades"] == 1
+    assert bands["75-79"]["wins"] == 1
+    assert bands["75-79"]["win_rate_pct"] == "100.0"
+    assert bands["75-79"]["realized_pnl_usd"] == "48.80"
+
+    assert bands["70-74"]["closed_trades"] == 1
+    assert bands["70-74"]["wins"] == 1
+    assert bands["70-74"]["win_rate_pct"] == "100.0"
+    assert bands["70-74"]["net_pnl_usd"] == "98.80"
+
+    assert bands["50-59"]["open_trades"] == 1
+    assert bands["50-59"]["closed_trades"] == 1
+    assert bands["50-59"]["wins"] == 0
+    assert bands["50-59"]["win_rate_pct"] == "0.0"
+    assert bands["50-59"]["realized_pnl_usd"] == "-61.20"
+
+    # Benchmarks (B0) with no setup scores return empty score_band_attribution cleanly
+    b0_det = build_arena_cohort_detail_payload(store, "b0-btc-hodl", mark_prices=marks, now=t0 + timedelta(hours=4))
+    assert b0_det is not None
+    assert b0_det["score_band_attribution"] == []
+
 
