@@ -27,6 +27,7 @@ from ..security.ssrf import safe_http_get
 from .evm_proxy_admin_audit import run_evm_proxy_admin_audit
 from .exit_liquidity_audit import run_exit_liquidity_audit
 from .github_governance_audit import run_github_governance_audit
+from .lvr_lp_audit import run_lvr_lp_audit
 from .protocol_economics_audit import run_protocol_economics_audit
 from .solana_mint_authority_audit import run_solana_mint_authority_audit
 
@@ -219,6 +220,11 @@ async def run_sandbox_protocol_audit(
     r_ec, d_ec = await run_protocol_economics_audit(entry)
     receipts.extend(r_ec)
     discrepancies.extend(d_ec)
+
+    r_lvr, d_lvr = await run_lvr_lp_audit(entry)
+    if r_lvr is not None:
+        receipts.append(r_lvr)
+    discrepancies.extend(d_lvr)
 
     r_lq, d_lq = await run_exit_liquidity_audit(entry)
     receipts.append(r_lq)

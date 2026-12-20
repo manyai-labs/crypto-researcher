@@ -54,14 +54,14 @@ def test_hft_maker_hard_rejected_and_immutable_config_monotonic_trials(tmp_path:
         )
 
     cohorts = ensure_wave1_cohorts_registered(store)
-    assert len(cohorts) == 6
-    # 3 TAKER_SWING cohorts (C0, C1, C2) -> N_trials == 3; benchmarks (B0..B2) do not inflate N_trials
-    assert store.get_arena_cumulative_trials() == 3
+    assert len(cohorts) == 7
+    # 4 TAKER_SWING cohorts (C0, C1, C2, C3) -> N_trials == 4; benchmarks (B0..B2) do not inflate N_trials
+    assert store.get_arena_cumulative_trials() == 4
 
     # Idempotent re-registration with identical config succeeds
     c0_again = ensure_wave1_cohorts_registered(store)
-    assert len(c0_again) == 6
-    assert store.get_arena_cumulative_trials() == 3
+    assert len(c0_again) == 7
+    assert store.get_arena_cumulative_trials() == 4
 
     # Mutating config on an existing cohort_id is rejected
     with pytest.raises(ValueError, match="immutable config_sha256"):
@@ -76,7 +76,7 @@ def test_hft_maker_hard_rejected_and_immutable_config_monotonic_trials(tmp_path:
     # Retiring a cohort is terminal and NEVER decrements N_trials
     retired = store.update_strategy_cohort_status("c2-feys-varclock", "RETIRED")
     assert retired["status"] == "RETIRED"
-    assert store.get_arena_cumulative_trials() == 3
+    assert store.get_arena_cumulative_trials() == 4
     with pytest.raises(ValueError, match="cannot be reactivated"):
         store.update_strategy_cohort_status("c2-feys-varclock", "SHADOW_ACTIVE")
 
@@ -218,7 +218,7 @@ def test_shared_tape_arena_scan_isolation_triggers_nav_and_quarantine_recovery(t
         now=t0,
     )
     scan_out = run_arena_scan_pass(store, tape, now=t0)
-    assert scan_out["cohorts_evaluated"] == 6
+    assert scan_out["cohorts_evaluated"] == 7
     assert scan_out["errors"] == {}
 
     # Hard Isolation Invariant: live trade_journal MUST remain 100% untouched (0 rows)
@@ -256,7 +256,7 @@ def test_shared_tape_arena_scan_isolation_triggers_nav_and_quarantine_recovery(t
         btc_regime="RISK_ON_BULL",
         now=t0 + timedelta(hours=3),
     )
-    assert nav_res["cohorts_snapshotted"] == 6
+    assert nav_res["cohorts_snapshotted"] == 7
     ov = build_arena_overview_payload(
         store,
         mark_prices={"BTC": Decimal("91000"), "ETH": Decimal("3050"), "DRAGCOIN": Decimal("107"), "JUMPSHORT": Decimal("49")},
@@ -373,8 +373,8 @@ def test_arena_api_public_read_and_admin_write_guards_and_pg_parity(
     r_ov = client.get("/api/arena/overview")
     assert r_ov.status_code == 200
     body = r_ov.json()
-    assert body["n_trials_cumulative"] == 3
-    assert len(body["leaderboard"]) == 6
+    assert body["n_trials_cumulative"] == 4
+    assert len(body["leaderboard"]) == 7
 
     r_det = client.get("/api/arena/cohorts/c1-le-ou-funding")
     assert r_det.status_code == 200

@@ -17,6 +17,7 @@ _DECIMAL_STRICT_PATHS: tuple[Path, ...] = (
     Path("src/crux/dashboard/analytics.py"),
     Path("src/crux/ledger/scoring.py"),
     Path("src/crux/ledger/oracle_templates.py"),
+    Path("src/crux/verifiers/lvr_lp_audit.py"),
 )
 
 

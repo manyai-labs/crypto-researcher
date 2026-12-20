@@ -605,6 +605,88 @@ class FeysVarClockSizingStrategy:
         return _default_exit_levels(order, entry_price_usd)
 
 
+class LvrDefiTrapStrategy:
+    """C3 (`arXiv:2208.06046v6+2305.14604v3+2508.02971v1`): Single-factor -10 pt LVR trap penalty on DeFi LONGs over C0."""
+
+    strategy_key = "lvr_defi_trap"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        cfg = cohort_row.get("config") or {}
+        penalty_pts = to_decimal(cfg.get("lvr_long_penalty_pts"), default=Decimal("10.0"))
+
+        def _lvr_eval(
+            sym: str,
+            norm_dir: str,
+            raw_score: Decimal,
+            setup: dict[str, Any],
+            cur_tape: SharedMarketTape,
+        ) -> tuple[Decimal, dict[str, Any]] | None:
+            _ = sym
+            if norm_dir != "LONG":
+                return raw_score, {"lvr_trap_applied": False}
+
+            slug = str(setup.get("protocol_slug") or "").strip().lower()
+            raw_m = setup.get("metrics")
+            metrics_map: dict[str, Any] = raw_m if isinstance(raw_m, dict) else {}
+            is_bleeding = (slug in cur_tape.lvr_bleeding_slugs) or (
+                str(metrics_map.get("lvr_bleeding_flag") or "").strip().lower() == "true"
+            )
+            if not is_bleeding:
+                return raw_score, {"lvr_trap_applied": False}
+
+            penalized = max(_ZERO, raw_score - penalty_pts).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+            meta: dict[str, Any] = {
+                "lvr_trap_applied": True,
+                "lvr_penalty_pts": str(penalty_pts),
+            }
+            if slug and slug in cur_tape.lvr_net_yield_by_slug:
+                meta["lvr_net_lp_yield_apr_pct"] = str(cur_tape.lvr_net_yield_by_slug[slug])
+            elif metrics_map.get("lvr_net_lp_yield_apr_pct") is not None:
+                meta["lvr_net_lp_yield_apr_pct"] = str(metrics_map["lvr_net_lp_yield_apr_pct"])
+            return penalized, meta
+
+        return _select_control_candidates(
+            tape=tape,
+            open_trades=open_trades,
+            cohort_row=cohort_row,
+            store=store,
+            enforce_dir_cap=True,
+            score_override_fn=_lvr_eval,
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        return to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (tape, cohort_row)
+        return _default_exit_levels(order, entry_price_usd)
+
+
 _STRATEGY_REGISTRY: dict[str, ArenaStrategy] = {
     "control_v3": ControlV3Strategy(),
     "btc_buy_hold": BtcBuyHoldBenchmark(),
@@ -612,6 +694,7 @@ _STRATEGY_REGISTRY: dict[str, ArenaStrategy] = {
     "random_sign": RandomSignBenchmark(),
     "le_ou_funding": LeOuFundingStrategy(),
     "feys_varclock_sizing": FeysVarClockSizingStrategy(),
+    "lvr_defi_trap": LvrDefiTrapStrategy(),
 }
 
 
@@ -683,6 +766,26 @@ WAVE1_COHORT_SPECS: tuple[dict[str, Any], ...] = (
             "min_weight": "0.03",
             "max_weight": "0.15",
             "max_portfolio_qv_ratio": "0.018",
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "c3-lvr-defi-trap",
+        "display_name": "C3: LVR DeFi Trap Filter",
+        "paper_ref": "arXiv:2208.06046v6+2305.14604v3+2508.02971v1",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "lvr_defi_trap",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "flat_size_usd": "1000.00",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "max_same_direction": 4,
+            "stop_cooldown_hours": 48,
+            "lvr_long_penalty_pts": "10.0",
             "roundtrip_cost_bps": "12.0",
         },
     },

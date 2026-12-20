@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
+from ..dashboard.analytics import build_lvr_audit_summary, load_protocol_receipts
 from ..opportunities.universe import HyperliquidPerpMarket, to_decimal
 from ..storage.factory import CruxStore
 
@@ -36,6 +38,9 @@ class SharedMarketTape:
     # Timestamp-keyed (`ts_utc` ISO hour -> 1h fractional return) so cross-asset covariance aligns strictly on common intervals
     hourly_returns_by_coin: dict[str, dict[str, Decimal]] = field(default_factory=dict)
     mark_prices: dict[str, Decimal] = field(default_factory=dict)
+    # Verified LVR bleeding flags from local `lvr_lp_audit.py` receipts (0 extra HTTP calls)
+    lvr_bleeding_slugs: frozenset[str] = field(default_factory=frozenset)
+    lvr_net_yield_by_slug: dict[str, Decimal] = field(default_factory=dict)
 
 
 def build_shared_market_tape(
@@ -47,6 +52,7 @@ def build_shared_market_tape(
     btc_regime: str = "CHOP_NEUTRAL",
     now: datetime | None = None,
     funding_lookback_days: int = 14,
+    vault_dir: Path | None = None,
 ) -> SharedMarketTape:
     """Assemble `SharedMarketTape` strictly from already-fetched scan data + local DB (0 extra HTTP calls)."""
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -108,6 +114,26 @@ def build_shared_market_tape(
                 keep_keys = sorted(coin_rets)[-72:]
                 hourly_rets[coin] = {k: coin_rets[k] for k in keep_keys}
 
+    lvr_bleeding: set[str] = set()
+    lvr_net_map: dict[str, Decimal] = {}
+    if vault_dir is not None:
+        slugs_in_setups = {
+            str(s.get("protocol_slug") or "").strip().lower()
+            for s in setups
+            if s.get("protocol_slug")
+        }
+        for slug in sorted(slugs_in_setups):
+            try:
+                rcpts = load_protocol_receipts(vault_dir, slug)
+                lvr_sum = build_lvr_audit_summary(rcpts, now=ref_now, require_fresh=True)
+                if lvr_sum is not None:
+                    net_val = to_decimal(lvr_sum.get("net_lp_yield_apr_pct"), default=Decimal("0"))
+                    lvr_net_map[slug] = net_val
+                    if lvr_sum.get("lvr_bleeding_flag"):
+                        lvr_bleeding.add(slug)
+            except Exception:
+                continue
+
     return SharedMarketTape(
         scanned_at_utc=ref_now,
         btc_price_usd=btc_px,
@@ -117,4 +143,6 @@ def build_shared_market_tape(
         funding_history_by_coin=funding_hist,
         hourly_returns_by_coin=hourly_rets,
         mark_prices=marks,
+        lvr_bleeding_slugs=frozenset(lvr_bleeding),
+        lvr_net_yield_by_slug=lvr_net_map,
     )

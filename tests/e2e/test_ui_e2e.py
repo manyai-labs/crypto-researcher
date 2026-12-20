@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shutil
 import socket
 import threading
 import time
@@ -17,6 +19,7 @@ import uvicorn
 from playwright.sync_api import Route, expect, sync_playwright
 
 from crux.dashboard.app import create_dashboard_app
+from crux.registry import load_registry
 from crux.schemas.opportunity import (
     HorizonBucket,
     InvalidationRule,
@@ -27,6 +30,7 @@ from crux.schemas.opportunity import (
     SignalEngine,
 )
 from crux.storage.bitemporal import BiTemporalStore
+from crux.verifiers.lvr_lp_audit import run_lvr_lp_audit
 
 
 def _find_free_port() -> int:
@@ -287,8 +291,41 @@ def live_dashboard_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Gener
     for setup in seeded_setups:
         store.upsert_opportunity_setup(setup)
 
+    tmp_vault = tmp_path / "crux-vault"
+    shutil.copytree(Path("crux-vault"), tmp_vault)
+    reg = load_registry(tmp_vault)
+    lvr_rcpt, lvr_discs = asyncio.run(
+        run_lvr_lp_audit(
+            reg["uniswap"],
+            pools_override=[
+                {
+                    "pool": "e2e-uni-v3-eth-usdc",
+                    "project": "uniswap-v3",
+                    "chain": "Ethereum",
+                    "symbol": "WETH-USDC",
+                    "tvlUsd": "45000000",
+                    "apyBase": "3.20",
+                    "apyReward": "18.00",
+                    "poolMeta": "0.05%",
+                    "stablecoin": False,
+                    "ilRisk": "yes",
+                    "exposure": "multi",
+                }
+            ],
+            vol_override={"ETH": Decimal("0.80")},
+        )
+    )
+    if lvr_rcpt is not None:
+        u_rcpt_dir = tmp_vault / "protocols" / "uniswap" / "receipts"
+        u_rcpt_dir.mkdir(parents=True, exist_ok=True)
+        (u_rcpt_dir / f"{lvr_rcpt.receipt_id}.json").write_text(lvr_rcpt.model_dump_json(indent=2), encoding="utf-8")
+        if lvr_discs:
+            d_path = tmp_vault / "protocols" / "uniswap" / "discrepancies.jsonl"
+            existing = d_path.read_text(encoding="utf-8") if d_path.exists() else ""
+            d_path.write_text(existing + "\n".join(d.model_dump_json() for d in lvr_discs) + "\n", encoding="utf-8")
+
     app = create_dashboard_app(
-        vault_dir=Path("crux-vault"),
+        vault_dir=tmp_vault,
         ledger_path=tmp_path / "ledger.jsonl",
         db_path=db_path,
         shadow_db_path=tmp_path / "shadow.db",
@@ -495,6 +532,9 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
 
         page.locator("[data-testid='risk-subtab-research']").click()
         page.wait_for_selector("#p-name:not(:has-text('Loading'))", timeout=10000)
+        page.locator("button:has-text('Uniswap')").first.click()
+        page.wait_for_selector("#p-name:has-text('Uniswap')", timeout=10000)
+        page.wait_for_selector("[data-testid='lvr-forensic-card']:has-text('LP BLEEDING LVR')", timeout=10000)
         page.locator("#btn-inspect-proof").click()
         page.wait_for_selector("#proof-drawer.open", timeout=5000)
         assert page.locator("#proof-drawer").get_attribute("aria-hidden") == "false"
@@ -520,12 +560,13 @@ def test_dashboard_e2e_navigation_drawer_portfolio_and_responsive_viewports(live
         page.locator("[data-testid='btn-run-backtest']").click()
         page.wait_for_selector("[data-testid='backtest-panel']:has-text('Out-of-Sample Calibrated')", timeout=10000)
 
-        # 7b. Surface 4 (Paper Strategy Arena): Normalized $10K chart, 6 Wave 1 cohorts, Noise Guardrail & Drawer
+        # 7b. Surface 4 (Paper Strategy Arena): Normalized $10K chart, 7 Wave 1 cohorts (incl. C3 LVR), Noise Guardrail & Drawer
         page.locator("[data-testid='nav-surface-arena']").click()
         page.wait_for_selector("[data-testid='surface-arena']", state="visible", timeout=10000)
         page.wait_for_selector("[data-testid='arena-equity-chart'] canvas", timeout=10000)
         page.wait_for_selector("[data-testid='arena-leaderboard-table'] tbody tr", timeout=10000)
-        assert page.locator("[data-testid='arena-leaderboard-table'] tbody tr").count() == 6
+        assert page.locator("[data-testid='arena-leaderboard-table'] tbody tr").count() == 7
+        page.wait_for_selector("[data-testid='arena-row-c3-lvr-defi-trap']:has-text('CALIBRATING / NOISE')", timeout=10000)
         page.wait_for_selector("[data-testid='arena-row-c1-le-ou-funding']:has-text('CALIBRATING / NOISE')", timeout=10000)
         page.locator("[data-testid='arena-row-c1-le-ou-funding']").click()
         page.wait_for_selector("[data-testid='arena-cohort-drawer']:has-text('arXiv:2605.06405v1')", timeout=10000)
