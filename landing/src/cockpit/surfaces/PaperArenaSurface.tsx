@@ -194,6 +194,14 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
   const [drawerCohortId, setDrawerCohortId] = useState<string | null>(null);
   const [drawerDetail, setDrawerDetail] = useState<ArenaCohortDetailResponse | null>(null);
   const [drawerLoading, setDrawerLoading] = useState(false);
+  const drawerReqGenRef = useRef<number>(0);
+
+  const closeDrawer = useCallback(() => {
+    drawerReqGenRef.current += 1;
+    setDrawerCohortId(null);
+    setDrawerDetail(null);
+    setDrawerLoading(false);
+  }, []);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -215,23 +223,28 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
   useEffect(() => {
     if (!drawerCohortId) return;
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setDrawerCohortId(null);
+      if (ev.key === 'Escape') closeDrawer();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drawerCohortId]);
+  }, [drawerCohortId, closeDrawer]);
 
   const openDrawer = useCallback(async (cohortId: string) => {
+    const reqGen = ++drawerReqGenRef.current;
     setDrawerCohortId(cohortId);
     setDrawerDetail(null);
     setDrawerLoading(true);
     try {
       const det = await apiFetch<ArenaCohortDetailResponse>(`/api/arena/cohorts/${encodeURIComponent(cohortId)}`);
+      if (reqGen !== drawerReqGenRef.current) return;
       setDrawerDetail(det);
     } catch (err) {
+      if (reqGen !== drawerReqGenRef.current) return;
       onToast(err instanceof Error ? err.message : 'Failed to load cohort detail');
     } finally {
-      setDrawerLoading(false);
+      if (reqGen === drawerReqGenRef.current) {
+        setDrawerLoading(false);
+      }
     }
   }, [onToast]);
 
@@ -450,7 +463,14 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
                   ].join(' ')}
                 >
                   <td className="px-4 py-3">
-                    <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openDrawer(row.cohort_id);
+                      }}
+                      className="flex w-full items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+                    >
                       <span
                         className="h-2.5 w-2.5 shrink-0 rounded-full"
                         style={{ backgroundColor: cohortColor(row.cohort_id, idx) }}
@@ -461,7 +481,7 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
                           {row.paper_ref ?? row.strategy_key} · {row.n_trades_open} open / {row.n_trades_closed} closed
                         </div>
                       </div>
-                    </div>
+                    </button>
                   </td>
                   <td className="px-3 py-3 font-mono text-[11.5px] tabular-nums text-[#b6c0d2]">
                     <div>{row.soak_days}d · {row.regimes_covered} reg</div>
@@ -530,7 +550,7 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
       {drawerCohortId ? (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-xs"
-          onClick={() => setDrawerCohortId(null)}
+          onClick={closeDrawer}
         >
           <aside
             data-testid="arena-cohort-drawer"
@@ -549,7 +569,7 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
               </div>
               <button
                 type="button"
-                onClick={() => setDrawerCohortId(null)}
+                onClick={closeDrawer}
                 aria-label="Close cohort drawer"
                 className="rounded-lg border border-white/[0.10] p-1.5 text-[#8d99ae] hover:text-white"
               >

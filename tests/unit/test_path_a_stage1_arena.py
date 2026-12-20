@@ -16,6 +16,7 @@ from crux.arena.protocol import validate_arena_paradigm
 from crux.arena.runner import (
     ensure_wave1_cohorts_registered,
     evaluate_open_arena_triggers,
+    reconcile_pending_arena_funding,
     run_arena_scan_pass,
     snapshot_arena_daily_nav,
     sync_arena_quarantine_recovery,
@@ -115,6 +116,24 @@ def test_le_ou_funding_model_and_feys_varclock_sizing_decimal_math() -> None:
         hourly_returns_by_coin={"MEME": high_vol_rets},
     )
     assert Decimal("300.00") <= res_high.size_usd < res_low.size_usd <= Decimal("1500.00")
+
+    # Adversarial PSD covariance test (CodeRabbit #1): opposite ±0.0001 returns on A/B + missing C/D MUST stay strictly > 0!
+    alt_a = {f"2026-12-10T0{i}:00:00Z": Decimal("0.0001") if i % 2 == 0 else Decimal("-0.0001") for i in range(6)}
+    alt_b = {k: -v for k, v in alt_a.items()}
+    adv_open = [
+        {"asset_symbol": "A", "direction": "LONG", "size_usd": "1000", "remaining_size_usd": "1000"},
+        {"asset_symbol": "B", "direction": "LONG", "size_usd": "1000", "remaining_size_usd": "1000"},
+        {"asset_symbol": "C", "direction": "SHORT", "size_usd": "1000", "remaining_size_usd": "1000"},
+    ]
+    adv_res = compute_feys_varclock_size(
+        candidate_symbol="D",
+        candidate_direction="SHORT",
+        equity_usd=Decimal("10000"),
+        open_trades=adv_open,
+        hourly_returns_by_coin={"A": alt_a, "B": alt_b},
+    )
+    assert adv_res.portfolio_qv_before > Decimal("0")
+    assert adv_res.portfolio_qv_after > Decimal("0")
 
     # Correlated open stack shrinks candidate size and eventually hits QV cap
     heavy_open = [
@@ -247,8 +266,26 @@ def test_shared_tape_arena_scan_isolation_triggers_nav_and_quarantine_recovery(t
     assert c1_row["is_noise_locked"] is True
     assert c1_row["verdict"] == "CALIBRATING / NOISE"
 
-    # Arena quarantine recovery unblocks SHADOW_ONLY only after 8+ post-quarantine profitable C0 closes
+    # Arena quarantine recovery: profitable PRE-quarantine closes + 7 post-quarantine closes MUST stay SHADOW_ONLY;
+    # 8th post-quarantine close unlocks!
     q_ts = t0 + timedelta(hours=5)
+    for pre_i in range(4):
+        pre_ot = store.open_arena_trade(
+            cohort_id="control-v3",
+            asset_symbol=f"PRE{pre_i}",
+            direction="SHORT",
+            entry_price_usd=Decimal("100"),
+            size_usd=Decimal("1000"),
+            primary_engine="hl_whales",
+            opened_at_utc=q_ts - timedelta(hours=10 + pre_i),
+        )
+        store.close_arena_trade_with_status(
+            pre_ot["trade_id"],
+            exit_price_usd=Decimal("90"),
+            fee_usd=Decimal("1.20"),
+            exit_reason="TARGET_HIT",
+            closed_at_utc=q_ts - timedelta(hours=8 + pre_i),
+        )
     store.upsert_engine_leg_policy(
         engine="hl_whales",
         direction="SHORT",
@@ -261,7 +298,7 @@ def test_shared_tape_arena_scan_isolation_triggers_nav_and_quarantine_recovery(t
         updated_at_utc=q_ts,
     )
     assert store.is_engine_leg_shadow_only("hl_whales", "SHORT") is True
-    for idx in range(8):
+    for idx in range(7):
         ot = store.open_arena_trade(
             cohort_id="control-v3",
             asset_symbol=f"REC{idx}",
@@ -278,6 +315,27 @@ def test_shared_tape_arena_scan_isolation_triggers_nav_and_quarantine_recovery(t
             exit_reason="TARGET_HIT",
             closed_at_utc=q_ts + timedelta(hours=2 + idx),
         )
+    # 7 post-quarantine + 4 pre-quarantine MUST still remain SHADOW_ONLY!
+    assert sync_arena_quarantine_recovery(store, now=q_ts + timedelta(hours=15)) == []
+    assert store.is_engine_leg_shadow_only("hl_whales", "SHORT") is True
+
+    # 8th post-quarantine profitable close unlocks recovery cleanly
+    ot8 = store.open_arena_trade(
+        cohort_id="control-v3",
+        asset_symbol="REC7",
+        direction="SHORT",
+        entry_price_usd=Decimal("100"),
+        size_usd=Decimal("1000"),
+        primary_engine="hl_whales",
+        opened_at_utc=q_ts + timedelta(hours=9),
+    )
+    store.close_arena_trade_with_status(
+        ot8["trade_id"],
+        exit_price_usd=Decimal("94"),
+        fee_usd=Decimal("1.20"),
+        exit_reason="TARGET_HIT",
+        closed_at_utc=q_ts + timedelta(hours=10),
+    )
     rec = sync_arena_quarantine_recovery(store, now=q_ts + timedelta(hours=20))
     assert len(rec) == 1
     assert store.is_engine_leg_shadow_only("hl_whales", "SHORT") is False
@@ -347,3 +405,133 @@ def test_arena_api_public_read_and_admin_write_guards_and_pg_parity(
         "def upsert_arena_daily_nav",
     ):
         assert token in pg_src
+
+
+def test_arena_coderabbit_hardening_invariants(tmp_path: Path) -> None:
+    """Regressions for PR #26 CodeRabbit findings: pre-entry marks, TP1 stop preserve, newest-N NAV, incomplete marks & reconcile."""
+    store = BiTemporalStore(tmp_path / "arena_cr.db")
+    t0 = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    ensure_wave1_cohorts_registered(store, now=t0)
+
+    # 1. Pre-entry WS mark (observed before opened_at_utc) MUST NOT stop out newly opened trade
+    tr = store.open_arena_trade(
+        cohort_id="control-v3",
+        asset_symbol="SOL",
+        direction="LONG",
+        entry_price_usd=Decimal("110"),
+        invalidation_price_usd=Decimal("103"),
+        tp1_price_usd=Decimal("117"),
+        target_price_usd=Decimal("124"),
+        size_usd=Decimal("1000"),
+        opened_at_utc=t0,
+    )
+    stale_res = asyncio.run(
+        evaluate_open_arena_triggers(
+            store=store,
+            mark_prices={"SOL": Decimal("100")},  # Below stop 103, but observed 2s BEFORE entry!
+            mark_timestamps={"SOL": t0 - timedelta(seconds=2)},
+            now=t0,
+        )
+    )
+    assert stale_res["auto_closed"] == 0
+    still_open = store.get_arena_trade(tr["trade_id"])
+    assert still_open is not None and still_open["status"] == "OPEN"
+
+    # 2. Incomplete marks fail-closed: snapshot_arena_daily_nav refuses to persist partial NAV when SOL mark is missing
+    inc_snap = snapshot_arena_daily_nav(store, mark_prices={"BTC": Decimal("90000")}, now=t0 + timedelta(hours=1))
+    assert inc_snap["valuation_complete"] is False
+    assert "control-v3" in inc_snap["incomplete_cohorts"]
+    assert "SOL" in inc_snap["incomplete_cohorts"]["control-v3"]
+    assert store.list_arena_daily_nav(cohort_id="control-v3") == []
+
+    # 3. Booking TP1 preserves an already tighter stop (LONG entry 110, tightened stop 115 stays 115, NOT 110.28!)
+    store.update_arena_trailing_state(tr["trade_id"], new_stop_price_usd=Decimal("115"), stop_ratchet_stage="TRAILING")
+    tp1_row, applied = store.record_arena_tp1_partial(tr["trade_id"], tp1_fill_price_usd=Decimal("118"), hit_at_utc=t0 + timedelta(hours=2))
+    assert applied is True
+    assert Decimal(str(tp1_row["invalidation_price_usd"])) == Decimal("115")
+
+    # 4. Closed-trade funding reconciliation updates funding_usd & realized_pnl_usd atomically after backfill
+    closed_tr, ok = store.close_arena_trade_with_status(
+        tr["trade_id"],
+        exit_price_usd=Decimal("120"),
+        fee_usd=Decimal("0.60"),
+        funding_usd=Decimal("0.00"),
+        exit_reason="TARGET_HIT",
+        funding_reconcile_pending=True,
+        closed_at_utc=t0 + timedelta(hours=3),
+    )
+    assert ok is True
+    assert closed_tr["decision_meta"].get("funding_reconcile_pending") is True
+    old_pnl = Decimal(str(closed_tr["realized_pnl_usd"]))
+    # Seed settled funding for the 3 elapsed hours -> -$2.50 total (2h at $1000 * 0.001 + 1h post-TP1 at $500 * 0.001)
+    store.upsert_hl_funding_history(
+        [
+            {"ts_utc": t0 + timedelta(hours=1), "coin": "SOL", "funding_1h_rate": "0.0010", "source": "settled"},
+            {"ts_utc": t0 + timedelta(hours=2), "coin": "SOL", "funding_1h_rate": "0.0010", "source": "settled"},
+            {"ts_utc": t0 + timedelta(hours=3), "coin": "SOL", "funding_1h_rate": "0.0010", "source": "settled"},
+        ]
+    )
+    reconciled_n = asyncio.run(reconcile_pending_arena_funding(store, sync_settled_funding=False))
+    assert reconciled_n == 1
+    after_rec = store.get_arena_trade(tr["trade_id"])
+    assert after_rec is not None
+    assert after_rec["funding_usd"] == "-2.50"
+    assert Decimal(str(after_rec["realized_pnl_usd"])) == old_pnl - Decimal("2.50")
+    assert after_rec["decision_meta"].get("funding_reconciled") is True
+
+    # 5. list_arena_daily_nav(limit=2) returns the NEWEST 2 days in chronological ascending order
+    for d_off, eq in ((1, "10000.00"), (2, "10500.00"), (3, "11000.00"), (4, "12100.00")):
+        store.upsert_arena_daily_nav(
+            cohort_id="control-v3",
+            day_utc=f"2026-12-0{d_off}",
+            equity_usd=Decimal(eq),
+            daily_return_pct=Decimal("1.0"),
+            realized_pnl_usd=Decimal("0.00"),
+            unrealized_pnl_usd=Decimal("0.00"),
+        )
+    newest2 = store.list_arena_daily_nav(cohort_id="control-v3", limit=2)
+    assert [r["day_utc"] for r in newest2] == ["2026-12-03", "2026-12-04"]
+
+    # 6. Unmarked higher-scoring setup MUST NOT steal capacity from lower-scoring marked setup (#14)
+    store.register_strategy_cohort(
+        cohort_id="cap-test",
+        display_name="Cap Test",
+        paradigm="TAKER_SWING",
+        strategy_key="control_v3",
+        config={"min_score": "75", "flat_size_usd": "1000", "max_open": 1, "alert_reserve": 0, "max_same_direction": 1},
+        registered_at_utc=t0,
+    )
+    tape_cap = build_shared_market_tape(
+        store,
+        all_hl_markets={"ETH": _mk_market("ETH", "3000")},
+        setups=[
+            {
+                "setup_id": "UNMARKED-HI",
+                "asset_symbol": "GHOST",  # Not in mark_prices!
+                "display_name": "Ghost",
+                "direction": "LONG",
+                "primary_engine": "hl_whales",
+                "score": "92.0",
+                "reference_price_usd": "10",
+                "created_at_utc": t0.isoformat(),
+                "resolve_at_utc": (t0 + timedelta(days=3)).isoformat(),
+            },
+            {
+                "setup_id": "MARKED-LO",
+                "asset_symbol": "ETH",
+                "display_name": "Ethereum",
+                "direction": "LONG",
+                "primary_engine": "hl_whales",
+                "score": "78.0",
+                "reference_price_usd": "3000",
+                "created_at_utc": t0.isoformat(),
+                "resolve_at_utc": (t0 + timedelta(days=3)).isoformat(),
+            },
+        ],
+        now=t0,
+    )
+    run_arena_scan_pass(store, tape_cap, now=t0)
+    cap_open = store.list_arena_trades(cohort_id="cap-test", status="OPEN")
+    assert len(cap_open) == 1
+    assert cap_open[0]["asset_symbol"] == "ETH"
+

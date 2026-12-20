@@ -90,6 +90,7 @@ def compute_cohort_mark_to_market(
     total_funding_usd = Decimal("0.00")
     open_trades: list[dict[str, Any]] = []
     closed_trades: list[dict[str, Any]] = []
+    missing_mark_symbols: list[str] = []
 
     for tr in trades:
         if tr["status"] == "CLOSED":
@@ -116,6 +117,8 @@ def compute_cohort_mark_to_market(
                 )
                 if u_usd is not None:
                     unrealized_usd += u_usd
+            elif rem_sz > _ZERO:
+                missing_mark_symbols.append(sym)
             open_fund = compute_trade_accrued_funding_detail(
                 store=store, trade=tr, until_utc=ref_now, settled_only=True
             )["funding_usd"]
@@ -134,6 +137,8 @@ def compute_cohort_mark_to_market(
         "cumulative_funding_usd": total_funding_usd.quantize(_Q2, rounding=ROUND_HALF_EVEN),
         "open_trades": open_trades,
         "closed_trades": closed_trades,
+        "missing_mark_symbols": sorted(set(missing_mark_symbols)),
+        "valuation_complete": len(missing_mark_symbols) == 0,
     }
 
 
@@ -158,6 +163,7 @@ def run_arena_scan_pass(
             errors[cid] = str(exc)
             continue
 
+        opened_by_cohort[cid] = 0
         try:
             mtm = compute_cohort_mark_to_market(store, cohort, mark_prices=tape.mark_prices, now=ref_now)
             open_trades = list(mtm["open_trades"])
@@ -168,7 +174,6 @@ def run_arena_scan_pass(
                 cohort_row=cohort,
                 store=store,
             )
-            opened_count = 0
             for order in orders:
                 sym = order.asset_symbol.strip().upper()
                 entry_px = tape.mark_prices.get(sym)
@@ -212,8 +217,7 @@ def run_arena_scan_pass(
                         continue
                     raise
                 open_trades.append(created)
-                opened_count += 1
-            opened_by_cohort[cid] = opened_count
+                opened_by_cohort[cid] += 1
         except Exception as exc:
             errors[cid] = f"{type(exc).__name__}: {str(exc)[:140]}"
 
@@ -225,15 +229,54 @@ def run_arena_scan_pass(
     }
 
 
+async def reconcile_pending_arena_funding(
+    store: CruxStore,
+    *,
+    sync_settled_funding: bool = True,
+) -> int:
+    """Backfill and atomically reconcile settled hourly HL funding on any closed Arena trades marked pending."""
+    closed = store.list_arena_trades(status="CLOSED", limit=0)
+    reconciled = 0
+    for tr in closed:
+        meta = tr.get("decision_meta") or {}
+        if not meta.get("funding_reconcile_pending"):
+            continue
+        open_dt = _parse_iso_utc(tr.get("opened_at_utc"))
+        close_dt = _parse_iso_utc(tr.get("closed_at_utc"))
+        if open_dt is None or close_dt is None:
+            continue
+        sym = str(tr["asset_symbol"]).upper()
+        if sync_settled_funding:
+            try:
+                await ensure_settled_hl_funding_history(store, sym, opened_at_utc=open_dt, until_utc=close_dt)
+            except Exception:
+                continue
+        detail = compute_trade_accrued_funding_detail(store=store, trade=tr, until_utc=close_dt, settled_only=True)
+        if detail["is_complete"]:
+            store.reconcile_arena_trade_funding(str(tr["trade_id"]), funding_usd=detail["funding_usd"])
+            reconciled += 1
+    return reconciled
+
+
 async def evaluate_open_arena_triggers(
     *,
     store: CruxStore,
     mark_prices: dict[str, Decimal],
+    mark_timestamps: dict[str, datetime] | None = None,
     sync_settled_funding_on_close: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Run shared execution physics (stop/TP1/TP2/horizon + 3-stage ratchet + 0.25% deadband) on OPEN arena_trades."""
+    """Run shared execution physics (stop/TP1/TP2/horizon + 3-stage ratchet + 0.25% deadband) on OPEN arena_trades.
+
+    Rejects any mark observed strictly before a trade's `opened_at_utc` to prevent stale pre-entry WS ticks
+    from stopping out newly opened positions.
+    """
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if sync_settled_funding_on_close:
+        try:
+            await reconcile_pending_arena_funding(store, sync_settled_funding=True)
+        except Exception:
+            pass
     open_trades = store.list_arena_trades(status="OPEN", limit=0)
     if not open_trades or not mark_prices:
         return {"checked": len(open_trades), "auto_closed": 0, "tp1_partials": 0, "ratchet_updates": 0}
@@ -254,6 +297,11 @@ async def evaluate_open_arena_triggers(
         sym = str(trade["asset_symbol"]).upper()
         live_px = mark_prices.get(sym)
         if live_px is None or live_px <= _ZERO:
+            continue
+        open_dt = _parse_iso_utc(trade.get("opened_at_utc"))
+        quote_ts = mark_timestamps.get(sym) if mark_timestamps is not None else ref_now
+        if quote_ts is not None and open_dt is not None and quote_ts < open_dt:
+            # Never trigger stop/target/ratchet from a quote observed before the position opened (#9)
             continue
         side = str(trade["direction"]).upper()
         entry_px = to_decimal(trade.get("entry_price_usd"), default=_ZERO)
@@ -361,15 +409,16 @@ async def evaluate_open_arena_triggers(
 
         # Close trade (always includes 12 bps taker fee + settled hourly HL funding)
         fee_usd = ((rem_size_d * PAPER_ROUNDTRIP_COST_BPS) / Decimal("10000")).quantize(_Q2, rounding=ROUND_HALF_EVEN)
-        open_dt = _parse_iso_utc(trade.get("opened_at_utc"))
         if sync_settled_funding_on_close and open_dt is not None:
             try:
                 await ensure_settled_hl_funding_history(store, sym, opened_at_utc=open_dt, until_utc=ref_now)
             except Exception:
                 pass
-        accrued_fund = compute_trade_accrued_funding_detail(
+        funding_detail = compute_trade_accrued_funding_detail(
             store=store, trade=trade, until_utc=ref_now, settled_only=True
-        )["funding_usd"]
+        )
+        accrued_fund = funding_detail["funding_usd"]
+        funding_pending = sync_settled_funding_on_close and not funding_detail["is_complete"]
         _, raw_pnl_usd = compute_trade_pnl_decimal(
             direction=side,
             entry_price_usd=entry_px,
@@ -402,6 +451,7 @@ async def evaluate_open_arena_triggers(
             fee_usd=fee_usd,
             funding_usd=accrued_fund,
             exit_reason=reason_code,
+            funding_reconcile_pending=funding_pending,
         )
         if closed_ok:
             auto_closed += 1
@@ -498,29 +548,35 @@ def snapshot_arena_daily_nav(
     ensure_wave1_cohorts_registered(store, now=ref_now)
     cohorts = store.list_strategy_cohorts()
 
-    # Compute BTC daily return from B0 buy-and-hold NAV history if available
+    # Compute BTC daily return from B0 buy-and-hold NAV history if available & completely marked
     btc_daily_ret: Decimal | None = None
     b0_cohort = next((c for c in cohorts if c["cohort_id"] == "b0-btc-hodl"), None)
     if b0_cohort is not None:
         b0_mtm = compute_cohort_mark_to_market(store, b0_cohort, mark_prices=mark_prices, now=ref_now)
-        b0_hist = [r for r in store.list_arena_daily_nav(cohort_id="b0-btc-hodl", limit=365) if r["day_utc"] < day_utc]
-        prev_b0_eq = (
-            to_decimal(b0_hist[-1]["equity_usd"], default=b0_mtm["starting_equity_usd"])
-            if b0_hist
-            else b0_mtm["starting_equity_usd"]
-        )
-        if prev_b0_eq > _ZERO:
-            btc_daily_ret = (((b0_mtm["equity_usd"] - prev_b0_eq) / prev_b0_eq) * Decimal("100")).quantize(
-                Decimal("0.0001"), rounding=ROUND_HALF_EVEN
+        if b0_mtm["valuation_complete"]:
+            b0_hist = [r for r in store.list_arena_daily_nav(cohort_id="b0-btc-hodl", limit=0) if r["day_utc"] < day_utc]
+            prev_b0_eq = (
+                to_decimal(b0_hist[-1]["equity_usd"], default=b0_mtm["starting_equity_usd"])
+                if b0_hist
+                else b0_mtm["starting_equity_usd"]
             )
+            if prev_b0_eq > _ZERO:
+                btc_daily_ret = (((b0_mtm["equity_usd"] - prev_b0_eq) / prev_b0_eq) * Decimal("100")).quantize(
+                    Decimal("0.0001"), rounding=ROUND_HALF_EVEN
+                )
 
     written: list[dict[str, Any]] = []
+    incomplete_cohorts: dict[str, list[str]] = {}
     for cohort in cohorts:
         if cohort["status"] == "RETIRED":
             continue
         cid = str(cohort["cohort_id"])
         mtm = compute_cohort_mark_to_market(store, cohort, mark_prices=mark_prices, now=ref_now)
-        hist = [r for r in store.list_arena_daily_nav(cohort_id=cid, limit=365) if r["day_utc"] < day_utc]
+        if not mtm["valuation_complete"]:
+            # Fail-closed: never persist partial/corrupted NAV when any OPEN position lacks a live mark (#5)
+            incomplete_cohorts[cid] = list(mtm["missing_mark_symbols"])
+            continue
+        hist = [r for r in store.list_arena_daily_nav(cohort_id=cid, limit=0) if r["day_utc"] < day_utc]
         prev_eq = (
             to_decimal(hist[-1]["equity_usd"], default=mtm["starting_equity_usd"])
             if hist
@@ -563,4 +619,10 @@ def snapshot_arena_daily_nav(
         written.append(nav_row)
 
     recovered = sync_arena_quarantine_recovery(store, now=ref_now)
-    return {"day_utc": day_utc, "cohorts_snapshotted": len(written), "quarantine_recovered": recovered}
+    return {
+        "day_utc": day_utc,
+        "cohorts_snapshotted": len(written),
+        "incomplete_cohorts": incomplete_cohorts,
+        "valuation_complete": len(incomplete_cohorts) == 0,
+        "quarantine_recovered": recovered,
+    }

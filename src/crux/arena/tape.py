@@ -11,6 +11,18 @@ from ..opportunities.universe import HyperliquidPerpMarket, to_decimal
 from ..storage.factory import CruxStore
 
 
+def _parse_utc_dt(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class SharedMarketTape:
     """Read-only point-in-time market snapshot shared across every active Arena cohort."""
@@ -21,7 +33,8 @@ class SharedMarketTape:
     all_hl_markets: dict[str, HyperliquidPerpMarket]
     setups: tuple[dict[str, Any], ...]
     funding_history_by_coin: dict[str, tuple[Decimal, ...]] = field(default_factory=dict)
-    hourly_returns_by_coin: dict[str, tuple[Decimal, ...]] = field(default_factory=dict)
+    # Timestamp-keyed (`ts_utc` ISO hour -> 1h fractional return) so cross-asset covariance aligns strictly on common intervals
+    hourly_returns_by_coin: dict[str, dict[str, Decimal]] = field(default_factory=dict)
     mark_prices: dict[str, Decimal] = field(default_factory=dict)
 
 
@@ -44,7 +57,6 @@ def build_shared_market_tape(
     }
     btc_px = btc_price_usd if (btc_price_usd is not None and btc_price_usd > Decimal("0")) else marks.get("BTC")
 
-    # Collect coins referenced by candidate setups + open Arena positions + BTC
     relevant_coins: set[str] = {"BTC"}
     for s in setups:
         sym = str(s.get("asset_symbol") or "").strip().upper()
@@ -60,7 +72,7 @@ def build_shared_market_tape(
 
     since_dt = ref_now - timedelta(days=max(1, funding_lookback_days))
     funding_hist: dict[str, tuple[Decimal, ...]] = {}
-    hourly_rets: dict[str, tuple[Decimal, ...]] = {}
+    hourly_rets: dict[str, dict[str, Decimal]] = {}
     for coin in sorted(relevant_coins):
         rows = store.list_hl_funding_history(
             coin,
@@ -70,26 +82,31 @@ def build_shared_market_tape(
             settled_only=True,
         )
         rates: list[Decimal] = []
-        price_series: list[Decimal] = []
+        price_points: list[tuple[datetime, Decimal]] = []
         for r in rows:
             rate_d = to_decimal(r.get("funding_1h_rate"), default=Decimal("0"))
             if rate_d.is_finite():
                 rates.append(rate_d)
             mp_raw = r.get("mark_price_usd")
-            if mp_raw:
+            bar_dt = _parse_utc_dt(r.get("ts_utc"))
+            if mp_raw and bar_dt is not None:
                 mp_d = to_decimal(mp_raw, default=Decimal("0"))
                 if mp_d > Decimal("0"):
-                    price_series.append(mp_d)
+                    price_points.append((bar_dt, mp_d))
         if rates:
             funding_hist[coin] = tuple(rates)
-        if len(price_series) >= 3:
-            rets: list[Decimal] = []
-            for idx in range(1, len(price_series)):
-                prev_px = price_series[idx - 1]
-                if prev_px > Decimal("0"):
-                    rets.append((price_series[idx] - prev_px) / prev_px)
-            if rets:
-                hourly_rets[coin] = tuple(rets[-72:])
+        if len(price_points) >= 3:
+            # Compute strictly consecutive 1-hour returns keyed by ending UTC hour timestamp
+            coin_rets: dict[str, Decimal] = {}
+            for idx in range(1, len(price_points)):
+                prev_dt, prev_px = price_points[idx - 1]
+                cur_dt, cur_px = price_points[idx]
+                if int((cur_dt - prev_dt).total_seconds()) == 3600 and prev_px > Decimal("0"):
+                    coin_rets[cur_dt.strftime("%Y-%m-%dT%H:00:00Z")] = (cur_px - prev_px) / prev_px
+            if coin_rets:
+                # Keep newest 72 timestamp-aligned hourly intervals
+                keep_keys = sorted(coin_rets)[-72:]
+                hourly_rets[coin] = {k: coin_rets[k] for k in keep_keys}
 
     return SharedMarketTape(
         scanned_at_utc=ref_now,

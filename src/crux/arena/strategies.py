@@ -155,20 +155,14 @@ def _select_control_candidates(
         ):
             continue
 
-        # Forward-only entry price gate (Gate V5.1)
+        # Forward-only entry price gate (Gate V5.1): require live tape mark BEFORE reserving slot capacity (#14)
         live_px = tape.mark_prices.get(sym)
+        if live_px is None or live_px <= _ZERO:
+            continue
         created_dt = _parse_iso_utc(setup.get("created_at_utc"))
-        if live_px is not None and live_px > _ZERO:
-            use_setup_levels = (
-                created_dt is not None and (ref_now - created_dt) <= timedelta(minutes=MAX_FALLBACK_REF_AGE_MINUTES)
-            )
-        else:
-            if created_dt is not None and (ref_now - created_dt) > timedelta(minutes=MAX_FALLBACK_REF_AGE_MINUTES):
-                continue
-            ref_px = to_decimal(setup.get("reference_price_usd"), default=_ZERO)
-            if ref_px <= _ZERO:
-                continue
-            use_setup_levels = True
+        use_setup_levels = (
+            created_dt is not None and (ref_now - created_dt) <= timedelta(minutes=MAX_FALLBACK_REF_AGE_MINUTES)
+        )
 
         inv_obj = setup.get("invalidation")
         inv_cond = str(inv_obj.get("condition") or "") if isinstance(inv_obj, dict) else None

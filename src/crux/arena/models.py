@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
@@ -152,29 +152,96 @@ def _sample_std_decimal(series: Sequence[Decimal]) -> Decimal:
     return var.sqrt() if var > _ZERO else _ZERO
 
 
-def _shrunk_correlation_decimal(
-    xs: Sequence[Decimal],
-    ys: Sequence[Decimal],
+def _normalize_return_map(
+    raw: Mapping[str, Decimal] | Sequence[Decimal] | None,
+) -> dict[str, Decimal]:
+    if raw is None:
+        return {}
+    if isinstance(raw, Mapping):
+        return {
+            str(k): v
+            for k, v in raw.items()
+            if isinstance(v, Decimal) and v.is_finite()
+        }
+    return {
+        f"__seq_{idx:04d}": v
+        for idx, v in enumerate(raw)
+        if isinstance(v, Decimal) and v.is_finite()
+    }
+
+
+def _build_joint_psd_covariance(
     *,
-    shrinkage: Decimal = Decimal("0.25"),
-) -> Decimal:
-    """Diagonal-shrunk Pearson correlation in pure Decimal (guarantees PSD stability)."""
-    n = min(len(xs), len(ys))
-    if n < 6:
-        # Conservative positive correlation prior when hourly return overlap is short
-        return Decimal("0.55")
-    x_s = xs[-n:]
-    y_s = ys[-n:]
-    mx = sum(x_s, _ZERO) / Decimal(n)
-    my = sum(y_s, _ZERO) / Decimal(n)
-    vx = sum(((x - mx) ** 2 for x in x_s), _ZERO)
-    vy = sum(((y - my) ** 2 for y in y_s), _ZERO)
-    if vx <= Decimal("1e-18") or vy <= Decimal("1e-18"):
-        return Decimal("0.35")
-    cov = sum(((x_s[i] - mx) * (y_s[i] - my) for i in range(n)), _ZERO)
-    raw_rho = cov / (vx * vy).sqrt()
-    clamped = max(Decimal("-0.95"), min(Decimal("0.95"), raw_rho))
-    return (clamped * (_ONE - shrinkage)).quantize(_Q4, rounding=ROUND_HALF_EVEN)
+    assets: Sequence[str],
+    vols_by_asset: Mapping[str, Decimal],
+    return_maps_by_asset: Mapping[str, dict[str, Decimal]],
+    shrinkage_lambda: Decimal = Decimal("0.35"),
+    factor_corr_prior: Decimal = Decimal("0.45"),
+) -> dict[tuple[str, str], Decimal]:
+    """Construct a mathematically guaranteed strictly positive-definite joint daily covariance matrix.
+
+    Decomposition:
+      Sigma = (1 - lambda) * blkdiag(Sigma_gram_A, diag(sigma_U^2)) + lambda * Sigma_factor
+    where:
+      - `A` is the subset of assets sharing >= 6 common UTC return timestamps, so `Sigma_gram_A = (24/(T-1)) R^T R`
+        is an exact Gram matrix (guaranteed PSD).
+      - `U = assets \\ A` has diagonal variances `sigma_i^2` (strictly PD).
+      - `Sigma_factor = rho_prior * v v^T + (1 - rho_prior) * diag(sigma^2)` (strictly PD for all `q != 0`).
+    Therefore `q^T Sigma q > 0` holds for EVERY non-zero portfolio vector `q` and every missing-history pattern.
+    """
+    unique_assets = list(dict.fromkeys(assets))
+    lam = max(Decimal("0.05"), min(Decimal("0.95"), shrinkage_lambda))
+    one_minus_lam = _ONE - lam
+    rho = max(_ZERO, min(Decimal("0.90"), factor_corr_prior))
+
+    # Determine aligned block A sharing >= 6 exact common timestamps
+    candidates_with_hist = [a for a in unique_assets if len(return_maps_by_asset.get(a, {})) >= 6]
+    aligned_assets: list[str] = []
+    common_ts: list[str] = []
+    if candidates_with_hist:
+        ts_sets = [set(return_maps_by_asset[a].keys()) for a in candidates_with_hist]
+        shared = set.intersection(*ts_sets)
+        if len(shared) >= 6:
+            aligned_assets = candidates_with_hist
+            common_ts = sorted(shared)
+
+    # Exact daily Gram covariance on aligned block A
+    gram_cov: dict[tuple[str, str], Decimal] = {}
+    if aligned_assets and len(common_ts) >= 6:
+        t_count = len(common_ts)
+        t_dec = Decimal(t_count)
+        denom = Decimal(t_count - 1)
+        scale_daily = Decimal("24")
+        centered: dict[str, list[Decimal]] = {}
+        for a in aligned_assets:
+            rmap = return_maps_by_asset[a]
+            vals = [rmap[ts] for ts in common_ts]
+            mu = sum(vals, _ZERO) / t_dec
+            centered[a] = [v - mu for v in vals]
+        for a in aligned_assets:
+            ca = centered[a]
+            for b in aligned_assets:
+                cb = centered[b]
+                gram_cov[(a, b)] = (sum((ca[i] * cb[i] for i in range(t_count)), _ZERO) / denom) * scale_daily
+
+    aligned_set = set(aligned_assets)
+    joint_cov: dict[tuple[str, str], Decimal] = {}
+    for a in unique_assets:
+        va = vols_by_asset[a]
+        for b in unique_assets:
+            vb = vols_by_asset[b]
+            # Component 1: PSD Gram on aligned block A, diagonal sigma^2 on U, zero cross-block
+            if a in aligned_set and b in aligned_set:
+                comp1 = gram_cov[(a, b)]
+            elif a == b:
+                comp1 = va * va
+            else:
+                comp1 = _ZERO
+            # Component 2: Strictly PD single-factor covariance across full universe A U U
+            comp2 = (va * va) if a == b else (rho * va * vb)
+            joint_cov[(a, b)] = (one_minus_lam * comp1) + (lam * comp2)
+
+    return joint_cov
 
 
 def compute_feys_varclock_size(
@@ -183,7 +250,7 @@ def compute_feys_varclock_size(
     candidate_direction: str,
     equity_usd: Decimal,
     open_trades: Sequence[dict[str, Any]],
-    hourly_returns_by_coin: dict[str, Sequence[Decimal]],
+    hourly_returns_by_coin: Mapping[str, Mapping[str, Decimal] | Sequence[Decimal]],
     fallback_daily_vol_by_coin: dict[str, Decimal] | None = None,
     gamma: Decimal = Decimal("2.5"),
     target_vol_budget: Decimal = Decimal("0.0055"),  # ~0.55% daily equity risk target per trade
@@ -194,19 +261,22 @@ def compute_feys_varclock_size(
 ) -> FeysVarClockResult:
     """Compute Feys variance-clock position size & certainty-equivalent risk haircut (`arXiv:2606.01477v1`).
 
-    Replaces flat $1,000 sizing with equity-proportional volatility & covariance-aware budgeting:
-      w_i* = clip(E_t * target_vol_budget / (sigma_i * sqrt(1 + rho_book_i^+)), min_w * E_t, max_w * E_t)
-    subject to portfolio quadratic variation cap `(gamma / 2) * q^T Sigma q <= max_portfolio_qv_ratio * E_t`.
+    Uses a jointly strictly positive-definite covariance matrix over common-timestamp returns + single-factor prior
+    so `q^T Sigma q >= 0` holds unconditionally even when return histories are missing or misaligned.
     """
     eq = max(Decimal("100.00"), equity_usd)
     sym = candidate_symbol.strip().upper()
     cand_sign = Decimal("-1") if "SHORT" in candidate_direction.strip().upper() else _ONE
     sqrt24 = Decimal("24").sqrt()
 
+    norm_returns: dict[str, dict[str, Decimal]] = {
+        k.strip().upper(): _normalize_return_map(v) for k, v in hourly_returns_by_coin.items()
+    }
+
     def _daily_vol(coin: str) -> Decimal:
-        rets = hourly_returns_by_coin.get(coin)
-        if rets and len(rets) >= 6:
-            h_std = _sample_std_decimal(rets)
+        rmap = norm_returns.get(coin)
+        if rmap and len(rmap) >= 6:
+            h_std = _sample_std_decimal(list(rmap.values()))
             if h_std > Decimal("0.0005"):
                 return max(Decimal("0.015"), min(Decimal("0.25"), h_std * sqrt24))
         if fallback_daily_vol_by_coin and coin in fallback_daily_vol_by_coin:
@@ -215,38 +285,38 @@ def compute_feys_varclock_size(
                 return max(Decimal("0.015"), min(Decimal("0.25"), fb))
         return Decimal("0.055")  # 5.5% realistic daily alt perp vol fallback
 
-    sigma_i = _daily_vol(sym)
-
     # Signed notional vector q_k for currently open positions
-    open_vec: list[tuple[str, Decimal, Decimal]] = []  # (coin, signed_notional_usd, daily_vol)
+    open_vec: list[tuple[str, Decimal]] = []  # (coin, signed_notional_usd)
+    all_assets: list[str] = [sym]
     for tr in open_trades:
         o_sym = str(tr.get("asset_symbol") or "").strip().upper()
         o_sz = Decimal(str(tr.get("remaining_size_usd") or tr.get("size_usd") or "0"))
         if not o_sym or o_sz <= _ZERO:
             continue
         o_sign = Decimal("-1") if "SHORT" in str(tr.get("direction") or "").upper() else _ONE
-        open_vec.append((o_sym, o_sign * o_sz, _daily_vol(o_sym)))
+        open_vec.append((o_sym, o_sign * o_sz))
+        if o_sym not in all_assets:
+            all_assets.append(o_sym)
 
-    def _pair_cov(c1: str, v1: Decimal, c2: str, v2: Decimal) -> Decimal:
-        if c1 == c2:
-            return v1 * v1
-        r1 = hourly_returns_by_coin.get(c1, ())
-        r2 = hourly_returns_by_coin.get(c2, ())
-        rho = _shrunk_correlation_decimal(r1, r2)
-        return rho * v1 * v2
+    vols_by_asset = {a: _daily_vol(a) for a in all_assets}
+    cov_matrix = _build_joint_psd_covariance(
+        assets=all_assets,
+        vols_by_asset=vols_by_asset,
+        return_maps_by_asset=norm_returns,
+    )
+    sigma_i = cov_matrix[(sym, sym)].sqrt() if cov_matrix[(sym, sym)] > _ZERO else vols_by_asset[sym]
 
-    # Portfolio daily variance before adding candidate: q^T Sigma q (in USD^2)
+    # Portfolio daily variance before adding candidate: q^T Sigma q (guaranteed >= 0)
     port_var_before = _ZERO
-    for ca, qa, va in open_vec:
-        for cb, qb, vb in open_vec:
-            cov_ab = _pair_cov(ca, va, cb, vb)
-            port_var_before += qa * qb * cov_ab
+    for ca, qa in open_vec:
+        for cb, qb in open_vec:
+            port_var_before += qa * qb * cov_matrix[(ca, cb)]
 
     # Effective correlation of candidate directional exposure with existing book
     cand_book_cov = _ZERO
-    for cb, qb, vb in open_vec:
-        cand_book_cov += cand_sign * qb * _pair_cov(sym, sigma_i, cb, vb)
-    if port_var_before > _ZERO:
+    for cb, qb in open_vec:
+        cand_book_cov += cand_sign * qb * cov_matrix[(sym, cb)]
+    if port_var_before > _ZERO and sigma_i > _ZERO:
         rho_book = cand_book_cov / (sigma_i * port_var_before.sqrt())
         rho_book = max(Decimal("-0.95"), min(Decimal("0.95"), rho_book))
     else:
@@ -259,15 +329,13 @@ def compute_feys_varclock_size(
     max_sz = (eq * max_weight).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
     sized = max(min_sz, min(max_sz, raw_size)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
 
-    # Check portfolio quadratic-variation budget: (gamma / 2) * (q^T Sigma q / E_t) <= max_portfolio_qv_ratio * E_t
-    # Equivalent to: (gamma / 2) * port_var_after / E_t <= max_portfolio_qv_ratio * E_t
     def _ce_haircut_usd(port_var_usd2: Decimal) -> Decimal:
-        # Feys CE risk penalty theta = (gamma / 2) * (q^T Sigma q / E_t) * horizon_days
         return ((gamma / _TWO) * (port_var_usd2 / eq) * horizon_days).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
 
+    cand_var = cov_matrix[(sym, sym)]
+
     def _var_with_size(cand_sz: Decimal) -> Decimal:
-        q_i = cand_sign * cand_sz
-        return port_var_before + (q_i * q_i * sigma_i * sigma_i) + (_TWO * cand_sz * cand_book_cov)
+        return port_var_before + (cand_sz * cand_sz * cand_var) + (_TWO * cand_sz * cand_book_cov)
 
     qv_cap_usd = (eq * max_portfolio_qv_ratio * horizon_days).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
     qv_before_usd = _ce_haircut_usd(port_var_before)

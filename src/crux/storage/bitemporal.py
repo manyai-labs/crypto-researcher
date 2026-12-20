@@ -2583,28 +2583,41 @@ class BiTemporalStore:
             )
         return len(valid_rows)
 
+    def get_live_mark_prices_with_timestamps(
+        self,
+        *,
+        max_age_sec: int = 120,
+        now: datetime | None = None,
+    ) -> dict[str, tuple[Decimal, datetime]]:
+        ref_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = (ref_utc - timedelta(seconds=max(1, max_age_sec))).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT symbol, price_usd, updated_at_utc FROM live_mark_prices WHERE updated_at_utc >= ?",
+                (cutoff,),
+            ).fetchall()
+        out: dict[str, tuple[Decimal, datetime]] = {}
+        for r in rows:
+            try:
+                px = Decimal(str(r["price_usd"]))
+                dt = datetime.fromisoformat(str(r["updated_at_utc"]).replace("Z", "+00:00"))
+                dt = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                if px.is_finite() and px > Decimal("0"):
+                    out[str(r["symbol"]).upper()] = (px, dt)
+            except (InvalidOperation, ValueError):
+                continue
+        return out
+
     def get_live_mark_prices(
         self,
         *,
         max_age_sec: int = 120,
         now: datetime | None = None,
     ) -> dict[str, Decimal]:
-        ref_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        cutoff = (ref_utc - timedelta(seconds=max(1, max_age_sec))).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT symbol, price_usd FROM live_mark_prices WHERE updated_at_utc >= ?",
-                (cutoff,),
-            ).fetchall()
-        out: dict[str, Decimal] = {}
-        for r in rows:
-            try:
-                px = Decimal(str(r["price_usd"]))
-                if px.is_finite() and px > Decimal("0"):
-                    out[str(r["symbol"]).upper()] = px
-            except InvalidOperation:
-                continue
-        return out
+        return {
+            sym: pair[0]
+            for sym, pair in self.get_live_mark_prices_with_timestamps(max_age_sec=max_age_sec, now=now).items()
+        }
 
     def list_open_unlock_setups_for_symbols(
         self,
@@ -3070,7 +3083,20 @@ class BiTemporalStore:
             be_mult = Decimal("0.9975") if norm_dir == "SHORT" else Decimal("1.0025")
             q_prec = Decimal("0.01") if entry_px >= Decimal("100") else (Decimal("0.0001") if entry_px >= Decimal("1") else Decimal("0.000001"))
             be_stop = (entry_px * be_mult).quantize(q_prec, rounding=ROUND_HALF_EVEN)
-            be_stop_str = format(be_stop, "f")
+            # Preserve an already tighter stop atomically (never loosen stop on TP1)
+            cur_stop_raw = trade.get("invalidation_price_usd")
+            final_stop = be_stop
+            if cur_stop_raw:
+                try:
+                    cur_stop = Decimal(str(cur_stop_raw))
+                    if cur_stop > Decimal("0"):
+                        if norm_dir == "LONG" and cur_stop > be_stop:
+                            final_stop = cur_stop
+                        elif norm_dir == "SHORT" and cur_stop < be_stop:
+                            final_stop = cur_stop
+                except InvalidOperation:
+                    pass
+            be_stop_str = format(final_stop, "f")
             if "." in be_stop_str:
                 be_stop_str = be_stop_str.rstrip("0").rstrip(".")
             be_stop_str = be_stop_str or "0"
@@ -3196,6 +3222,7 @@ class BiTemporalStore:
         fee_usd: Decimal | None = None,
         funding_usd: Decimal | None = None,
         exit_reason: str | None = None,
+        funding_reconcile_pending: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         if exit_price_usd <= Decimal("0"):
             raise ValueError("exit_price_usd must be > 0")
@@ -3232,12 +3259,17 @@ class BiTemporalStore:
             )
             if orig_size > Decimal("0"):
                 pnl_pct = ((pnl_usd / orig_size) * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            meta = dict(trade.get("decision_meta") or {})
+            if funding_reconcile_pending:
+                meta["funding_reconcile_pending"] = True
+            else:
+                meta.pop("funding_reconcile_pending", None)
             cur = conn.execute(
                 """
                 UPDATE arena_trades
                 SET status = 'CLOSED', closed_at_utc = ?, exit_price_usd = ?,
                     realized_pnl_pct = ?, realized_pnl_usd = ?, remaining_size_usd = '0.00',
-                    fee_usd = ?, funding_usd = ?, exit_reason = ?
+                    fee_usd = ?, funding_usd = ?, exit_reason = ?, decision_meta_json = ?
                 WHERE trade_id = ? AND status = 'OPEN'
                 """,
                 (
@@ -3248,6 +3280,7 @@ class BiTemporalStore:
                     str(total_fee),
                     str(fund_usd),
                     exit_reason,
+                    json.dumps(meta, sort_keys=True, separators=(",", ":")),
                     trade_id,
                 ),
             )
@@ -3255,6 +3288,65 @@ class BiTemporalStore:
             conn.execute("COMMIT;")
             assert updated is not None
             return self._row_to_arena_trade_dict(updated), (cur.rowcount == 1)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def reconcile_arena_trade_funding(
+        self,
+        trade_id: str,
+        *,
+        funding_usd: Decimal,
+    ) -> dict[str, Any]:
+        """Atomically reconcile exact settled funding onto a CLOSED Arena trade after backfill."""
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT * FROM arena_trades WHERE trade_id = ?", (trade_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                raise KeyError(f"Arena trade '{trade_id}' not found")
+            trade = self._row_to_arena_trade_dict(row)
+            if trade["status"] != "CLOSED":
+                conn.execute("ROLLBACK;")
+                return trade
+            old_fund = Decimal(str(trade["funding_usd"])) if trade.get("funding_usd") is not None else Decimal("0.00")
+            new_fund = funding_usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            delta_fund = new_fund - old_fund
+            old_pnl = Decimal(str(trade["realized_pnl_usd"])) if trade.get("realized_pnl_usd") is not None else Decimal("0.00")
+            new_pnl = (old_pnl + delta_fund).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            orig_size = Decimal(str(trade["size_usd"]))
+            new_pct = (
+                ((new_pnl / orig_size) * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                if orig_size > Decimal("0")
+                else Decimal(str(trade.get("realized_pnl_pct") or "0.00"))
+            )
+            meta = dict(trade.get("decision_meta") or {})
+            meta.pop("funding_reconcile_pending", None)
+            meta["funding_reconciled"] = True
+            conn.execute(
+                """
+                UPDATE arena_trades
+                SET funding_usd = ?, realized_pnl_usd = ?, realized_pnl_pct = ?, decision_meta_json = ?
+                WHERE trade_id = ? AND status = 'CLOSED'
+                """,
+                (
+                    str(new_fund),
+                    str(new_pnl),
+                    str(new_pct),
+                    json.dumps(meta, sort_keys=True, separators=(",", ":")),
+                    trade_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM arena_trades WHERE trade_id = ?", (trade_id,)).fetchone()
+            conn.execute("COMMIT;")
+            assert updated is not None
+            return self._row_to_arena_trade_dict(updated)
         except Exception:
             try:
                 conn.execute("ROLLBACK;")
@@ -3332,16 +3424,46 @@ class BiTemporalStore:
         return self._row_to_arena_nav_dict(row)
 
     def list_arena_daily_nav(self, *, cohort_id: str | None = None, limit: int = 365) -> list[dict[str, Any]]:
+        """Return chronological ascending NAV rows; `limit > 0` selects the newest `limit` days per cohort (`limit=0` unbounded)."""
         with self._connect() as conn:
             if cohort_id:
+                cid = cohort_id.strip().lower()
+                if int(limit) <= 0:
+                    rows = conn.execute(
+                        "SELECT * FROM arena_daily_nav WHERE cohort_id = ? ORDER BY day_utc ASC",
+                        (cid,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM (
+                            SELECT * FROM arena_daily_nav
+                            WHERE cohort_id = ?
+                            ORDER BY day_utc DESC
+                            LIMIT ?
+                        ) sub
+                        ORDER BY day_utc ASC
+                        """,
+                        (cid, int(limit)),
+                    ).fetchall()
+            elif int(limit) <= 0:
                 rows = conn.execute(
-                    "SELECT * FROM arena_daily_nav WHERE cohort_id = ? ORDER BY day_utc ASC LIMIT ?",
-                    (cohort_id.strip().lower(), max(1, int(limit))),
+                    "SELECT * FROM arena_daily_nav ORDER BY day_utc ASC, cohort_id ASC"
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM arena_daily_nav ORDER BY day_utc ASC, cohort_id ASC LIMIT ?",
-                    (max(1, int(limit) * 20),),
+                    """
+                    SELECT cohort_id, day_utc, equity_usd, daily_return_pct, realized_pnl_usd,
+                           unrealized_pnl_usd, cumulative_fees_usd, cumulative_funding_usd,
+                           ce_risk_haircut_usd, btc_daily_return_pct, btc_regime, open_positions, updated_at_utc
+                    FROM (
+                        SELECT *, ROW_NUMBER() OVER (PARTITION BY cohort_id ORDER BY day_utc DESC) AS rn
+                        FROM arena_daily_nav
+                    ) ranked
+                    WHERE rn <= ?
+                    ORDER BY day_utc ASC, cohort_id ASC
+                    """,
+                    (int(limit),),
                 ).fetchall()
         return [self._row_to_arena_nav_dict(r) for r in rows]
 

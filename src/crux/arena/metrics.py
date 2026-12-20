@@ -93,10 +93,11 @@ def _compute_btc_beta_r2(
 
 def _compute_stress_2x_net_pct(
     closed_trades: list[dict[str, Any]],
+    open_trades: list[dict[str, Any]],
     unrealized_usd: Decimal,
     starting_equity_usd: Decimal,
 ) -> Decimal:
-    """Recompute net portfolio return % under 2x slippage stress (+5 bps extra per closed & partial leg)."""
+    """Recompute net portfolio return % under 2x slippage stress (+5 bps extra per closed & booked TP1 partial)."""
     if starting_equity_usd <= _ZERO:
         return Decimal("0.00")
     stressed_realized = _ZERO
@@ -105,6 +106,14 @@ def _compute_stress_2x_net_pct(
         sz = to_decimal(tr.get("size_usd"), default=_ZERO)
         extra_slip = (sz * _SLIPPAGE_STRESS_EXTRA_BPS) / Decimal("10000")
         stressed_realized += pnl - extra_slip
+    for tr in open_trades:
+        if tr.get("tp1_realized_usd") is not None:
+            tp1_pnl = to_decimal(tr.get("tp1_realized_usd"), default=_ZERO)
+            orig_sz = to_decimal(tr.get("size_usd"), default=_ZERO)
+            rem_sz = to_decimal(tr.get("remaining_size_usd"), default=orig_sz)
+            booked_sz = max(_ZERO, orig_sz - rem_sz)
+            extra_slip = (booked_sz * _SLIPPAGE_STRESS_EXTRA_BPS) / Decimal("10000")
+            stressed_realized += tp1_pnl - extra_slip
     return (((stressed_realized + unrealized_usd) / starting_equity_usd) * _HUNDRED).quantize(
         _Q2, rounding=ROUND_HALF_EVEN
     )
@@ -122,7 +131,8 @@ def build_arena_overview_payload(
     marks = mark_prices if mark_prices is not None else store.get_live_mark_prices(max_age_sec=600, now=ref_now)
     cohorts = store.list_strategy_cohorts()
     n_trials_cum = max(1, store.get_arena_cumulative_trials())
-    all_nav = store.list_arena_daily_nav(cohort_id=None, limit=365)
+    # Load full per-cohort NAV histories (limit=0) so peaks, drawdown, regimes & paired stats are never truncated (#3)
+    all_nav = store.list_arena_daily_nav(cohort_id=None, limit=0)
 
     nav_by_cohort: dict[str, list[dict[str, Any]]] = {}
     for row in all_nav:
@@ -203,7 +213,7 @@ def build_arena_overview_payload(
             if closed_tr
             else None
         )
-        stress_2x_pct = _compute_stress_2x_net_pct(closed_tr, mtm["unrealized_pnl_usd"], start_eq)
+        stress_2x_pct = _compute_stress_2x_net_pct(closed_tr, mtm["open_trades"], mtm["unrealized_pnl_usd"], start_eq)
 
         prelim[cid] = {
             "cohort": cohort,
@@ -297,12 +307,13 @@ def build_arena_overview_payload(
                 and paired.mean_daily_diff_pct > _ZERO
             ),
             "beta_stress_dd": (
-                btc_alpha is not None
+                ctrl_info is not None
+                and btc_alpha is not None
                 and btc_alpha > _ZERO
                 and btc_r2 is not None
                 and btc_r2 <= Decimal("0.60")
                 and info["stress_2x_net_pct"] > _ZERO
-                and (ctrl_max_dd <= _ZERO or info["max_drawdown_pct"] <= (ctrl_max_dd * Decimal("1.25")))
+                and info["max_drawdown_pct"] <= (ctrl_max_dd * Decimal("1.25"))
             ),
         }
 
