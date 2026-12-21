@@ -450,9 +450,11 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
               {data.wave2_telemetry.mmhp_evaluated_coins} / {data.wave2_telemetry.mmhp_coins_monitored} coins evaluated
             </div>
             <div className="mt-0.5 truncate text-[11px] text-[#8d99ae]">
-              {data.wave2_telemetry.mmhp_flagged_coins.length > 0
-                ? `Flagged: ${data.wave2_telemetry.mmhp_flagged_coins.join(', ')}`
-                : 'Clean bounded trades WS buffer (0 wash bursts)'}
+              {(data.wave2_telemetry.mmhp_flagged_coins ?? []).length > 0
+                ? `Flagged: ${(data.wave2_telemetry.mmhp_flagged_coins ?? []).join(', ')}`
+                : data.wave2_telemetry.mmhp_evaluated_coins === 0
+                  ? 'Warming up trades WS baseline (≥60s window required)'
+                  : 'Clean bounded trades WS buffer (0 wash bursts)'}
             </div>
           </div>
 

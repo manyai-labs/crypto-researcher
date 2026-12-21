@@ -70,13 +70,44 @@ def test_hl_trades_parser_bounded_ring_buffer_and_mmhp_washburst_model() -> None
     assert parsed[0]["px"] == Decimal("90000.5")
     assert parsed[0]["tid"] == 1001
 
-    # 2. Bounded ring buffer enforces max_coins, max_trades_per_coin, and tid deduplication
-    buf = HyperliquidTradeRingBuffer(max_coins=2, max_trades_per_coin=40, window_sec=900)
+    # 2. Bounded ring buffer enforces max_coins, exact LRU eviction, max_trades_per_coin, window TTL, retain_coins & set_trade_coins
+    buf = HyperliquidTradeRingBuffer(max_coins=2, max_trades_per_coin=35, window_sec=900)
     assert buf.record_trades(parsed) == 1
     assert buf.record_trades(parsed) == 0  # Exact tid dedup!
     buf.record_trades([{"coin": "ETH", "side": "B", "px": Decimal("3000"), "sz": Decimal("1"), "ts_ms": t_base_ms + 500, "tid": 1}])
     buf.record_trades([{"coin": "SOL", "side": "B", "px": Decimal("150"), "sz": Decimal("5"), "ts_ms": t_base_ms + 900, "tid": 2}])
-    assert buf.snapshot_stats()["coins_buffered"] == 2  # Oldest coin (BTC) evicted cleanly
+    assert buf.snapshot_stats()["coins_buffered"] == 2
+    snap_now = datetime.fromtimestamp((t_base_ms + 2000) / 1000, tz=timezone.utc)
+    snap_evicted = buf.snapshot_washburst_scores(now=snap_now)
+    assert set(snap_evicted.keys()) == {"ETH", "SOL"}  # Exactly BTC (oldest) evicted, ETH & SOL survived
+    assert snap_evicted["ETH"]["status"] == "insufficient_trades"
+
+    # Overflow past max_trades_per_coin (35) caps strictly at 35 trades
+    many_sol = [
+        {"coin": "SOL", "side": "B", "px": Decimal("150") + Decimal(i) * Decimal("0.01"), "sz": Decimal("1"), "ts_ms": t_base_ms + 2000 + (i * 5000), "tid": 500 + i}
+        for i in range(50)
+    ]
+    buf.record_trades(many_sol)
+    assert len(buf._buffers["SOL"]) == 35
+
+    # Window TTL expiry drops trades older than window_sec (900s)
+    far_future = datetime.fromtimestamp((t_base_ms + 2_000_000) / 1000, tz=timezone.utc)
+    assert buf.snapshot_washburst_scores(now=far_future) == {}
+
+    # retain_coins drops unsubscribed coins cleanly; set_trade_coins caps & retains
+    buf.retain_coins(["SOL"])
+    assert set(buf._buffers.keys()) == {"SOL"}
+    from crux.worker.hl_ws import HyperliquidMarkStream
+
+    ws_client = HyperliquidMarkStream(max_trade_coins=2)
+    assert ws_client.set_trade_coins(["btc", "ETH", "SOL", "BTC"]) == ["BTC", "ETH"]
+    assert ws_client._desired_trade_coins == {"BTC", "ETH"}
+
+    # ts_ms <= 0 coin initializes _last_updated_ms cleanly without raising on eviction
+    buf_zero = HyperliquidTradeRingBuffer(max_coins=1, max_trades_per_coin=30)
+    buf_zero.record_trades([{"coin": "ZERO", "side": "B", "px": Decimal("1"), "sz": Decimal("1"), "ts_ms": 0, "tid": 1}])
+    buf_zero.record_trades([{"coin": "LIVE", "side": "B", "px": Decimal("1"), "sz": Decimal("1"), "ts_ms": t_base_ms, "tid": 2}])
+    assert set(buf_zero._buffers.keys()) == {"LIVE"}
 
     # 3. <20 trades fails open cleanly (`insufficient_trades`)
     sparse = [{"px": Decimal("100"), "sz": Decimal("1"), "ts_ms": t_base_ms + i * 1000, "tid": i} for i in range(12)]
@@ -84,6 +115,27 @@ def test_hl_trades_parser_bounded_ring_buffer_and_mmhp_washburst_model() -> None
     assert res_sparse.status == "insufficient_trades"
     assert res_sparse.is_wash_burst is False
     assert res_sparse.wash_burst_score == Decimal("0.0")
+
+    # 3b. CodeRabbit Finding #2 regression: 100 uniform equal-price trades over 9.9s MUST fail open (`insufficient_span`),
+    #     and 120 uniform equal-price trades over 120s MUST NOT fabricate a burst (constant arrival rate -> burst_ratio ~ 1)
+    short_uniform = [
+        {"px": Decimal("50000"), "sz": Decimal("0.1"), "ts_ms": t_base_ms + (i * 100), "tid": i}
+        for i in range(100)
+    ]
+    res_short = compute_mmhp_washburst_score(short_uniform)
+    assert res_short.status == "insufficient_span"
+    assert res_short.is_wash_burst is False
+    assert res_short.wash_burst_score == Decimal("0.0")
+
+    steady_uniform = [
+        {"px": Decimal("50000"), "sz": Decimal("0.1"), "ts_ms": t_base_ms + (i * 1000), "tid": i}
+        for i in range(120)
+    ]
+    res_steady = compute_mmhp_washburst_score(steady_uniform)
+    assert res_steady.status == "evaluated"
+    assert res_steady.burst_intensity_ratio < Decimal("2.00")
+    assert res_steady.is_wash_burst is False
+    assert res_steady.wash_burst_score < Decimal("50.0")
 
     # 4. Normal organic trending/moving order flow across 10 minutes stays CLEAN (<50)
     organic = [
@@ -147,6 +199,25 @@ def test_glft_liquidity_cap_and_fodra_drift_exit_levels_decimal_math() -> None:
     assert deep.vetoed is False and mid_vol.vetoed is False
     assert Decimal("350.00") <= mid_vol.size_usd < deep.size_usd <= Decimal("1400.00")
     assert deep.l2_verified is True
+
+    # CodeRabbit Finding #4 regression: fallback sizing (no L2 depth) MUST honor max_size_usd & non-finite Decimal inputs
+    fb_capped = compute_glft_liquidity_cap(
+        base_size_usd=Decimal("1000"),
+        depth_2pct_usd=None,
+        day_volume_usd=Decimal("25000000"),
+        sigma_daily=Decimal("0.045"),
+        min_size_usd=Decimal("350"),
+        max_size_usd=Decimal("500"),
+    )
+    assert fb_capped.vetoed is False
+    assert fb_capped.size_usd == Decimal("500.00")
+    fb_nan = compute_glft_liquidity_cap(
+        base_size_usd=Decimal("NaN"),
+        depth_2pct_usd=Decimal("NaN"),
+        day_volume_usd=Decimal("Infinity"),
+        sigma_daily=Decimal("NaN"),
+    )
+    assert fb_nan.size_usd > Decimal("0")
 
     # 2. Fodra-Labadie drift-tilted exits: aligned uptrend widens TP1/TP2; opposing downtrend tightens TP1/TP2 & trims stop
     aligned_long = compute_fodra_drift_exit_levels(
@@ -435,3 +506,42 @@ def test_stage3_wave2_arena_scan_end_to_end_isolation_and_telemetry(tmp_path: Pa
     assert ov["n_trials_cumulative"] == 8
     assert ov["wave2_telemetry"]["amsa_gate_status"] == "ACTIVE_ALLOCATING"
     assert ov["wave2_telemetry"]["arena_soak_days"] >= 32
+
+    # CodeRabbit Finding #3 regression: 29 completed prior days + today's row (30 NAV rows total) MUST stay WARMUP_NEUTRAL
+    store_29 = BiTemporalStore(tmp_path / "arena_29d.db")
+    t_reg = datetime(2026, 11, 22, 0, 0, tzinfo=timezone.utc)
+    t_day29 = t_reg + timedelta(days=29)
+    ensure_wave1_cohorts_registered(store_29, now=t_reg)
+    for d_i in range(30):  # 29 prior days + today (t_day29)
+        day_str = (t_reg + timedelta(days=d_i)).strftime("%Y-%m-%d")
+        store_29.upsert_arena_daily_nav(
+            cohort_id="control-v3",
+            day_utc=day_str,
+            equity_usd=Decimal("10000.00"),
+            daily_return_pct=Decimal("0.00"),
+            realized_pnl_usd=Decimal("0.00"),
+            unrealized_pnl_usd=Decimal("0.00"),
+            btc_regime="CHOP_NEUTRAL",
+        )
+    tape_29 = build_shared_market_tape(store_29, all_hl_markets=markets, setups=[], now=t_day29)
+    ov_29 = build_arena_overview_payload(store_29, mark_prices={"BTC": Decimal("90000")}, now=t_day29)
+    assert tape_29.arena_soak_days == 29
+    assert ov_29["wave2_telemetry"]["arena_soak_days"] == 29
+    assert ov_29["wave2_telemetry"]["amsa_gate_status"] == "WARMUP_NEUTRAL"
+
+    # CodeRabbit Finding #1 regression: partial failure reading B0 NAV MUST fail closed (0 soak, empty ref trades, 0 benchmark)
+    orig_list_nav = store.list_arena_daily_nav
+
+    def _flaky_nav(*args, **kwargs):
+        if kwargs.get("cohort_id") == "b0-btc-hodl":
+            raise RuntimeError("simulated DB timeout on B0 NAV")
+        return orig_list_nav(*args, **kwargs)
+
+    store.list_arena_daily_nav = _flaky_nav  # type: ignore[method-assign]
+    try:
+        tape_fail = build_shared_market_tape(store, all_hl_markets=markets, setups=setups, btc_regime="RISK_ON_BULL", now=t0)
+        assert tape_fail.arena_soak_days == 0
+        assert tape_fail.amsa_reference_trades == ()
+        assert tape_fail.btc_regime_benchmark_avg_pct == Decimal("0.00")
+    finally:
+        store.list_arena_daily_nav = orig_list_nav  # type: ignore[method-assign]

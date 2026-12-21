@@ -25,6 +25,26 @@ def _parse_utc_dt(raw: Any) -> datetime | None:
         return None
 
 
+def compute_completed_arena_soak_days(
+    store: CruxStore,
+    *,
+    cohort_id: str = "control-v3",
+    now: datetime | None = None,
+) -> int:
+    """Compute completed forward soak days strictly excluding today's incomplete NAV row (shared by tape & metrics)."""
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    today_utc = ref_now.strftime("%Y-%m-%d")
+    prior_nav = [
+        r
+        for r in store.list_arena_daily_nav(cohort_id=cohort_id, limit=0)
+        if bool(str(r.get("day_utc") or "").strip()) and str(r.get("day_utc") or "").strip() < today_utc
+    ]
+    cohort = store.get_strategy_cohort(cohort_id)
+    reg_dt = _parse_utc_dt(cohort.get("registered_at_utc")) if cohort else None
+    cal_days = max(0, (ref_now.date() - reg_dt.date()).days) if reg_dt is not None else 0
+    return max(len(prior_nav), cal_days)
+
+
 @dataclass(frozen=True)
 class SharedMarketTape:
     """Read-only point-in-time market snapshot shared across every active Arena cohort."""
@@ -153,22 +173,17 @@ def build_shared_market_tape(
         if d_val.is_finite() and d_val > Decimal("0"):
             depth_2pct_by_coin[sym] = d_val
 
-    # Stage 3 AMSA causal reference evidence (strictly closed_at_utc < ref_now, 0 extra HTTP calls)
+    # Stage 3 AMSA causal reference evidence (loaded & validated atomically — partial failure fails closed neutral!)
     norm_regime = btc_regime.strip().upper() or "CHOP_NEUTRAL"
     arena_soak_days = 0
     amsa_ref_trades: list[dict[str, Any]] = []
     btc_reg_avg_pct = Decimal("0.00")
     try:
         today_utc = ref_now.strftime("%Y-%m-%d")
-        c0_nav = [
-            r for r in store.list_arena_daily_nav(cohort_id="control-v3", limit=0) if str(r.get("day_utc") or "") < today_utc
-        ]
-        c0_cohort = store.get_strategy_cohort("control-v3")
-        reg_dt = _parse_utc_dt(c0_cohort.get("registered_at_utc")) if c0_cohort else None
-        cal_days = max(0, (ref_now.date() - reg_dt.date()).days) if reg_dt is not None else 0
-        arena_soak_days = max(len(c0_nav), cal_days)
+        cand_soak_days = compute_completed_arena_soak_days(store, cohort_id="control-v3", now=ref_now)
 
         # Collect causal closed trades from control-v3 + c4-all-signals-50 (deduped by setup_id first so shared setups never double-count)
+        cand_ref_trades: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
         for ref_cid in ("control-v3", "c4-all-signals-50"):
             for tr in store.list_arena_trades(cohort_id=ref_cid, status="CLOSED", limit=0):
@@ -180,21 +195,31 @@ def build_shared_market_tape(
                 dedup_key = f"setup:{sid}" if sid else f"trade:{tid}"
                 if dedup_key and dedup_key not in seen_keys:
                     seen_keys.add(dedup_key)
-                    amsa_ref_trades.append(tr)
+                    cand_ref_trades.append(tr)
 
         # Compute BTC benchmark average 3-day equivalent return in the active regime from prior closed B0 daily NAV rows
         b0_nav = [
-            r for r in store.list_arena_daily_nav(cohort_id="b0-btc-hodl", limit=0) if str(r.get("day_utc") or "") < today_utc
+            r
+            for r in store.list_arena_daily_nav(cohort_id="b0-btc-hodl", limit=0)
+            if bool(str(r.get("day_utc") or "").strip()) and str(r.get("day_utc") or "").strip() < today_utc
         ]
+        cand_btc_avg = Decimal("0.00")
         reg_b0_rets = [
             to_decimal(r.get("daily_return_pct"), default=Decimal("0"))
             for r in b0_nav
             if str(r.get("btc_regime") or "").strip().upper() == norm_regime
         ]
         if reg_b0_rets:
-            btc_reg_avg_pct = (sum(reg_b0_rets, Decimal("0")) / Decimal(len(reg_b0_rets))) * Decimal("3")
+            cand_btc_avg = (sum(reg_b0_rets, Decimal("0")) / Decimal(len(reg_b0_rets))) * Decimal("3")
+
+        # Atomic commit: publish AMSA evidence ONLY after all reads succeed cleanly
+        arena_soak_days = cand_soak_days
+        amsa_ref_trades = cand_ref_trades
+        btc_reg_avg_pct = cand_btc_avg
     except Exception:
-        pass
+        arena_soak_days = 0
+        amsa_ref_trades = []
+        btc_reg_avg_pct = Decimal("0.00")
 
     norm_washburst = {
         str(k).strip().upper(): dict(v)

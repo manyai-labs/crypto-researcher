@@ -414,7 +414,7 @@ def _parse_iso_dt_utc(raw: Any) -> datetime | None:
 class MmhpWashBurstResult:
     """Online zero-return wash-burst & Hawkes self-excitation diagnostic (`arXiv:2502.04027v1`)."""
 
-    status: str  # "evaluated" | "insufficient_trades"
+    status: str  # "evaluated" | "insufficient_trades" | "insufficient_span"
     sample_trades: int
     window_sec: Decimal
     zero_return_ratio: Decimal
@@ -446,6 +446,7 @@ def compute_mmhp_washburst_score(
     trades: Sequence[Mapping[str, Any]],
     *,
     min_trades: int = 20,
+    min_span_sec: int = 60,
     hawkes_beta_per_sec: Decimal = Decimal("0.20"),
     burst_window_sec: int = 10,
     dampen_score_threshold: Decimal = Decimal("50.0"),
@@ -455,7 +456,9 @@ def compute_mmhp_washburst_score(
 
     Grounded in Fabre & Muni Toke (`arXiv:2502.04027v1` Sec. 4.2.2: zero-return trade clustering) and
     El Karmi (`arXiv:2510.08085v1` Prop. 5.2: O(n) recursive exponential Hawkes accumulator).
-    Fails open (`status="insufficient_trades"`) when fewer than `min_trades` valid trades exist.
+    Fails open (`insufficient_trades` / `insufficient_span`) when fewer than `min_trades` trades exist
+    or the observed time span is shorter than `min_span_sec` (prevents short warmup / high-throughput
+    windows from fabricating inflated burst ratios).
     """
     clean: list[tuple[int, int, Decimal, Decimal]] = []
     for idx, tr in enumerate(trades):
@@ -493,8 +496,24 @@ def compute_mmhp_washburst_score(
     clean.sort(key=lambda row: (row[0], row[1]))
     n = len(clean)
     span_ms = max(0, clean[-1][0] - clean[0][0])
-    span_sec = (Decimal(span_ms) / Decimal("1000")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
-    eff_baseline_sec = max(Decimal("60"), Decimal(span_ms) / Decimal("1000"))
+    span_sec_raw = min(Decimal("864000"), Decimal(span_ms) / Decimal("1000"))
+    span_sec = span_sec_raw.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+    req_span_sec = Decimal(max(1, int(min_span_sec)))
+    if span_sec_raw < req_span_sec:
+        return MmhpWashBurstResult(
+            status="insufficient_span",
+            sample_trades=n,
+            window_sec=span_sec,
+            zero_return_ratio=Decimal("0.0000"),
+            burst_intensity_ratio=Decimal("0.00"),
+            peak_hawkes_r=Decimal("0.00"),
+            net_return_bps=Decimal("0.00"),
+            price_efficiency=Decimal("1.0000"),
+            wash_burst_score=Decimal("0.0"),
+            is_elevated=False,
+            is_wash_burst=False,
+        )
+    eff_baseline_sec = span_sec_raw
 
     # 1. Zero-price-return clustering + price-path efficiency
     zero_ret_count = 0
@@ -509,7 +528,7 @@ def compute_mmhp_washburst_score(
 
     zero_ret_ratio = Decimal(zero_ret_count) / Decimal(n - 1)
     net_abs = abs(clean[-1][2] - clean[0][2])
-    net_ret_bps = ((net_abs / clean[0][2]) * Decimal("10000")) if clean[0][2] > _ZERO else _ZERO
+    net_ret_bps = min(Decimal("999999.99"), ((net_abs / clean[0][2]) * Decimal("10000"))) if clean[0][2] > _ZERO else _ZERO
     price_eff = (net_abs / path_abs) if path_abs > _ZERO else _ZERO
 
     # 2. Short sliding-window burst arrival ratio (max events in burst_window_sec vs baseline rate)
@@ -602,15 +621,26 @@ def compute_glft_liquidity_cap(
     max_slippage_bps: Decimal = Decimal("20.0"),
 ) -> GlftLiquidityResult:
     """Scale position notional by GLFT sqrt(k*A)/sigma & gate adverse L2 taker slippage strictly in Decimal."""
-    base = max(Decimal("100.00"), base_size_usd)
-    sigma = max(Decimal("0.015"), min(Decimal("0.25"), sigma_daily if sigma_daily > _ZERO else Decimal("0.055")))
-    vol_factor = max(Decimal("0.55"), min(Decimal("1.40"), ref_vol_daily / sigma))
+    base_clean = _to_finite_decimal(base_size_usd, default=Decimal("1000.00"))
+    base = max(Decimal("100.00"), base_clean)
+    min_sz = max(Decimal("1.00"), _to_finite_decimal(min_size_usd, default=Decimal("350.00")))
+    max_sz = max(min_sz, _to_finite_decimal(max_size_usd, default=Decimal("1400.00")))
+    ref_depth = max(Decimal("1"), _to_finite_decimal(ref_depth_usd, default=Decimal("500000")))
+    ref_vol = max(Decimal("0.005"), _to_finite_decimal(ref_vol_daily, default=Decimal("0.045")))
+    min_depth_floor = max(_ZERO, _to_finite_decimal(min_depth_veto_usd, default=Decimal("150000")))
+    slip_cap = max(Decimal("1.0"), _to_finite_decimal(max_slippage_bps, default=Decimal("20.0")))
 
-    if depth_2pct_usd is not None and depth_2pct_usd > _ZERO:
-        if depth_2pct_usd < min_depth_veto_usd:
-            est_slip = ((min_size_usd * Decimal("400")) / depth_2pct_usd).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_EVEN
-            )
+    sigma_clean = _to_finite_decimal(sigma_daily, default=Decimal("0.055"))
+    sigma = max(Decimal("0.015"), min(Decimal("0.25"), sigma_clean if sigma_clean > _ZERO else Decimal("0.055")))
+    vol_factor = max(Decimal("0.55"), min(Decimal("1.40"), ref_vol / sigma))
+
+    depth_clean = _to_finite_decimal(depth_2pct_usd, default=_ZERO) if depth_2pct_usd is not None else _ZERO
+    day_vol_clean = _to_finite_decimal(day_volume_usd, default=_ZERO) if day_volume_usd is not None else _ZERO
+
+    if depth_clean > _ZERO:
+        if depth_clean < min_depth_floor:
+            raw_slip = min(Decimal("99999.99"), (min_sz * Decimal("400")) / depth_clean)
+            est_slip = raw_slip.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
             return GlftLiquidityResult(
                 size_usd=Decimal("0.00"),
                 vetoed=True,
@@ -620,15 +650,18 @@ def compute_glft_liquidity_cap(
                 vol_factor=vol_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
                 l2_verified=True,
             )
-        depth_ratio = depth_2pct_usd / max(Decimal("1"), ref_depth_usd)
+        depth_ratio = depth_clean / ref_depth
         depth_factor = max(Decimal("0.50"), min(Decimal("1.50"), depth_ratio.sqrt()))
         raw_sz = base * depth_factor * vol_factor
-        sized = max(min_size_usd, min(max_size_usd, raw_sz)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        sized = max(min_sz, min(max_sz, raw_sz)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
         # One-sided L2 depth ≈ depth_2pct_usd / 2 over a 200 bps band -> linear impact ≈ 400 * size / depth_2pct_usd bps
-        est_slip = ((sized * Decimal("400")) / depth_2pct_usd).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        if day_volume_usd is not None and _ZERO < day_volume_usd < Decimal("5000000"):
-            est_slip = (est_slip + Decimal("4.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        if est_slip > max_slippage_bps:
+        raw_slip = min(Decimal("99999.99"), (sized * Decimal("400")) / depth_clean)
+        est_slip = raw_slip.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        if _ZERO < day_vol_clean < Decimal("5000000"):
+            est_slip = min(Decimal("99999.99"), est_slip + Decimal("4.00")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_EVEN
+            )
+        if est_slip > slip_cap:
             return GlftLiquidityResult(
                 size_usd=Decimal("0.00"),
                 vetoed=True,
@@ -648,13 +681,14 @@ def compute_glft_liquidity_cap(
             l2_verified=True,
         )
 
-    # Fallback when L2 depth was not probed: scale conservatively via 24h volume intensity proxy A (never > base)
-    if day_volume_usd is not None and day_volume_usd > _ZERO:
-        vol_depth_proxy = (day_volume_usd / Decimal("25000000")).sqrt()
+    # Fallback when L2 depth was not probed: scale conservatively via 24h volume proxy A, honoring [min_sz, min(base, max_sz)]
+    if day_vol_clean > _ZERO:
+        vol_depth_proxy = (day_vol_clean / Decimal("25000000")).sqrt()
         depth_factor = max(Decimal("0.55"), min(_ONE, vol_depth_proxy))
     else:
         depth_factor = Decimal("0.75")
-    sized = max(min_size_usd, min(base, base * depth_factor * vol_factor)).quantize(
+    fb_upper = max(min_sz, min(base, max_sz))
+    sized = max(min_sz, min(fb_upper, base * depth_factor * vol_factor)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_EVEN
     )
     return GlftLiquidityResult(
@@ -869,7 +903,8 @@ def compute_amsa_regime_allocation(
     wr_pct = ((Decimal(wins) / Decimal(n)) * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
     mean_ret = (sum(sample, _ZERO) / Decimal(n)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
     std_ret = _sample_std_decimal(sample)
-    excess_btc = (mean_ret - btc_regime_benchmark_avg_pct).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    btc_bench = _to_finite_decimal(btc_regime_benchmark_avg_pct, default=_ZERO)
+    excess_btc = (mean_ret - btc_bench).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
 
     if mean_ret <= bench_avg_return_pct and wr_pct < bench_win_rate_pct and excess_btc < _ZERO:
         return AmsaAllocationDecision(

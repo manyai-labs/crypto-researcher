@@ -78,11 +78,11 @@ class HyperliquidTradeRingBuffer:
         self,
         *,
         max_coins: int = 32,
-        max_trades_per_coin: int = 300,
+        max_trades_per_coin: int = 1000,
         window_sec: int = 900,
     ) -> None:
         self.max_coins = max(1, min(64, int(max_coins)))
-        self.max_trades_per_coin = max(30, min(1000, int(max_trades_per_coin)))
+        self.max_trades_per_coin = max(30, min(2000, int(max_trades_per_coin)))
         self.window_sec = max(60, min(3600, int(window_sec)))
         self._buffers: dict[str, deque[dict[str, Any]]] = {}
         self._seen_tids: dict[str, deque[int]] = {}
@@ -98,8 +98,8 @@ class HyperliquidTradeRingBuffer:
                 continue
             if coin not in self._buffers:
                 if len(self._buffers) >= self.max_coins:
-                    # Evict least-recently-updated coin so RAM stays strictly bounded
-                    oldest_coin = min(self._last_updated_ms, key=lambda c: self._last_updated_ms.get(c, 0))
+                    # Evict least-recently-updated coin across ALL buffered coins so RAM stays strictly bounded
+                    oldest_coin = min(self._buffers, key=lambda c: self._last_updated_ms.get(c, 0))
                     self._buffers.pop(oldest_coin, None)
                     self._seen_tids.pop(oldest_coin, None)
                     self._seen_tid_sets.pop(oldest_coin, None)
@@ -107,6 +107,7 @@ class HyperliquidTradeRingBuffer:
                 self._buffers[coin] = deque(maxlen=self.max_trades_per_coin)
                 self._seen_tids[coin] = deque()
                 self._seen_tid_sets[coin] = set()
+                self._last_updated_ms[coin] = 0
             tid = tr.get("tid")
             if isinstance(tid, int):
                 t_set = self._seen_tid_sets[coin]
@@ -333,15 +334,19 @@ class HyperliquidMarkStream:
                         else:
                             parsed_trades = parse_trades_message(raw)
                             if parsed_trades:
-                                self.trades_messages_received += 1
-                                self.trade_buffer.record_trades(parsed_trades)
+                                desired_trades = [t for t in parsed_trades if t["coin"] in self._desired_trade_coins]
+                                if desired_trades:
+                                    self.trades_messages_received += 1
+                                    self.trade_buffer.record_trades(desired_trades)
                             if (time.monotonic() - last_parsed_mono) >= self.stale_timeout_sec:
                                 raise TimeoutError("Hyperliquid WS frames received without valid allMids ticks")
             except asyncio.CancelledError:
                 self.connected = False
+                self._subscribed_trade_coins.clear()
                 raise
             except Exception as exc:
                 self.connected = False
+                self._subscribed_trade_coins.clear()
                 self.reconnects += 1
                 self.last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
                 try:

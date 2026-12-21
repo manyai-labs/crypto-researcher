@@ -30,6 +30,7 @@ from ..storage.bitemporal import compute_trade_pnl_decimal
 from ..storage.factory import CruxStore
 from .runner import compute_cohort_mark_to_market, ensure_wave1_cohorts_registered
 from .strategies import SCORE_BAND_ORDER, classify_score_band
+from .tape import compute_completed_arena_soak_days
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
@@ -380,6 +381,7 @@ def build_arena_overview_payload(
             }
         )
 
+    completed_soak_days = compute_completed_arena_soak_days(store, cohort_id="control-v3", now=ref_now)
     wave2_telemetry: dict[str, Any] = {
         "updated_at_utc": None,
         "btc_regime": "CHOP_NEUTRAL",
@@ -387,13 +389,9 @@ def build_arena_overview_payload(
         "mmhp_coins_monitored": 0,
         "mmhp_evaluated_coins": 0,
         "mmhp_flagged_coins": [],
-        "arena_soak_days": ctrl_info["soak_days"] if ctrl_info is not None else 0,
+        "arena_soak_days": completed_soak_days,
         "amsa_min_soak_days": 30,
-        "amsa_gate_status": (
-            "ACTIVE_ALLOCATING"
-            if (ctrl_info is not None and int(ctrl_info["soak_days"]) >= 30)
-            else "WARMUP_NEUTRAL"
-        ),
+        "amsa_gate_status": "ACTIVE_ALLOCATING" if completed_soak_days >= 30 else "WARMUP_NEUTRAL",
     }
     try:
         raw_w2 = store.get_state("arena_wave2_telemetry_json")
@@ -401,10 +399,18 @@ def build_arena_overview_payload(
             parsed_w2 = json.loads(raw_w2)
             if isinstance(parsed_w2, dict):
                 wave2_telemetry.update(parsed_w2)
-                live_soak = ctrl_info["soak_days"] if ctrl_info is not None else int(wave2_telemetry.get("arena_soak_days") or 0)
-                wave2_telemetry["arena_soak_days"] = live_soak
-                req_soak = int(wave2_telemetry.get("amsa_min_soak_days") or 30)
-                wave2_telemetry["amsa_gate_status"] = "ACTIVE_ALLOCATING" if live_soak >= req_soak else "WARMUP_NEUTRAL"
+                req_soak = max(1, int(wave2_telemetry.get("amsa_min_soak_days") or 30))
+                wave2_telemetry["arena_soak_days"] = completed_soak_days
+                wave2_telemetry["amsa_min_soak_days"] = req_soak
+                wave2_telemetry["amsa_gate_status"] = (
+                    "ACTIVE_ALLOCATING" if completed_soak_days >= req_soak else "WARMUP_NEUTRAL"
+                )
+                raw_flagged = wave2_telemetry.get("mmhp_flagged_coins")
+                wave2_telemetry["mmhp_flagged_coins"] = (
+                    [str(x) for x in raw_flagged if x] if isinstance(raw_flagged, list) else []
+                )
+                for int_k in ("l2_verified_coins", "mmhp_coins_monitored", "mmhp_evaluated_coins"):
+                    wave2_telemetry[int_k] = max(0, int(wave2_telemetry.get(int_k) or 0))
     except Exception:
         pass
 
