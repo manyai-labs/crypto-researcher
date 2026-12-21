@@ -368,6 +368,7 @@ async def run_opportunity_scan(
     include_cex_flows: bool = True,
     top_bear_limit: int = 8,
     auto_paper_trade: bool | None = None,
+    washburst_by_coin: dict[str, dict[str, Any]] | None = None,
 ) -> OpportunityScanResult:
     """Execute full live $0 Opportunities scan -> score -> Blind Bear -> Auto-Lock >=70 -> Telegram >=80."""
     now = datetime.now(timezone.utc)
@@ -753,6 +754,24 @@ async def run_opportunity_scan(
         engine_meta["auto_paper_opened"] = len(opened_paper)
 
     # 6. Paper Strategy Arena pass on single SharedMarketTape (0 extra HTTP calls, 0 Telegram, isolated from live journal)
+    active_trade_coins: list[str] = []
+    seen_tc: set[str] = set()
+    for s in final_setups:
+        c = s.asset_symbol.strip().upper()
+        if c and c not in seen_tc and c in all_hl_markets:
+            seen_tc.add(c)
+            active_trade_coins.append(c)
+            if len(active_trade_coins) >= 32:
+                break
+    for m in liquid_hl_markets:
+        if len(active_trade_coins) >= 32:
+            break
+        c = m.coin.strip().upper()
+        if c and c not in seen_tc:
+            seen_tc.add(c)
+            active_trade_coins.append(c)
+    engine_meta["active_trade_coins"] = active_trade_coins
+
     try:
         btc_regime_for_tape = str((engine_meta.get("hl_whales") or {}).get("btc_regime") or "CHOP_NEUTRAL")
         tape = build_shared_market_tape(
@@ -763,9 +782,31 @@ async def run_opportunity_scan(
             btc_regime=btc_regime_for_tape,
             now=now,
             vault_dir=vault_dir,
+            washburst_by_coin=washburst_by_coin,
         )
         arena_res = run_arena_scan_pass(store, tape, now=now)
         engine_meta["arena_scan"] = arena_res
+
+        # Persist compact Stage 3 Wave 2 telemetry summary (1 JSON state row; zero raw tick DB writes)
+        wb_map = tape.washburst_by_coin
+        wb_evaluated = [k for k, v in wb_map.items() if isinstance(v, dict) and v.get("status") == "evaluated"]
+        wb_flagged = sorted(
+            k
+            for k, v in wb_map.items()
+            if isinstance(v, dict) and (v.get("is_wash_burst") or v.get("is_elevated"))
+        )
+        wave2_payload = {
+            "updated_at_utc": now.isoformat(),
+            "btc_regime": tape.btc_regime,
+            "l2_verified_coins": len(tape.depth_2pct_by_coin),
+            "mmhp_coins_monitored": len(wb_map),
+            "mmhp_evaluated_coins": len(wb_evaluated),
+            "mmhp_flagged_coins": wb_flagged[:16],
+            "arena_soak_days": tape.arena_soak_days,
+            "amsa_min_soak_days": 30,
+            "amsa_gate_status": "ACTIVE_ALLOCATING" if tape.arena_soak_days >= 30 else "WARMUP_NEUTRAL",
+        }
+        store.set_state("arena_wave2_telemetry_json", json.dumps(wave2_payload, sort_keys=True))
     except Exception as exc:
         engine_meta["arena_scan_error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
 

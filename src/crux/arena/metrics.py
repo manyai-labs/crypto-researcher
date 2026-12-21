@@ -13,6 +13,7 @@ Hard Invariants:
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any
@@ -29,6 +30,7 @@ from ..storage.bitemporal import compute_trade_pnl_decimal
 from ..storage.factory import CruxStore
 from .runner import compute_cohort_mark_to_market, ensure_wave1_cohorts_registered
 from .strategies import SCORE_BAND_ORDER, classify_score_band
+from .tape import compute_completed_arena_soak_days
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
@@ -379,6 +381,39 @@ def build_arena_overview_payload(
             }
         )
 
+    completed_soak_days = compute_completed_arena_soak_days(store, cohort_id="control-v3", now=ref_now)
+    wave2_telemetry: dict[str, Any] = {
+        "updated_at_utc": None,
+        "btc_regime": "CHOP_NEUTRAL",
+        "l2_verified_coins": 0,
+        "mmhp_coins_monitored": 0,
+        "mmhp_evaluated_coins": 0,
+        "mmhp_flagged_coins": [],
+        "arena_soak_days": completed_soak_days,
+        "amsa_min_soak_days": 30,
+        "amsa_gate_status": "ACTIVE_ALLOCATING" if completed_soak_days >= 30 else "WARMUP_NEUTRAL",
+    }
+    try:
+        raw_w2 = store.get_state("arena_wave2_telemetry_json")
+        if raw_w2:
+            parsed_w2 = json.loads(raw_w2)
+            if isinstance(parsed_w2, dict):
+                wave2_telemetry.update(parsed_w2)
+                req_soak = max(1, int(wave2_telemetry.get("amsa_min_soak_days") or 30))
+                wave2_telemetry["arena_soak_days"] = completed_soak_days
+                wave2_telemetry["amsa_min_soak_days"] = req_soak
+                wave2_telemetry["amsa_gate_status"] = (
+                    "ACTIVE_ALLOCATING" if completed_soak_days >= req_soak else "WARMUP_NEUTRAL"
+                )
+                raw_flagged = wave2_telemetry.get("mmhp_flagged_coins")
+                wave2_telemetry["mmhp_flagged_coins"] = (
+                    [str(x) for x in raw_flagged if x] if isinstance(raw_flagged, list) else []
+                )
+                for int_k in ("l2_verified_coins", "mmhp_coins_monitored", "mmhp_evaluated_coins"):
+                    wave2_telemetry[int_k] = max(0, int(wave2_telemetry.get(int_k) or 0))
+    except Exception:
+        pass
+
     return {
         "as_of_utc": ref_now.isoformat(),
         "n_trials_cumulative": n_trials_cum,
@@ -400,6 +435,7 @@ def build_arena_overview_payload(
             "control_equity_usd": str(mtm_by_cohort["control-v3"]["equity_usd"]) if "control-v3" in mtm_by_cohort else "10000.00",
             "control_net_return_pct": str(ctrl_net_pct),
         },
+        "wave2_telemetry": wave2_telemetry,
         "leaderboard": leaderboard,
         "equity_curves": equity_curves,
     }

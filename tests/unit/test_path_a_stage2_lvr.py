@@ -374,7 +374,7 @@ def test_arena_c3_lvr_defi_trap_ablation_and_portfolio_api(tmp_path: Path, monke
     assert "uniswap" in tape.lvr_bleeding_slugs
 
     out = run_arena_scan_pass(store, tape, now=t0)
-    assert out["cohorts_evaluated"] == 8
+    assert out["cohorts_evaluated"] == 11
     assert out["errors"] == {}
 
     c0_open = {(t["asset_symbol"], t["direction"]) for t in store.list_arena_trades(cohort_id="control-v3", status="OPEN")}

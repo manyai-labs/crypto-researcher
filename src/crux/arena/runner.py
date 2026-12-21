@@ -48,7 +48,7 @@ def ensure_wave1_cohorts_registered(
     *,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Idempotently ensure Wave 1 cohorts (C0..C4 + B0..B2) exist in `strategy_cohorts`."""
+    """Idempotently ensure pre-registered Arena cohorts (Wave 1 C0..C4 + Wave 2 C5..C7 + B0..B2) exist."""
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     registered: list[dict[str, Any]] = []
     for spec in WAVE1_COHORT_SPECS:

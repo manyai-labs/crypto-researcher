@@ -1,10 +1,16 @@
-"""Pure-Decimal Quantitative Primitives Extracted from Audited Research Papers (CRUX-44).
+"""Pure-Decimal Quantitative Primitives Extracted from Audited Research Papers (CRUX-44 / Stage 3 Wave 2).
 
 Modules:
 1. `fit_le_ou_funding_model` — Nam Anh Le (`arXiv:2605.06405v1`):
    Gaussian Ornstein–Uhlenbeck transition MLE + Bernoulli–Normal jump-shock posterior on hourly HL funding.
 2. `compute_feys_varclock_size` — Frank M. V. Feys (`arXiv:2606.01477v1`):
    Equity-scaled multi-asset variance-clock risk budgeting (`Phi_t = (gamma / 2) * Sigma_t`) + CE risk haircut.
+3. `compute_mmhp_washburst_score` — Fabre & Muni Toke (`arXiv:2502.04027v1`) + El Karmi (`arXiv:2510.08085v1` Prop. 5.2):
+   Lightweight online zero-return trade-cluster & recursive Hawkes burst anomaly detector over bounded HL `trades` tape.
+4. `compute_glft_liquidity_cap` & `compute_fodra_drift_exit_levels` — Guéant–Lehalle–Fernandez-Tapia (`arXiv:1105.3115v5`)
+   + Fodra & Labadie (`arXiv:1206.4810v1`): L2 depth/vol position scaling, adverse-selection cap & causal drift-tilted exits.
+5. `compute_amsa_regime_allocation` — Raheman et al. (`arXiv:2204.13265`):
+   3-environment shadow-vs-active regime meta-allocator strictly gated by forward soak days and minimum leg sample size.
 
 Hard Invariant: 100% `decimal.Decimal` arithmetic (ZERO `float` calls).
 """
@@ -12,6 +18,7 @@ Hard Invariant: 100% `decimal.Decimal` arithmetic (ZERO `float` calls).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, Mapping, Sequence
 
@@ -376,4 +383,589 @@ def compute_feys_varclock_size(
         portfolio_qv_after=qv_after_usd,
         ce_risk_haircut_usd=qv_after_usd,
         capped_by_qv=capped_by_qv,
+    )
+
+
+def _to_finite_decimal(val: Any, *, default: Decimal = _ZERO) -> Decimal:
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else default
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = Decimal(str(val).strip())
+        return parsed if parsed.is_finite() else default
+    except Exception:
+        return default
+
+
+def _parse_iso_dt_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class MmhpWashBurstResult:
+    """Online zero-return wash-burst & Hawkes self-excitation diagnostic (`arXiv:2502.04027v1`)."""
+
+    status: str  # "evaluated" | "insufficient_trades" | "insufficient_span"
+    sample_trades: int
+    window_sec: Decimal
+    zero_return_ratio: Decimal
+    burst_intensity_ratio: Decimal
+    peak_hawkes_r: Decimal
+    net_return_bps: Decimal
+    price_efficiency: Decimal
+    wash_burst_score: Decimal
+    is_elevated: bool
+    is_wash_burst: bool
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "sample_trades": self.sample_trades,
+            "window_sec": str(self.window_sec),
+            "zero_return_ratio": str(self.zero_return_ratio),
+            "burst_intensity_ratio": str(self.burst_intensity_ratio),
+            "peak_hawkes_r": str(self.peak_hawkes_r),
+            "net_return_bps": str(self.net_return_bps),
+            "price_efficiency": str(self.price_efficiency),
+            "wash_burst_score": str(self.wash_burst_score),
+            "is_elevated": self.is_elevated,
+            "is_wash_burst": self.is_wash_burst,
+        }
+
+
+def compute_mmhp_washburst_score(
+    trades: Sequence[Mapping[str, Any]],
+    *,
+    min_trades: int = 20,
+    min_span_sec: int = 60,
+    hawkes_beta_per_sec: Decimal = Decimal("0.20"),
+    burst_window_sec: int = 10,
+    dampen_score_threshold: Decimal = Decimal("50.0"),
+    veto_score_threshold: Decimal = Decimal("70.0"),
+) -> MmhpWashBurstResult:
+    """Detect zero-return trade bursts & high-intensity low-displacement anomalies strictly in Decimal.
+
+    Grounded in Fabre & Muni Toke (`arXiv:2502.04027v1` Sec. 4.2.2: zero-return trade clustering) and
+    El Karmi (`arXiv:2510.08085v1` Prop. 5.2: O(n) recursive exponential Hawkes accumulator).
+    Fails open (`insufficient_trades` / `insufficient_span`) when fewer than `min_trades` trades exist
+    or the observed time span is shorter than `min_span_sec` (prevents short warmup / high-throughput
+    windows from fabricating inflated burst ratios).
+    """
+    clean: list[tuple[int, int, Decimal, Decimal]] = []
+    for idx, tr in enumerate(trades):
+        px = _to_finite_decimal(tr.get("px"), default=_ZERO)
+        sz = _to_finite_decimal(tr.get("sz"), default=_ZERO)
+        raw_ts = tr.get("ts_ms") if tr.get("ts_ms") is not None else tr.get("time")
+        try:
+            ts_ms = int(raw_ts) if raw_ts is not None else 0
+        except (TypeError, ValueError):
+            ts_ms = 0
+        if px <= _ZERO or sz <= _ZERO or ts_ms <= 0:
+            continue
+        raw_tid = tr.get("tid")
+        try:
+            tid_key = int(raw_tid) if raw_tid is not None else idx
+        except (TypeError, ValueError):
+            tid_key = idx
+        clean.append((ts_ms, tid_key, px, sz))
+
+    if len(clean) < max(5, int(min_trades)):
+        return MmhpWashBurstResult(
+            status="insufficient_trades",
+            sample_trades=len(clean),
+            window_sec=Decimal("0.0"),
+            zero_return_ratio=Decimal("0.0000"),
+            burst_intensity_ratio=Decimal("0.00"),
+            peak_hawkes_r=Decimal("0.00"),
+            net_return_bps=Decimal("0.00"),
+            price_efficiency=Decimal("1.0000"),
+            wash_burst_score=Decimal("0.0"),
+            is_elevated=False,
+            is_wash_burst=False,
+        )
+
+    clean.sort(key=lambda row: (row[0], row[1]))
+    n = len(clean)
+    span_ms = max(0, clean[-1][0] - clean[0][0])
+    span_sec_raw = min(Decimal("864000"), Decimal(span_ms) / Decimal("1000"))
+    span_sec = span_sec_raw.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+    req_span_sec = Decimal(max(1, int(min_span_sec)))
+    if span_sec_raw < req_span_sec:
+        return MmhpWashBurstResult(
+            status="insufficient_span",
+            sample_trades=n,
+            window_sec=span_sec,
+            zero_return_ratio=Decimal("0.0000"),
+            burst_intensity_ratio=Decimal("0.00"),
+            peak_hawkes_r=Decimal("0.00"),
+            net_return_bps=Decimal("0.00"),
+            price_efficiency=Decimal("1.0000"),
+            wash_burst_score=Decimal("0.0"),
+            is_elevated=False,
+            is_wash_burst=False,
+        )
+    eff_baseline_sec = span_sec_raw
+
+    # 1. Zero-price-return clustering + price-path efficiency
+    zero_ret_count = 0
+    zero_ret_times_ms: list[int] = []
+    path_abs = _ZERO
+    for i in range(1, n):
+        d_px = abs(clean[i][2] - clean[i - 1][2])
+        path_abs += d_px
+        if d_px == _ZERO:
+            zero_ret_count += 1
+            zero_ret_times_ms.append(clean[i][0])
+
+    zero_ret_ratio = Decimal(zero_ret_count) / Decimal(n - 1)
+    net_abs = abs(clean[-1][2] - clean[0][2])
+    net_ret_bps = min(Decimal("999999.99"), ((net_abs / clean[0][2]) * Decimal("10000"))) if clean[0][2] > _ZERO else _ZERO
+    price_eff = (net_abs / path_abs) if path_abs > _ZERO else _ZERO
+
+    # 2. Short sliding-window burst arrival ratio (max events in burst_window_sec vs baseline rate)
+    burst_ms = max(1, int(burst_window_sec)) * 1000
+    left = 0
+    max_burst_cnt = 1
+    for right in range(n):
+        while clean[right][0] - clean[left][0] > burst_ms:
+            left += 1
+        cnt = right - left + 1
+        if cnt > max_burst_cnt:
+            max_burst_cnt = cnt
+    short_rate = Decimal(max_burst_cnt) / Decimal(max(1, int(burst_window_sec)))
+    base_rate = Decimal(n) / eff_baseline_sec
+    burst_ratio = min(Decimal("50.00"), (short_rate / base_rate) if base_rate > _ZERO else _ONE)
+
+    # 3. Recursive O(n) exponential Hawkes self-excitation intensity on zero-return trades
+    beta = max(Decimal("0.01"), min(Decimal("5.00"), hawkes_beta_per_sec))
+    hawkes_r = _ZERO
+    peak_hawkes_r = _ZERO
+    for k in range(1, len(zero_ret_times_ms)):
+        dt_sec = max(_ZERO, Decimal(zero_ret_times_ms[k] - zero_ret_times_ms[k - 1]) / Decimal("1000"))
+        exp_arg = -(beta * dt_sec)
+        decay = _ZERO if exp_arg < Decimal("-40") else exp_arg.exp()
+        hawkes_r = decay * (_ONE + hawkes_r)
+        if hawkes_r > peak_hawkes_r:
+            peak_hawkes_r = hawkes_r
+
+    # 4. Composite 0-100 Wash-Burst score with calm-market safeguard
+    def _ramp(val: Decimal, lo: Decimal, hi: Decimal, max_pts: Decimal) -> Decimal:
+        if val <= lo:
+            return _ZERO
+        if val >= hi:
+            return max_pts
+        return ((val - lo) / (hi - lo)) * max_pts
+
+    zero_pts = _ramp(zero_ret_ratio, Decimal("0.35"), Decimal("0.85"), Decimal("40"))
+    burst_pts = _ramp(burst_ratio, Decimal("1.50"), Decimal("6.00"), Decimal("25")) + _ramp(
+        peak_hawkes_r, Decimal("3.00"), Decimal("15.00"), Decimal("10")
+    )
+    stagnation_pts = _ramp(Decimal("35") - net_ret_bps, _ZERO, Decimal("30"), Decimal("15")) + _ramp(
+        Decimal("0.55") - price_eff, _ZERO, Decimal("0.40"), Decimal("10")
+    )
+    raw_score = min(Decimal("100.0"), zero_pts + burst_pts + stagnation_pts)
+
+    # Hard safeguard: require BOTH elevated zero-return clustering AND true burst arrival before flagging >= 50
+    if zero_ret_ratio < Decimal("0.45") or burst_ratio < Decimal("2.00"):
+        raw_score = min(raw_score, Decimal("45.0"))
+
+    score_q = raw_score.quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+    return MmhpWashBurstResult(
+        status="evaluated",
+        sample_trades=n,
+        window_sec=span_sec,
+        zero_return_ratio=zero_ret_ratio.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+        burst_intensity_ratio=burst_ratio.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN),
+        peak_hawkes_r=peak_hawkes_r.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN),
+        net_return_bps=net_ret_bps.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN),
+        price_efficiency=price_eff.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+        wash_burst_score=score_q,
+        is_elevated=score_q >= dampen_score_threshold,
+        is_wash_burst=score_q >= veto_score_threshold,
+    )
+
+
+@dataclass(frozen=True)
+class GlftLiquidityResult:
+    """GLFT liquidity-scaled exposure cap & adverse-selection L2 slippage estimate (`arXiv:1105.3115v5`)."""
+
+    size_usd: Decimal
+    vetoed: bool
+    veto_reason: str | None
+    est_slippage_bps: Decimal
+    depth_factor: Decimal
+    vol_factor: Decimal
+    l2_verified: bool
+
+
+def compute_glft_liquidity_cap(
+    *,
+    base_size_usd: Decimal,
+    depth_2pct_usd: Decimal | None,
+    day_volume_usd: Decimal | None,
+    sigma_daily: Decimal,
+    min_size_usd: Decimal = Decimal("350.00"),
+    max_size_usd: Decimal = Decimal("1400.00"),
+    ref_depth_usd: Decimal = Decimal("500000"),
+    ref_vol_daily: Decimal = Decimal("0.045"),
+    min_depth_veto_usd: Decimal = Decimal("150000"),
+    max_slippage_bps: Decimal = Decimal("20.0"),
+) -> GlftLiquidityResult:
+    """Scale position notional by GLFT sqrt(k*A)/sigma & gate adverse L2 taker slippage strictly in Decimal."""
+    base_clean = _to_finite_decimal(base_size_usd, default=Decimal("1000.00"))
+    base = max(Decimal("100.00"), base_clean)
+    min_sz = max(Decimal("1.00"), _to_finite_decimal(min_size_usd, default=Decimal("350.00")))
+    max_sz = max(min_sz, _to_finite_decimal(max_size_usd, default=Decimal("1400.00")))
+    ref_depth = max(Decimal("1"), _to_finite_decimal(ref_depth_usd, default=Decimal("500000")))
+    ref_vol = max(Decimal("0.005"), _to_finite_decimal(ref_vol_daily, default=Decimal("0.045")))
+    min_depth_floor = max(_ZERO, _to_finite_decimal(min_depth_veto_usd, default=Decimal("150000")))
+    slip_cap = max(Decimal("1.0"), _to_finite_decimal(max_slippage_bps, default=Decimal("20.0")))
+
+    sigma_clean = _to_finite_decimal(sigma_daily, default=Decimal("0.055"))
+    sigma = max(Decimal("0.015"), min(Decimal("0.25"), sigma_clean if sigma_clean > _ZERO else Decimal("0.055")))
+    vol_factor = max(Decimal("0.55"), min(Decimal("1.40"), ref_vol / sigma))
+
+    depth_clean = _to_finite_decimal(depth_2pct_usd, default=_ZERO) if depth_2pct_usd is not None else _ZERO
+    day_vol_clean = _to_finite_decimal(day_volume_usd, default=_ZERO) if day_volume_usd is not None else _ZERO
+
+    if depth_clean > _ZERO:
+        if depth_clean < min_depth_floor:
+            raw_slip = min(Decimal("99999.99"), (min_sz * Decimal("400")) / depth_clean)
+            est_slip = raw_slip.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            return GlftLiquidityResult(
+                size_usd=Decimal("0.00"),
+                vetoed=True,
+                veto_reason="depth_below_glft_floor",
+                est_slippage_bps=est_slip,
+                depth_factor=Decimal("0.0000"),
+                vol_factor=vol_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+                l2_verified=True,
+            )
+        depth_ratio = depth_clean / ref_depth
+        depth_factor = max(Decimal("0.50"), min(Decimal("1.50"), depth_ratio.sqrt()))
+        raw_sz = base * depth_factor * vol_factor
+        sized = max(min_sz, min(max_sz, raw_sz)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        # One-sided L2 depth ≈ depth_2pct_usd / 2 over a 200 bps band -> linear impact ≈ 400 * size / depth_2pct_usd bps
+        raw_slip = min(Decimal("99999.99"), (sized * Decimal("400")) / depth_clean)
+        est_slip = raw_slip.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        if _ZERO < day_vol_clean < Decimal("5000000"):
+            est_slip = min(Decimal("99999.99"), est_slip + Decimal("4.00")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_EVEN
+            )
+        if est_slip > slip_cap:
+            return GlftLiquidityResult(
+                size_usd=Decimal("0.00"),
+                vetoed=True,
+                veto_reason="glft_slippage_exceeds_cap",
+                est_slippage_bps=est_slip,
+                depth_factor=depth_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+                vol_factor=vol_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+                l2_verified=True,
+            )
+        return GlftLiquidityResult(
+            size_usd=sized,
+            vetoed=False,
+            veto_reason=None,
+            est_slippage_bps=est_slip,
+            depth_factor=depth_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+            vol_factor=vol_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+            l2_verified=True,
+        )
+
+    # Fallback when L2 depth was not probed: scale conservatively via 24h volume proxy A, honoring [min_sz, min(base, max_sz)]
+    if day_vol_clean > _ZERO:
+        vol_depth_proxy = (day_vol_clean / Decimal("25000000")).sqrt()
+        depth_factor = max(Decimal("0.55"), min(_ONE, vol_depth_proxy))
+    else:
+        depth_factor = Decimal("0.75")
+    fb_upper = max(min_sz, min(base, max_sz))
+    sized = max(min_sz, min(fb_upper, base * depth_factor * vol_factor)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_EVEN
+    )
+    return GlftLiquidityResult(
+        size_usd=sized,
+        vetoed=False,
+        veto_reason=None,
+        est_slippage_bps=Decimal("5.00"),
+        depth_factor=depth_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+        vol_factor=vol_factor.quantize(_Q4, rounding=ROUND_HALF_EVEN),
+        l2_verified=False,
+    )
+
+
+@dataclass(frozen=True)
+class FodraDriftExitResult:
+    """Fodra–Labadie causal drift-tilted asymmetric stop/TP1/TP2 exit levels (`arXiv:1206.4810v1`)."""
+
+    stop_price_usd: Decimal
+    tp1_price_usd: Decimal
+    target_price_usd: Decimal
+    drift_tilt: Decimal
+    stop_r_mult: Decimal
+    tp1_r_mult: Decimal
+    tp2_r_mult: Decimal
+
+
+def compute_fodra_drift_exit_levels(
+    *,
+    direction: str,
+    entry_price_usd: Decimal,
+    base_stop_px: Decimal,
+    trend_state: str | None = None,
+    slope_12h_pct: Decimal | None = None,
+    whale_flow_delta_pts: Decimal | None = None,
+    btc_regime: str = "CHOP_NEUTRAL",
+) -> FodraDriftExitResult:
+    """Shift reservation-target R multiples asymmetrically by causal directional drift (`arXiv:1206.4810v1`).
+
+    Aligned drift widens TP1/TP2 to let winners run; opposing drift tightens TP1/TP2 and slightly trims stop width
+    (never widening stop beyond base 1.0R).
+    """
+    norm_dir = "SHORT" if "SHORT" in direction.strip().upper() else "LONG"
+    dir_sign = Decimal("-1") if norm_dir == "SHORT" else _ONE
+    base_risk = abs(entry_price_usd - base_stop_px)
+    if base_risk <= _ZERO:
+        base_risk = entry_price_usd * Decimal("0.06")
+
+    trend_norm = str(trend_state or "NEUTRAL").strip().upper()
+    trend_raw_map = {
+        "STRONG_UPTREND": Decimal("0.50"),
+        "UPTREND": Decimal("0.25"),
+        "NEUTRAL": _ZERO,
+        "DOWNTREND": Decimal("-0.25"),
+        "STRONG_DOWNTREND": Decimal("-0.50"),
+    }
+    tilt = trend_raw_map.get(trend_norm, _ZERO) * dir_sign
+
+    if slope_12h_pct is not None and slope_12h_pct.is_finite():
+        signed_slope = (slope_12h_pct * dir_sign) / Decimal("6.0")
+        tilt += max(Decimal("-0.30"), min(Decimal("0.30"), signed_slope))
+
+    if whale_flow_delta_pts is not None and whale_flow_delta_pts.is_finite():
+        if whale_flow_delta_pts >= Decimal("6.0"):
+            tilt += Decimal("0.20")
+        elif whale_flow_delta_pts <= Decimal("-6.0"):
+            tilt -= Decimal("0.20")
+
+    reg = str(btc_regime or "CHOP_NEUTRAL").strip().upper()
+    if (reg == "RISK_ON_BULL" and norm_dir == "LONG") or (reg == "RISK_OFF_BEAR" and norm_dir == "SHORT"):
+        tilt += Decimal("0.10")
+    elif (reg == "RISK_ON_BULL" and norm_dir == "SHORT") or (reg == "RISK_OFF_BEAR" and norm_dir == "LONG"):
+        tilt -= Decimal("0.10")
+
+    drift_tilt = max(Decimal("-1.00"), min(Decimal("1.00"), tilt)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    # Never widen stop past 1.0R; trim up to 12% on counter-trend fades
+    stop_mult = (_ONE + (min(_ZERO, drift_tilt) * Decimal("0.12"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    tp1_mult = (_ONE + (drift_tilt * Decimal("0.15"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    tp2_mult = (Decimal("2.20") + (drift_tilt * Decimal("0.60"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+    stop_dist = base_risk * stop_mult
+    tp1_dist = base_risk * tp1_mult
+    tp2_dist = base_risk * tp2_mult
+
+    if norm_dir == "SHORT":
+        stop_px = entry_price_usd + stop_dist
+        tp1_px = max(entry_price_usd * Decimal("0.15"), entry_price_usd - tp1_dist)
+        tp2_px = max(entry_price_usd * Decimal("0.08"), entry_price_usd - tp2_dist)
+        if tp2_px >= tp1_px:
+            tp2_px = max(entry_price_usd * Decimal("0.05"), tp1_px * Decimal("0.92"))
+    else:
+        stop_px = max(entry_price_usd * Decimal("0.05"), entry_price_usd - stop_dist)
+        tp1_px = entry_price_usd + tp1_dist
+        tp2_px = entry_price_usd + tp2_dist
+        if tp2_px <= tp1_px:
+            tp2_px = tp1_px * Decimal("1.08")
+
+    return FodraDriftExitResult(
+        stop_price_usd=stop_px,
+        tp1_price_usd=tp1_px,
+        target_price_usd=tp2_px,
+        drift_tilt=drift_tilt,
+        stop_r_mult=stop_mult,
+        tp1_r_mult=tp1_mult,
+        tp2_r_mult=tp2_mult,
+    )
+
+
+@dataclass(frozen=True)
+class AmsaAllocationDecision:
+    """Statistically gated 3-environment AMSA regime meta-allocation decision (`arXiv:2204.13265`)."""
+
+    gate_status: str  # "WARMUP_NEUTRAL" | "ACTIVE_INSUFFICIENT_LEG_N" | "ACTIVE_ALLOCATING"
+    leg_action: str  # "NEUTRAL" | "PROMOTED" | "REDUCED" | "BENCHED"
+    scope: str  # "warmup" | "regime_specific" | "engine_direction_global"
+    soak_days: int
+    min_soak_days: int
+    sample_n: int
+    win_rate_pct: Decimal | None
+    mean_return_pct: Decimal | None
+    excess_vs_btc_pct: Decimal | None
+    size_multiplier: Decimal
+    score_adj_pts: Decimal
+
+
+def compute_amsa_regime_allocation(
+    *,
+    engine: str,
+    direction: str,
+    btc_regime: str,
+    soak_days: int,
+    closed_reference_trades: Sequence[Mapping[str, Any]],
+    btc_regime_benchmark_avg_pct: Decimal = _ZERO,
+    min_soak_days: int = 30,
+    min_leg_trades: int = 12,
+    bench_win_rate_pct: Decimal = Decimal("40.0"),
+    bench_avg_return_pct: Decimal = Decimal("-0.50"),
+    as_of_utc: datetime | None = None,
+) -> AmsaAllocationDecision:
+    """Evaluate AMSA 3-env leg allocation strictly from causal past closed Arena trades (`arXiv:2204.13265`).
+
+    Enforces a hard `soak_days >= min_soak_days` (default 30d) warmup guardrail so the meta-allocator
+    never overfits or whipsaws during early soak.
+    """
+    soak = max(0, int(soak_days))
+    req_soak = max(1, int(min_soak_days))
+    req_n = max(3, int(min_leg_trades))
+
+    if soak < req_soak:
+        return AmsaAllocationDecision(
+            gate_status="WARMUP_NEUTRAL",
+            leg_action="NEUTRAL",
+            scope="warmup",
+            soak_days=soak,
+            min_soak_days=req_soak,
+            sample_n=0,
+            win_rate_pct=None,
+            mean_return_pct=None,
+            excess_vs_btc_pct=None,
+            size_multiplier=Decimal("1.00"),
+            score_adj_pts=Decimal("0.0"),
+        )
+
+    norm_eng = engine.strip().lower()
+    norm_dir = "SHORT" if "SHORT" in direction.strip().upper() else "LONG"
+    norm_reg = btc_regime.strip().upper() or "CHOP_NEUTRAL"
+    ref_cutoff = as_of_utc.astimezone(timezone.utc) if as_of_utc is not None else None
+
+    regime_rets: list[Decimal] = []
+    global_rets: list[Decimal] = []
+    for tr in closed_reference_trades:
+        if str(tr.get("status") or "CLOSED").upper() != "CLOSED":
+            continue
+        if ref_cutoff is not None:
+            closed_dt = _parse_iso_dt_utc(tr.get("closed_at_utc"))
+            if closed_dt is None or closed_dt >= ref_cutoff:
+                continue  # Strict Gate V5.1 causal boundary (zero lookahead)
+        tr_eng = str(tr.get("primary_engine") or "").strip().lower()
+        tr_dir = "SHORT" if "SHORT" in str(tr.get("direction") or "").upper() else "LONG"
+        if tr_eng != norm_eng or tr_dir != norm_dir:
+            continue
+        ret_pct = _to_finite_decimal(tr.get("realized_pnl_pct"), default=Decimal("NaN"))
+        if not ret_pct.is_finite():
+            continue
+        global_rets.append(ret_pct)
+        tr_reg = str(tr.get("btc_regime_at_entry") or "CHOP_NEUTRAL").strip().upper()
+        if tr_reg == norm_reg:
+            regime_rets.append(ret_pct)
+
+    if len(regime_rets) >= req_n:
+        sample = regime_rets
+        scope = "regime_specific"
+    elif len(global_rets) >= req_n:
+        sample = global_rets
+        scope = "engine_direction_global"
+    else:
+        return AmsaAllocationDecision(
+            gate_status="ACTIVE_INSUFFICIENT_LEG_N",
+            leg_action="NEUTRAL",
+            scope="engine_direction_global",
+            soak_days=soak,
+            min_soak_days=req_soak,
+            sample_n=len(global_rets),
+            win_rate_pct=None,
+            mean_return_pct=None,
+            excess_vs_btc_pct=None,
+            size_multiplier=Decimal("1.00"),
+            score_adj_pts=Decimal("0.0"),
+        )
+
+    n = len(sample)
+    wins = sum(1 for r in sample if r > _ZERO)
+    wr_pct = ((Decimal(wins) / Decimal(n)) * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+    mean_ret = (sum(sample, _ZERO) / Decimal(n)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+    std_ret = _sample_std_decimal(sample)
+    btc_bench = _to_finite_decimal(btc_regime_benchmark_avg_pct, default=_ZERO)
+    excess_btc = (mean_ret - btc_bench).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+    if mean_ret <= bench_avg_return_pct and wr_pct < bench_win_rate_pct and excess_btc < _ZERO:
+        return AmsaAllocationDecision(
+            gate_status="ACTIVE_ALLOCATING",
+            leg_action="BENCHED",
+            scope=scope,
+            soak_days=soak,
+            min_soak_days=req_soak,
+            sample_n=n,
+            win_rate_pct=wr_pct,
+            mean_return_pct=mean_ret,
+            excess_vs_btc_pct=excess_btc,
+            size_multiplier=Decimal("0.00"),
+            score_adj_pts=Decimal("0.0"),
+        )
+
+    if mean_ret > Decimal("0.50") and excess_btc > _ZERO and wr_pct >= Decimal("50.0"):
+        denom = max(Decimal("1.50"), std_ret)
+        z_score = mean_ret / denom
+        mult = max(Decimal("1.05"), min(Decimal("1.45"), _ONE + (z_score * Decimal("0.30")))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_EVEN
+        )
+        return AmsaAllocationDecision(
+            gate_status="ACTIVE_ALLOCATING",
+            leg_action="PROMOTED",
+            scope=scope,
+            soak_days=soak,
+            min_soak_days=req_soak,
+            sample_n=n,
+            win_rate_pct=wr_pct,
+            mean_return_pct=mean_ret,
+            excess_vs_btc_pct=excess_btc,
+            size_multiplier=mult,
+            score_adj_pts=Decimal("3.0"),
+        )
+
+    if mean_ret < _ZERO:
+        return AmsaAllocationDecision(
+            gate_status="ACTIVE_ALLOCATING",
+            leg_action="REDUCED",
+            scope=scope,
+            soak_days=soak,
+            min_soak_days=req_soak,
+            sample_n=n,
+            win_rate_pct=wr_pct,
+            mean_return_pct=mean_ret,
+            excess_vs_btc_pct=excess_btc,
+            size_multiplier=Decimal("0.70"),
+            score_adj_pts=Decimal("-3.0"),
+        )
+
+    return AmsaAllocationDecision(
+        gate_status="ACTIVE_ALLOCATING",
+        leg_action="NEUTRAL",
+        scope=scope,
+        soak_days=soak,
+        min_soak_days=req_soak,
+        sample_n=n,
+        win_rate_pct=wr_pct,
+        mean_return_pct=mean_ret,
+        excess_vs_btc_pct=excess_btc,
+        size_multiplier=Decimal("1.00"),
+        score_adj_pts=Decimal("0.0"),
     )

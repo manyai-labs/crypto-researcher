@@ -685,6 +685,17 @@ export interface ArenaOverviewResponse {
     control_equity_usd: string;
     control_net_return_pct: string;
   };
+  wave2_telemetry?: {
+    updated_at_utc: string | null;
+    btc_regime: string;
+    l2_verified_coins: number;
+    mmhp_coins_monitored: number;
+    mmhp_evaluated_coins: number;
+    mmhp_flagged_coins: string[];
+    arena_soak_days: number;
+    amsa_min_soak_days: number;
+    amsa_gate_status: string;
+  };
   leaderboard: ArenaLeaderboardRow[];
   equity_curves: Record<string, ArenaEquityPoint[]>;
 }
