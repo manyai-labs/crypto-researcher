@@ -20,7 +20,13 @@ from ..opportunities.paper_trader import (
 )
 from ..opportunities.universe import to_decimal
 from ..storage.factory import CruxStore
-from .models import compute_feys_varclock_size, fit_le_ou_funding_model
+from .models import (
+    compute_amsa_regime_allocation,
+    compute_feys_varclock_size,
+    compute_fodra_drift_exit_levels,
+    compute_glft_liquidity_cap,
+    fit_le_ou_funding_model,
+)
 from .protocol import ArenaEntryOrder, ArenaStrategy
 from .tape import SharedMarketTape
 
@@ -756,6 +762,322 @@ class WideNetAllSignalsStrategy:
         return _default_exit_levels(order, entry_price_usd)
 
 
+class MmhpWashBurstVetoStrategy:
+    """C5 (`arXiv:2502.04027v1`): Single-factor MMHP zero-return wash-burst veto & dampener over C0."""
+
+    strategy_key = "mmhp_washburst_veto"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        cfg = cohort_row.get("config") or {}
+        veto_thresh = to_decimal(cfg.get("veto_score_threshold"), default=Decimal("70.0"))
+        dampen_thresh = to_decimal(cfg.get("dampen_score_threshold"), default=Decimal("50.0"))
+        dampen_pts = to_decimal(cfg.get("dampen_penalty_pts"), default=Decimal("12.0"))
+
+        def _mmhp_eval(
+            sym: str,
+            _norm_dir: str,
+            raw_score: Decimal,
+            _setup: dict[str, Any],
+            cur_tape: SharedMarketTape,
+        ) -> tuple[Decimal, dict[str, Any]] | None:
+            wb = cur_tape.washburst_by_coin.get(sym)
+            if not wb or wb.get("status") != "evaluated":
+                return raw_score, {"mmhp_status": "insufficient_trades"}
+            wb_score = to_decimal(wb.get("wash_burst_score"), default=_ZERO)
+            meta: dict[str, Any] = {
+                "mmhp_score": str(wb_score),
+                "mmhp_zero_ret_ratio": str(wb.get("zero_return_ratio", "0")),
+                "mmhp_burst_ratio": str(wb.get("burst_intensity_ratio", "0")),
+                "mmhp_trades_n": int(wb.get("sample_trades") or 0),
+            }
+            if wb_score >= veto_thresh:
+                return None  # Hard veto: active wash-burst manipulation signature
+            if wb_score >= dampen_thresh:
+                penalized = max(_ZERO, raw_score - dampen_pts).quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+                meta["mmhp_status"] = "dampened"
+                meta["mmhp_penalty_pts"] = str(dampen_pts)
+                return penalized, meta
+            meta["mmhp_status"] = "clean"
+            return raw_score, meta
+
+        return _select_control_candidates(
+            tape=tape,
+            open_trades=open_trades,
+            cohort_row=cohort_row,
+            store=store,
+            enforce_dir_cap=True,
+            score_override_fn=_mmhp_eval,
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (order, tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        return to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (tape, cohort_row)
+        return _default_exit_levels(order, entry_price_usd)
+
+
+class DriftLiquidityOverlayStrategy:
+    """C6 (`arXiv:1206.4810v1` + `arXiv:1105.3115v5`): GLFT L2 liquidity scaling/veto + Fodra drift-tilted exits."""
+
+    strategy_key = "drift_liquidity_overlay"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        cfg = cohort_row.get("config") or {}
+        base_sz = to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+        min_sz = to_decimal(cfg.get("min_size_usd"), default=Decimal("350.00"))
+        max_sz = to_decimal(cfg.get("max_size_usd"), default=Decimal("1400.00"))
+        min_depth_veto = to_decimal(cfg.get("min_depth_veto_usd"), default=Decimal("150000"))
+        max_slip_bps = to_decimal(cfg.get("max_slippage_bps"), default=Decimal("20.0"))
+        sqrt24 = Decimal("24").sqrt()
+
+        def _glft_eval(
+            sym: str,
+            _norm_dir: str,
+            raw_score: Decimal,
+            setup: dict[str, Any],
+            cur_tape: SharedMarketTape,
+        ) -> tuple[Decimal, dict[str, Any]] | None:
+            mkt = cur_tape.all_hl_markets.get(sym)
+            raw_m = setup.get("metrics")
+            metrics_map: dict[str, Any] = raw_m if isinstance(raw_m, dict) else {}
+            depth_2pct = cur_tape.depth_2pct_by_coin.get(sym)
+            if depth_2pct is None and metrics_map.get("hl_depth_2pct_usd") is not None:
+                cand_d = to_decimal(metrics_map.get("hl_depth_2pct_usd"), default=_ZERO)
+                if cand_d > _ZERO:
+                    depth_2pct = cand_d
+            day_vol = mkt.day_volume_usd if mkt is not None else None
+
+            # Causal daily vol estimate from hourly tape returns, ATR%, or 24h move
+            sigma_daily = Decimal("0.055")
+            rmap = cur_tape.hourly_returns_by_coin.get(sym)
+            if rmap and len(rmap) >= 6:
+                vals = list(rmap.values())
+                mu = sum(vals, _ZERO) / Decimal(len(vals))
+                var = sum(((x - mu) ** 2 for x in vals), _ZERO) / Decimal(len(vals) - 1)
+                if var > _ZERO:
+                    sigma_daily = max(Decimal("0.015"), min(Decimal("0.25"), var.sqrt() * sqrt24))
+            elif metrics_map.get("atr_1h_pct") is not None:
+                atr_pct = to_decimal(metrics_map.get("atr_1h_pct"), default=_ZERO)
+                if atr_pct > _ZERO:
+                    sigma_daily = max(Decimal("0.015"), min(Decimal("0.25"), (atr_pct / _HUNDRED) * sqrt24))
+            elif mkt is not None and abs(mkt.change_24h_pct) > Decimal("1"):
+                sigma_daily = max(Decimal("0.02"), min(Decimal("0.20"), abs(mkt.change_24h_pct) / _HUNDRED))
+
+            glft = compute_glft_liquidity_cap(
+                base_size_usd=base_sz,
+                depth_2pct_usd=depth_2pct,
+                day_volume_usd=day_vol,
+                sigma_daily=sigma_daily,
+                min_size_usd=min_sz,
+                max_size_usd=max_sz,
+                min_depth_veto_usd=min_depth_veto,
+                max_slippage_bps=max_slip_bps,
+            )
+            if glft.vetoed or glft.size_usd <= _ZERO:
+                return None  # Hard veto: GLFT thin-book or adverse-selection slippage cap breached
+            return raw_score, {
+                "glft_sized_usd": str(glft.size_usd),
+                "glft_est_slip_bps": str(glft.est_slippage_bps),
+                "glft_depth_factor": str(glft.depth_factor),
+                "glft_vol_factor": str(glft.vol_factor),
+                "glft_l2_verified": glft.l2_verified,
+            }
+
+        return _select_control_candidates(
+            tape=tape,
+            open_trades=open_trades,
+            cohort_row=cohort_row,
+            store=store,
+            enforce_dir_cap=True,
+            score_override_fn=_glft_eval,
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        base_sz = to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+        sized = to_decimal(order.decision_meta.get("glft_sized_usd"), default=base_sz)
+        return sized if sized > _ZERO else base_sz
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = cohort_row
+        base_stop, base_tp1, base_target = _default_exit_levels(order, entry_price_usd)
+        if base_stop is None:
+            return base_stop, base_tp1, base_target
+        metrics = order.metrics if isinstance(order.metrics, dict) else {}
+        trend_state = str(metrics.get("trend_state") or "NEUTRAL")
+        slope_raw = metrics.get("trend_slope_12h_pct")
+        slope_dec = to_decimal(slope_raw, default=Decimal("0")) if slope_raw not in (None, "") else None
+        flow_raw = metrics.get("whale_flow_delta_pts")
+        flow_dec = to_decimal(flow_raw, default=Decimal("0")) if flow_raw not in (None, "") else None
+        fodra = compute_fodra_drift_exit_levels(
+            direction=order.direction,
+            entry_price_usd=entry_price_usd,
+            base_stop_px=base_stop,
+            trend_state=trend_state,
+            slope_12h_pct=slope_dec,
+            whale_flow_delta_pts=flow_dec,
+            btc_regime=tape.btc_regime,
+        )
+        order.decision_meta["fodra_drift_tilt"] = str(fodra.drift_tilt)
+        order.decision_meta["fodra_stop_r"] = str(fodra.stop_r_mult)
+        order.decision_meta["fodra_tp1_r"] = str(fodra.tp1_r_mult)
+        order.decision_meta["fodra_tp2_r"] = str(fodra.tp2_r_mult)
+        return (
+            _format_level_decimal(fodra.stop_price_usd),
+            _format_level_decimal(fodra.tp1_price_usd),
+            _format_level_decimal(fodra.target_price_usd),
+        )
+
+
+class AmsaGatedAllocatorStrategy:
+    """C7 (`arXiv:2204.13265`): Statistically gated 3-env AMSA regime meta-allocator (hard 30d forward warmup)."""
+
+    strategy_key = "amsa_gated_allocator"
+    paradigm = "TAKER_SWING"
+
+    def decide_entries(
+        self,
+        *,
+        tape: SharedMarketTape,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+        store: CruxStore,
+    ) -> list[ArenaEntryOrder]:
+        cfg = cohort_row.get("config") or {}
+        min_soak_days = int(cfg.get("min_soak_days", 30))
+        min_leg_trades = int(cfg.get("min_leg_trades", 12))
+        bench_wr = to_decimal(cfg.get("bench_win_rate_pct"), default=Decimal("40.0"))
+        bench_ret = to_decimal(cfg.get("bench_avg_return_pct"), default=Decimal("-0.50"))
+
+        def _amsa_eval(
+            _sym: str,
+            norm_dir: str,
+            raw_score: Decimal,
+            setup: dict[str, Any],
+            cur_tape: SharedMarketTape,
+        ) -> tuple[Decimal, dict[str, Any]] | None:
+            eng = str(setup.get("primary_engine") or "scanner").strip().lower()
+            dec = compute_amsa_regime_allocation(
+                engine=eng,
+                direction=norm_dir,
+                btc_regime=cur_tape.btc_regime,
+                soak_days=cur_tape.arena_soak_days,
+                closed_reference_trades=cur_tape.amsa_reference_trades,
+                btc_regime_benchmark_avg_pct=cur_tape.btc_regime_benchmark_avg_pct,
+                min_soak_days=min_soak_days,
+                min_leg_trades=min_leg_trades,
+                bench_win_rate_pct=bench_wr,
+                bench_avg_return_pct=bench_ret,
+                as_of_utc=cur_tape.scanned_at_utc,
+            )
+            if dec.leg_action == "BENCHED":
+                return None  # Rotated to AMSA idle_env after statistical soak proof
+            eff_sc = max(_ZERO, min(_HUNDRED, raw_score + dec.score_adj_pts)).quantize(
+                Decimal("0.1"), rounding=ROUND_HALF_EVEN
+            )
+            meta: dict[str, Any] = {
+                "amsa_gate_status": dec.gate_status,
+                "amsa_leg_action": dec.leg_action,
+                "amsa_scope": dec.scope,
+                "amsa_soak_days": dec.soak_days,
+                "amsa_min_soak_days": dec.min_soak_days,
+                "amsa_sample_n": dec.sample_n,
+                "amsa_size_mult": str(dec.size_multiplier),
+                "amsa_score_adj": str(dec.score_adj_pts),
+            }
+            if dec.win_rate_pct is not None:
+                meta["amsa_leg_wr_pct"] = str(dec.win_rate_pct)
+            if dec.mean_return_pct is not None:
+                meta["amsa_leg_mean_pct"] = str(dec.mean_return_pct)
+            return eff_sc, meta
+
+        return _select_control_candidates(
+            tape=tape,
+            open_trades=open_trades,
+            cohort_row=cohort_row,
+            store=store,
+            enforce_dir_cap=True,
+            score_override_fn=_amsa_eval,
+        )
+
+    def size_position(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        tape: SharedMarketTape,
+        equity_usd: Decimal,
+        open_trades: list[dict[str, Any]],
+        cohort_row: dict[str, Any],
+    ) -> Decimal:
+        _ = (tape, equity_usd, open_trades)
+        cfg = cohort_row.get("config") or {}
+        base_sz = to_decimal(cfg.get("flat_size_usd"), default=Decimal("1000.00"))
+        mult = to_decimal(order.decision_meta.get("amsa_size_mult"), default=Decimal("1.00"))
+        mult = max(Decimal("0.50"), min(Decimal("1.50"), mult))
+        return (base_sz * mult).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+    def compute_exit_levels(
+        self,
+        *,
+        order: ArenaEntryOrder,
+        entry_price_usd: Decimal,
+        tape: SharedMarketTape,
+        cohort_row: dict[str, Any],
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        _ = (tape, cohort_row)
+        return _default_exit_levels(order, entry_price_usd)
+
+
 _STRATEGY_REGISTRY: dict[str, ArenaStrategy] = {
     "control_v3": ControlV3Strategy(),
     "btc_buy_hold": BtcBuyHoldBenchmark(),
@@ -765,6 +1087,9 @@ _STRATEGY_REGISTRY: dict[str, ArenaStrategy] = {
     "feys_varclock_sizing": FeysVarClockSizingStrategy(),
     "lvr_defi_trap": LvrDefiTrapStrategy(),
     "wide_net_all_signals": WideNetAllSignalsStrategy(),
+    "mmhp_washburst_veto": MmhpWashBurstVetoStrategy(),
+    "drift_liquidity_overlay": DriftLiquidityOverlayStrategy(),
+    "amsa_gated_allocator": AmsaGatedAllocatorStrategy(),
 }
 
 
@@ -874,6 +1199,74 @@ WAVE1_COHORT_SPECS: tuple[dict[str, Any], ...] = (
             "max_open": 50,
             "alert_reserve": 10,
             "stop_cooldown_hours": 6,
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "c5-mmhp-washburst-veto",
+        "display_name": "C5: MMHP Wash-Burst Veto",
+        "paper_ref": "arXiv:2502.04027v1",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "mmhp_washburst_veto",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "flat_size_usd": "1000.00",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "max_same_direction": 4,
+            "stop_cooldown_hours": 48,
+            "veto_score_threshold": "70.0",
+            "dampen_score_threshold": "50.0",
+            "dampen_penalty_pts": "12.0",
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "c6-drift-liquidity-overlay",
+        "display_name": "C6: Drift + GLFT Liquidity",
+        "paper_ref": "arXiv:1206.4810v1+1105.3115v5",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "drift_liquidity_overlay",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "flat_size_usd": "1000.00",
+            "min_size_usd": "350.00",
+            "max_size_usd": "1400.00",
+            "min_depth_veto_usd": "150000",
+            "max_slippage_bps": "20.0",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "max_same_direction": 4,
+            "stop_cooldown_hours": 48,
+            "roundtrip_cost_bps": "12.0",
+        },
+    },
+    {
+        "cohort_id": "c7-amsa-gated-allocator",
+        "display_name": "C7: AMSA Regime Allocator",
+        "paper_ref": "arXiv:2204.13265",
+        "paradigm": "TAKER_SWING",
+        "strategy_key": "amsa_gated_allocator",
+        "parent_cohort_id": "control-v3",
+        "starting_equity_usd": Decimal("10000.00"),
+        "config": {
+            "version": "1.0",
+            "min_score": "75",
+            "flat_size_usd": "1000.00",
+            "max_open": 12,
+            "alert_reserve": 6,
+            "max_same_direction": 4,
+            "stop_cooldown_hours": 48,
+            "min_soak_days": 30,
+            "min_leg_trades": 12,
+            "bench_win_rate_pct": "40.0",
+            "bench_avg_return_pct": "-0.50",
             "roundtrip_cost_bps": "12.0",
         },
     },

@@ -13,6 +13,7 @@ Hard Invariants:
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any
@@ -379,6 +380,34 @@ def build_arena_overview_payload(
             }
         )
 
+    wave2_telemetry: dict[str, Any] = {
+        "updated_at_utc": None,
+        "btc_regime": "CHOP_NEUTRAL",
+        "l2_verified_coins": 0,
+        "mmhp_coins_monitored": 0,
+        "mmhp_evaluated_coins": 0,
+        "mmhp_flagged_coins": [],
+        "arena_soak_days": ctrl_info["soak_days"] if ctrl_info is not None else 0,
+        "amsa_min_soak_days": 30,
+        "amsa_gate_status": (
+            "ACTIVE_ALLOCATING"
+            if (ctrl_info is not None and int(ctrl_info["soak_days"]) >= 30)
+            else "WARMUP_NEUTRAL"
+        ),
+    }
+    try:
+        raw_w2 = store.get_state("arena_wave2_telemetry_json")
+        if raw_w2:
+            parsed_w2 = json.loads(raw_w2)
+            if isinstance(parsed_w2, dict):
+                wave2_telemetry.update(parsed_w2)
+                live_soak = ctrl_info["soak_days"] if ctrl_info is not None else int(wave2_telemetry.get("arena_soak_days") or 0)
+                wave2_telemetry["arena_soak_days"] = live_soak
+                req_soak = int(wave2_telemetry.get("amsa_min_soak_days") or 30)
+                wave2_telemetry["amsa_gate_status"] = "ACTIVE_ALLOCATING" if live_soak >= req_soak else "WARMUP_NEUTRAL"
+    except Exception:
+        pass
+
     return {
         "as_of_utc": ref_now.isoformat(),
         "n_trials_cumulative": n_trials_cum,
@@ -400,6 +429,7 @@ def build_arena_overview_payload(
             "control_equity_usd": str(mtm_by_cohort["control-v3"]["equity_usd"]) if "control-v3" in mtm_by_cohort else "10000.00",
             "control_net_return_pct": str(ctrl_net_pct),
         },
+        "wave2_telemetry": wave2_telemetry,
         "leaderboard": leaderboard,
         "equity_curves": equity_curves,
     }

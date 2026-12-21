@@ -24,6 +24,9 @@ const COHORT_COLORS: Record<string, string> = {
   'c2-feys-varclock': '#a78bfa',
   'c3-lvr-defi-trap': '#f472b6',
   'c4-all-signals-50': '#22d3ee',
+  'c5-mmhp-washburst-veto': '#fb923c',
+  'c6-drift-liquidity-overlay': '#818cf8',
+  'c7-amsa-gated-allocator': '#facc15',
   'b0-btc-hodl': '#f59e0b',
   'b1-ew-perps': '#94a3b8',
   'b2-random-sign': '#fb7185',
@@ -213,9 +216,10 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
       new Set([
         'control-v3',
         'c1-le-ou-funding',
-        'c2-feys-varclock',
-        'c3-lvr-defi-trap',
         'c4-all-signals-50',
+        'c5-mmhp-washburst-veto',
+        'c6-drift-liquidity-overlay',
+        'c7-amsa-gated-allocator',
         'b0-btc-hodl',
       ])
   );
@@ -289,6 +293,27 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
     } finally {
       setSyncing(false);
     }
+  };
+
+  const applyCurvePreset = (preset: 'wave1' | 'wave2' | 'benchmarks' | 'all') => {
+    if (!data) return;
+    if (preset === 'wave1') {
+      setVisibleIds(
+        new Set(['control-v3', 'c1-le-ou-funding', 'c2-feys-varclock', 'c3-lvr-defi-trap', 'c4-all-signals-50', 'b0-btc-hodl'])
+      );
+      return;
+    }
+    if (preset === 'wave2') {
+      setVisibleIds(
+        new Set(['control-v3', 'c5-mmhp-washburst-veto', 'c6-drift-liquidity-overlay', 'c7-amsa-gated-allocator', 'b0-btc-hodl'])
+      );
+      return;
+    }
+    if (preset === 'benchmarks') {
+      setVisibleIds(new Set(['control-v3', 'b0-btc-hodl', 'b1-ew-perps', 'b2-random-sign']));
+      return;
+    }
+    setVisibleIds(new Set(data.leaderboard.map((r) => r.cohort_id)));
   };
 
   const toggleSeries = (cohortId: string) => {
@@ -410,16 +435,88 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
         </div>
       </div>
 
+      {/* Stage 3 Wave 2 Live Telemetry Strip */}
+      {data?.wave2_telemetry ? (
+        <div
+          data-testid="arena-wave2-telemetry"
+          className="grid grid-cols-1 gap-3 md:grid-cols-3"
+        >
+          <div className="rounded-xl border border-orange-400/20 bg-[#0c1018] px-3.5 py-2.5">
+            <div className="flex items-center justify-between font-mono text-[10.5px] uppercase tracking-wider text-orange-300/90">
+              <span>C5 · MMHP Wash-Burst WS</span>
+              <span className="text-[#8d99ae]">arXiv:2502.04027</span>
+            </div>
+            <div className="mt-1 font-mono text-[12.5px] text-[#eef1f6] tabular-nums">
+              {data.wave2_telemetry.mmhp_evaluated_coins} / {data.wave2_telemetry.mmhp_coins_monitored} coins evaluated
+            </div>
+            <div className="mt-0.5 truncate text-[11px] text-[#8d99ae]">
+              {data.wave2_telemetry.mmhp_flagged_coins.length > 0
+                ? `Flagged: ${data.wave2_telemetry.mmhp_flagged_coins.join(', ')}`
+                : 'Clean bounded trades WS buffer (0 wash bursts)'}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-indigo-400/20 bg-[#0c1018] px-3.5 py-2.5">
+            <div className="flex items-center justify-between font-mono text-[10.5px] uppercase tracking-wider text-indigo-300/90">
+              <span>C6 · GLFT + Fodra Drift</span>
+              <span className="text-[#8d99ae]">arXiv:1206+1105</span>
+            </div>
+            <div className="mt-1 font-mono text-[12.5px] text-[#eef1f6] tabular-nums">
+              {data.wave2_telemetry.l2_verified_coins} L2-verified books · {data.wave2_telemetry.btc_regime}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#8d99ae]">
+              L2 depth/vol cap + causal drift-tilted TP1/TP2 exits
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-yellow-400/20 bg-[#0c1018] px-3.5 py-2.5">
+            <div className="flex items-center justify-between font-mono text-[10.5px] uppercase tracking-wider text-yellow-300/90">
+              <span>C7 · AMSA Regime Gate</span>
+              <span className="text-[#8d99ae]">arXiv:2204.13265</span>
+            </div>
+            <div className="mt-1 font-mono text-[12.5px] text-[#eef1f6] tabular-nums">
+              {data.wave2_telemetry.amsa_gate_status === 'ACTIVE_ALLOCATING'
+                ? `ACTIVE (${data.wave2_telemetry.arena_soak_days}d soak)`
+                : `WARMUP NEUTRAL (${data.wave2_telemetry.arena_soak_days}d / ${data.wave2_telemetry.amsa_min_soak_days}d)`}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#8d99ae]">
+              3-env allocator locked neutral until ≥{data.wave2_telemetry.amsa_min_soak_days}d clean forward tape
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {/* Multi-Cohort $10K Equity Curve Chart */}
       <div className="rounded-xl border border-white/[0.09] bg-[#0c1018] p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-[14px] font-semibold text-[#eef1f6]">Normalized $10,000 Equity Curves</h2>
             <p className="text-[11.5px] text-[#7c889e]">
-              Solid lines = active taker strategies · Dashed lines = passive & placebo benchmarks
+              Solid lines = active taker strategies · Dashed lines = passive &amp; placebo benchmarks
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                ['wave1', 'Wave 1'],
+                ['wave2', 'Wave 2'],
+                ['benchmarks', 'Benchmarks'],
+                ['all', 'All'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                data-testid={`arena-preset-${key}`}
+                onClick={() => applyCurvePreset(key)}
+                className="rounded-md border border-white/[0.10] bg-[#111622] px-2 py-1 font-mono text-[10.5px] text-[#b6c0d2] transition-colors hover:border-white/[0.24] hover:text-white"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="mb-3 flex flex-wrap items-center gap-1.5">
             {sortedRows.map((row, idx) => {
               const active = visibleIds.has(row.cohort_id);
               const color = cohortColor(row.cohort_id, idx);
@@ -440,7 +537,6 @@ export function PaperArenaSurface({ onToast }: { onToast: (msg: string) => void 
                 </button>
               );
             })}
-          </div>
         </div>
 
         <ArenaEquityChart

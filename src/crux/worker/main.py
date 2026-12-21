@@ -83,6 +83,8 @@ class CruxWorker:
         self.ws_stream = HyperliquidMarkStream(
             on_ticks=self._on_ws_ticks,
             callback_min_interval_sec=2.0,
+            initial_trade_coins=("BTC", "ETH", "SOL", "HYPE", "AAVE", "LINK", "STRK", "UNI", "WLD", "PUMP", "LTC", "NEAR"),
+            max_trade_coins=32,
         )
 
     def _store(self) -> CruxStore:
@@ -290,7 +292,8 @@ class CruxWorker:
                         due = True
                 if due:
                     async with self.scan_lock:
-                        await run_opportunity_scan(
+                        wb_snapshot = self.ws_stream.snapshot_trade_washbursts(now=now_dt)
+                        scan_res = await run_opportunity_scan(
                             vault_dir=self.vault_dir,
                             ledger_path=self.ledger_path,
                             db_path=self.db_path,
@@ -299,7 +302,11 @@ class CruxWorker:
                             notify=self.notify,
                             dry_run_notify=not self.notify,
                             use_whale_cache=True,
+                            washburst_by_coin=wb_snapshot,
                         )
+                        active_coins = scan_res.engine_meta.get("active_trade_coins")
+                        if isinstance(active_coins, list) and active_coins:
+                            self.ws_stream.set_trade_coins(active_coins)
                         self.scan_cycles += 1
                         self._scan_backoff_sec = 0.0
                         self.last_errors.pop("opportunity_scan", None)
