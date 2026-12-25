@@ -388,3 +388,52 @@ async def test_hl_mark_stream_run_forever_against_local_ws_server() -> None:
     assert received_sub == [{"method": "subscribe", "subscription": {"type": "allMids"}}]
     assert observed == {"BTC": Decimal("101250.25"), "SOL": Decimal("215.5")}
     assert stream.messages_received >= 1
+
+
+def test_vps_storage_caps_defaults_and_drop_chunks_guardrails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify live_price_ticks recording defaults off, TimescaleDB drop_chunks is wired, and VPS caps stay <50GB."""
+    monkeypatch.delenv("CRUX_RECORD_PRICE_TICKS", raising=False)
+    w_default = CruxWorker(
+        vault_dir=Path("crux-vault"),
+        ledger_path=tmp_path / "ledger.jsonl",
+        db_path=tmp_path / "crux.db",
+        shadow_db_path=tmp_path / "shadow.db",
+        notify=False,
+        enable_ws=False,
+    )
+    assert w_default.record_price_ticks is False
+
+    monkeypatch.setenv("CRUX_RECORD_PRICE_TICKS", "1")
+    w_opt_in = CruxWorker(
+        vault_dir=Path("crux-vault"),
+        ledger_path=tmp_path / "ledger.jsonl",
+        db_path=tmp_path / "crux.db",
+        shadow_db_path=tmp_path / "shadow.db",
+        notify=False,
+        enable_ws=False,
+    )
+    assert w_opt_in.record_price_ticks is True
+
+    pg_src = Path("src/crux/storage/postgres.py").read_text(encoding="utf-8")
+    assert "add_retention_policy('live_price_ticks'" in pg_src
+    assert "SELECT drop_chunks(%s::regclass, older_than => %s)" in pg_src
+
+    compose_src = Path("docker/docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert 'max-size: "10m"' in compose_src
+    assert 'max-file: "3"' in compose_src
+    assert "CRUX_RECORD_PRICE_TICKS=${CRUX_RECORD_PRICE_TICKS:-0}" in compose_src
+    assert compose_src.count("logging: *default-logging") == 5
+
+    monitor_src = Path("scripts/vps/health_monitor.sh").read_text(encoding="utf-8")
+    assert "CRUX_STORAGE_HARD_CAP_GB:-45" in monitor_src
+    assert "measure_crux_storage_mb" in monitor_src
+    assert "reclaim_crux_storage" in monitor_src
+
+    backup_src = Path("scripts/vps/backup_crux_ledger.sh").read_text(encoding="utf-8")
+    assert "CRUX_BACKUP_MAX_TOTAL_MB:-4096" in backup_src
+
+    deploy_src = Path("scripts/vps/deploy_crux.sh").read_text(encoding="utf-8")
+    assert "docker builder prune -f" in deploy_src
+

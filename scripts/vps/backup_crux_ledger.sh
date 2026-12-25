@@ -13,6 +13,7 @@ PG_CONTAINER="${CRUX_POSTGRES_CONTAINER:-crux-postgres-1}"
 BACKUP_DIR="${CRUX_BACKUP_DIR:-/var/backups/crux}"
 KEY_FILE="${CRUX_BACKUP_KEY_FILE:-/root/.crux-backup-key}"
 RETENTION_DAYS="${CRUX_BACKUP_RETENTION_DAYS:-14}"
+MAX_BACKUP_MB="${CRUX_BACKUP_MAX_TOTAL_MB:-4096}"
 NOTIFY_OK=0
 if [[ "${1:-}" == "--notify-ok" ]]; then
   NOTIFY_OK=1
@@ -155,12 +156,23 @@ fi
 sha256sum "$ARCHIVE_OUT" > "${ARCHIVE_OUT}.sha256"
 chmod 600 "${ARCHIVE_OUT}.sha256"
 
-# 5. Rotate encrypted backups older than RETENTION_DAYS
+# 5. Rotate encrypted backups older than RETENTION_DAYS and enforce hard MAX_BACKUP_MB total cap (keep >= 2 newest)
 find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'crux-backup-*.tar.gz.enc' -o -name 'crux-backup-*.tar.gz.enc.sha256' \) \
   -mtime "+${RETENTION_DAYS}" -delete
 
+while true; do
+  cur_mb="$( (du -sm "$BACKUP_DIR" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
+  mapfile -t enc_files < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'crux-backup-*.tar.gz.enc' | sort)
+  if (( cur_mb <= MAX_BACKUP_MB || ${#enc_files[@]} <= 2 )); then
+    break
+  fi
+  oldest="${enc_files[0]}"
+  rm -f "$oldest" "${oldest}.sha256"
+done
+
 SIZE_BYTES="$(stat -c%s "$ARCHIVE_OUT")"
-echo "BACKUP_OK ${ARCHIVE_OUT} (${SIZE_BYTES} bytes, postgres=${HAS_POSTGRES})"
+TOTAL_BACKUP_MB="$( (du -sm "$BACKUP_DIR" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
+echo "BACKUP_OK ${ARCHIVE_OUT} (${SIZE_BYTES} bytes, dir_mb=${TOTAL_BACKUP_MB}/${MAX_BACKUP_MB}, postgres=${HAS_POSTGRES})"
 
 if [[ "$NOTIFY_OK" == "1" ]]; then
   send_telegram "CRUX VPS BACKUP OK ($(hostname)): $(basename "$ARCHIVE_OUT") (${SIZE_BYTES} bytes, postgres=${HAS_POSTGRES}, AES-256 verified, ${RETENTION_DAYS}d retention)."

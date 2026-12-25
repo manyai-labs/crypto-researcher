@@ -14,6 +14,10 @@ DEGRADED_FLAG="${STATE_DIR}/degraded"
 HEALTH_URL="${CRUX_HEALTH_URL:-https://crux.aiglobe.tech/healthz}"
 EDGE_SITES_DIR="${CRUX_EDGE_SITES_DIR:-/opt/edge-caddy/sites.d}"
 COOLDOWN_SEC="${CRUX_ALERT_COOLDOWN_SEC:-1800}"
+CRUX_DIR="${CRUX_DIR:-/opt/crux}"
+BACKUP_DIR="${CRUX_BACKUP_DIR:-/var/backups/crux}"
+STORAGE_WARN_GB="${CRUX_STORAGE_WARN_GB:-25}"
+STORAGE_HARD_CAP_GB="${CRUX_STORAGE_HARD_CAP_GB:-45}"
 
 INIT_ONLY=0
 DRY_RUN=0
@@ -133,6 +137,73 @@ discover_edge_domains() {
   ' "${files[@]}"
 }
 
+measure_crux_storage_mb() {
+  local total_kb=0
+  local path kb vol mp cname lp
+
+  for path in "$CRUX_DIR" "$BACKUP_DIR"; do
+    if [[ -d "$path" ]]; then
+      kb="$( (du -sk "$path" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
+      total_kb=$((total_kb + kb))
+    fi
+  done
+
+  for vol in crux_crux_pgdata crux_crux_runtime crux_caddy_data crux_caddy_config; do
+    mp="$(docker volume inspect -f '{{.Mountpoint}}' "$vol" 2>/dev/null || true)"
+    if [[ -n "$mp" && -d "$mp" ]]; then
+      kb="$( (du -sk "$mp" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
+      total_kb=$((total_kb + kb))
+    fi
+  done
+
+  for cname in \
+    "${CRUX_POSTGRES_CONTAINER:-crux-postgres-1}" \
+    "${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}" \
+    "${CRUX_WORKER_CONTAINER:-crux-crux-worker-1}" \
+    "${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}"; do
+    lp="$(docker inspect -f '{{.LogPath}}' "$cname" 2>/dev/null || true)"
+    if [[ -n "$lp" && -f "$lp" ]]; then
+      kb="$( (du -sk "$lp" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
+      total_kb=$((total_kb + kb))
+    fi
+  done
+
+  echo $(( (total_kb + 1023) / 1024 ))
+}
+
+reclaim_crux_storage() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  local pg_c="${CRUX_POSTGRES_CONTAINER:-crux-postgres-1}"
+  local dash_c="${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
+  local pg_user pg_db
+  pg_user="$(read_env_var CRUX_POSTGRES_USER)"
+  pg_user="${pg_user:-crux}"
+  pg_db="$(read_env_var CRUX_POSTGRES_DB)"
+  pg_db="${pg_db:-crux}"
+
+  if docker inspect -f '{{.State.Running}}' "$pg_c" 2>/dev/null | grep -qx "true"; then
+    docker exec "$pg_c" psql -U "$pg_user" -d "$pg_db" -c \
+      "SELECT drop_chunks('live_price_ticks', older_than => NOW() - INTERVAL '24 hours');" >/dev/null 2>&1 || true
+  fi
+  if docker inspect -f '{{.State.Running}}' "$dash_c" 2>/dev/null | grep -qx "true"; then
+    docker exec "$dash_c" python -c \
+      "from crux.storage.factory import get_store; from crux.storage.postgres import close_all_postgres_pools
+try:
+    get_store('/runtime/crux.db').prune_old_runtime_rows()
+finally:
+    close_all_postgres_pools()" >/dev/null 2>&1 || true
+  fi
+  if [[ -d "$BACKUP_DIR" ]]; then
+    mapfile -t enc_files < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'crux-backup-*.tar.gz.enc' | sort)
+    while (( ${#enc_files[@]} > 3 )); do
+      rm -f "${enc_files[0]}" "${enc_files[0]}.sha256"
+      enc_files=("${enc_files[@]:1}")
+    done
+  fi
+  docker image prune -f >/dev/null 2>&1 || true
+  docker builder prune -f --filter "until=72h" --keep-storage=2GB >/dev/null 2>&1 || true
+}
+
 mkdir -p "$STATE_DIR"
 
 declare -A PREV_RESTARTS=()
@@ -197,6 +268,18 @@ while IFS= read -r domain; do
   esac
 done < <(discover_edge_domains)
 
+# 3. Crux VPS storage budget guardrail (auto-reclaim > STORAGE_WARN_GB; hard alert >= STORAGE_HARD_CAP_GB < 50GB)
+CRUX_STORAGE_MB="$(measure_crux_storage_mb)"
+WARN_MB=$((STORAGE_WARN_GB * 1024))
+HARD_CAP_MB=$((STORAGE_HARD_CAP_GB * 1024))
+if (( CRUX_STORAGE_MB >= WARN_MB )); then
+  reclaim_crux_storage
+  CRUX_STORAGE_MB="$(measure_crux_storage_mb)"
+fi
+if (( CRUX_STORAGE_MB >= HARD_CAP_MB )); then
+  ISSUES+=("Crux storage ${CRUX_STORAGE_MB}MB exceeded hard cap ${STORAGE_HARD_CAP_GB}GB (<50GB limit)")
+fi
+
 NOW_EPOCH="$(date +%s)"
 
 if [[ "${#RESTARTS_DETECTED[@]}" -gt 0 ]]; then
@@ -222,4 +305,4 @@ if [[ -f "$DEGRADED_FLAG" ]]; then
   send_telegram "CRUX VPS RECOVERED ($(hostname)): all containers healthy, ${HEALTH_URL} ok, and ${CHECKED_SITES} hosted site(s) responding."
 fi
 
-echo "HEALTH_OK ($(date -u '+%Y-%m-%d %H:%M:%S UTC') | containers=${CONTAINERS[*]} | sites_checked=${CHECKED_SITES})"
+echo "HEALTH_OK ($(date -u '+%Y-%m-%d %H:%M:%S UTC') | containers=${CONTAINERS[*]} | sites_checked=${CHECKED_SITES} | crux_storage_mb=${CRUX_STORAGE_MB})"
