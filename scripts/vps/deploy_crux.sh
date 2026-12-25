@@ -83,4 +83,8 @@ done
 # 5. Refresh planned-deploy restart baseline, then run live multi-site health verification immediately
 "${CRUX_DIR}/scripts/vps/health_monitor.sh" --init
 "${CRUX_DIR}/scripts/vps/health_monitor.sh"
+
+# 6. Reclaim dangling Docker images and stale BuildKit layers (>72h, keeping up to 2GB hot cache)
+docker image prune -f >/dev/null 2>&1 || true
+docker builder prune -f --filter "until=72h" --keep-storage=2GB >/dev/null 2>&1 || true
 echo "CRUX_DEPLOY_OK"

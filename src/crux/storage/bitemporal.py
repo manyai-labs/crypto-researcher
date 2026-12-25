@@ -2455,9 +2455,11 @@ class BiTemporalStore:
         whale_retention_days: int = 90,
         funding_retention_days: int = 90,
         feature_retention_days: int = 180,
+        ticks_retention_days: int = 3,
         now: datetime | None = None,
     ) -> dict[str, int]:
         """Atomically prune stale unreferenced evidence_receipts, event_log, whale, funding, and feature snapshots."""
+        _ = ticks_retention_days
         if now is None:
             ref_now = datetime.now(timezone.utc)
         else:

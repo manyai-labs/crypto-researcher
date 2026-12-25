@@ -472,11 +472,24 @@ class PostgresStore:
                     "SELECT create_hypertable('whale_position_snapshots', 'snapshot_ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
                 )
                 conn.execute(
-                    "SELECT create_hypertable('live_price_ticks', 'ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
+                    "SELECT create_hypertable('live_price_ticks', 'ts_utc', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE, migrate_data => TRUE)"
                 )
                 conn.execute(
                     "SELECT create_hypertable('hl_funding_history', 'ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
                 )
+                # Attach 1-day chunking + native 3-day TimescaleDB chunk retention to live_price_ticks in a savepoint
+                try:
+                    conn.execute("SAVEPOINT sp_ts_retention")
+                    conn.execute(
+                        "SELECT set_chunk_time_interval('live_price_ticks', INTERVAL '1 day')"
+                    )
+                    conn.execute(
+                        "SELECT add_retention_policy('live_price_ticks', INTERVAL '3 days', if_not_exists => TRUE)"
+                    )
+                    conn.execute("RELEASE SAVEPOINT sp_ts_retention")
+                except Exception:
+                    conn.execute("ROLLBACK TO SAVEPOINT sp_ts_retention")
+                    conn.execute("RELEASE SAVEPOINT sp_ts_retention")
                 conn.commit()
                 self.timescaledb_enabled = True
             except Exception:
@@ -2412,6 +2425,7 @@ class PostgresStore:
         whale_retention_days: int = 90,
         funding_retention_days: int = 90,
         feature_retention_days: int = 180,
+        ticks_retention_days: int = 3,
         now: datetime | None = None,
     ) -> dict[str, int]:
         ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -2419,7 +2433,7 @@ class PostgresStore:
         whale_cutoff_dt = ref_now - timedelta(days=max(7, whale_retention_days))
         funding_cutoff_dt = ref_now - timedelta(days=max(7, funding_retention_days))
         feature_cutoff_iso = (ref_now - timedelta(days=max(14, feature_retention_days))).isoformat()
-        ticks_cutoff_dt = ref_now - timedelta(days=7)
+        ticks_cutoff_dt = ref_now - timedelta(days=max(1, ticks_retention_days))
 
         with self._pool.connection() as conn:
             try:
@@ -2467,6 +2481,25 @@ class PostgresStore:
                     )
                     pruned_receipts += int(cur.rowcount or 0)
                 cur_ev = conn.execute("DELETE FROM event_log WHERE observed_at_utc < %s", (cutoff_iso,))
+                chunks_dropped = 0
+                if self.timescaledb_enabled:
+                    # Drop fully expired TimescaleDB chunks first so OS disk blocks are immediately reclaimed
+                    for ht_name, ht_cutoff in (
+                        ("live_price_ticks", ticks_cutoff_dt),
+                        ("whale_position_snapshots", whale_cutoff_dt),
+                        ("hl_funding_history", funding_cutoff_dt),
+                    ):
+                        try:
+                            conn.execute("SAVEPOINT sp_drop_chunk")
+                            dropped_rows = conn.execute(
+                                "SELECT drop_chunks(%s::regclass, older_than => %s)",
+                                (ht_name, ht_cutoff),
+                            ).fetchall()
+                            chunks_dropped += len(dropped_rows)
+                            conn.execute("RELEASE SAVEPOINT sp_drop_chunk")
+                        except Exception:
+                            conn.execute("ROLLBACK TO SAVEPOINT sp_drop_chunk")
+                            conn.execute("RELEASE SAVEPOINT sp_drop_chunk")
                 cur_wh = conn.execute("DELETE FROM whale_position_snapshots WHERE snapshot_ts_utc < %s", (whale_cutoff_dt,))
                 cur_tk = conn.execute("DELETE FROM live_price_ticks WHERE ts_utc < %s", (ticks_cutoff_dt,))
                 cur_fn = conn.execute("DELETE FROM hl_funding_history WHERE ts_utc < %s", (funding_cutoff_dt,))
@@ -2479,6 +2512,7 @@ class PostgresStore:
                     "live_ticks_pruned": int(cur_tk.rowcount or 0),
                     "funding_history_pruned": int(cur_fn.rowcount or 0),
                     "feature_snapshots_pruned": int(cur_ft.rowcount or 0),
+                    "chunks_dropped": chunks_dropped,
                 }
             except Exception:
                 conn.rollback()

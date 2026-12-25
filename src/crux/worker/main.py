@@ -70,6 +70,7 @@ class CruxWorker:
         self.started_at_utc = datetime.now(timezone.utc)
         self.scan_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+        self.record_price_ticks = os.getenv("CRUX_RECORD_PRICE_TICKS", "0").strip() == "1"
         self._last_tick_persist_mono: float | None = None
         self._last_trigger_mono: float | None = None
         self._scan_backoff_sec: float = 0.0
@@ -97,7 +98,9 @@ class CruxWorker:
     async def _on_ws_ticks(self, mids: dict[str, Decimal], now: datetime) -> None:
         store = self._store()
         mono = time.monotonic()
-        record_ticks = self._last_tick_persist_mono is None or (mono - self._last_tick_persist_mono) >= 30.0
+        record_ticks = self.record_price_ticks and (
+            self._last_tick_persist_mono is None or (mono - self._last_tick_persist_mono) >= 30.0
+        )
         if record_ticks:
             self._last_tick_persist_mono = mono
         # Run synchronous DB write off the asyncio event loop

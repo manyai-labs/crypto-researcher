@@ -17,10 +17,17 @@
 #   TELEGRAM_CHAT_ID=...
 #   VENICE_API_KEY=...
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: timescale/timescaledb:latest-pg16
     mem_limit: 1536m
+    logging: *default-logging
     environment:
       - POSTGRES_DB=${CRUX_POSTGRES_DB:-crux}
       - POSTGRES_USER=${CRUX_POSTGRES_USER:-crux}
@@ -42,6 +49,7 @@ services:
   data-proxy:
     profiles: ["sandbox"]
     mem_limit: 512m
+    logging: *default-logging
     build:
       context: ..
       dockerfile: docker/sandbox.Dockerfile
@@ -70,6 +78,7 @@ services:
 
   crux-dashboard:
     mem_limit: 768m
+    logging: *default-logging
     build:
       context: ..
       dockerfile: docker/sandbox.Dockerfile
@@ -106,6 +115,7 @@ services:
       - CRUX_WATCHDOG_SCOPE=${CRUX_WATCHDOG_SCOPE:-portfolio}
       - CRUX_WATCHDOG_INTERVAL_SEC=${CRUX_WATCHDOG_INTERVAL_SEC:-300}
       - CRUX_WATCHDOG_NOTIFY=${CRUX_WATCHDOG_NOTIFY:-1}
+      - CRUX_RECORD_PRICE_TICKS=${CRUX_RECORD_PRICE_TICKS:-0}
       - CRUX_AUTO_PAPER_TRADE=${CRUX_AUTO_PAPER_TRADE:-1}
       - CRUX_PAPER_SIZE_USD=${CRUX_PAPER_SIZE_USD:-1000}
       - CRUX_PAPER_MIN_SCORE=${CRUX_PAPER_MIN_SCORE:-75}
@@ -136,6 +146,7 @@ services:
 
   crux-worker:
     mem_limit: 1024m
+    logging: *default-logging
     build:
       context: ..
       dockerfile: docker/sandbox.Dockerfile
@@ -164,6 +175,7 @@ services:
       - CRUX_WATCHDOG_SCOPE=${CRUX_WATCHDOG_SCOPE:-portfolio}
       - CRUX_WATCHDOG_INTERVAL_SEC=${CRUX_WATCHDOG_INTERVAL_SEC:-300}
       - CRUX_WATCHDOG_NOTIFY=${CRUX_WATCHDOG_NOTIFY:-1}
+      - CRUX_RECORD_PRICE_TICKS=${CRUX_RECORD_PRICE_TICKS:-0}
       - CRUX_AUTO_PAPER_TRADE=${CRUX_AUTO_PAPER_TRADE:-1}
       - CRUX_PAPER_SIZE_USD=${CRUX_PAPER_SIZE_USD:-1000}
       - CRUX_PAPER_MIN_SCORE=${CRUX_PAPER_MIN_SCORE:-75}
@@ -201,6 +213,7 @@ services:
   caddy:
     image: caddy:2-alpine
     profiles: ["standalone-https"]
+    logging: *default-logging
     depends_on:
       crux-dashboard:
         condition: service_healthy
