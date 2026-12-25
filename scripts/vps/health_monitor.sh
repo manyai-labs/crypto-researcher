@@ -139,13 +139,32 @@ discover_edge_domains() {
 
 measure_crux_storage_mb() {
   local total_kb=0
-  local path kb vol mp cname lp
+  local path kb vol mp cname lp canon_crux canon_bak
+  local -a dirs_to_sum=()
 
-  for path in "$CRUX_DIR" "$BACKUP_DIR"; do
-    if [[ -d "$path" ]]; then
-      kb="$( (du -sk "$path" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
-      total_kb=$((total_kb + kb))
+  canon_crux=""
+  canon_bak=""
+  [[ -d "$CRUX_DIR" ]] && canon_crux="$(readlink -f "$CRUX_DIR" 2>/dev/null || printf '%s' "${CRUX_DIR%/}")"
+  [[ -d "$BACKUP_DIR" ]] && canon_bak="$(readlink -f "$BACKUP_DIR" 2>/dev/null || printf '%s' "${BACKUP_DIR%/}")"
+
+  # Avoid double-counting when CRUX_BACKUP_DIR and CRUX_DIR are identical or nested inside one another
+  if [[ -n "$canon_crux" && -n "$canon_bak" ]]; then
+    if [[ "$canon_crux" == "$canon_bak" || "$canon_bak" == "$canon_crux"/* ]]; then
+      dirs_to_sum=("$canon_crux")
+    elif [[ "$canon_crux" == "$canon_bak"/* ]]; then
+      dirs_to_sum=("$canon_bak")
+    else
+      dirs_to_sum=("$canon_crux" "$canon_bak")
     fi
+  elif [[ -n "$canon_crux" ]]; then
+    dirs_to_sum=("$canon_crux")
+  elif [[ -n "$canon_bak" ]]; then
+    dirs_to_sum=("$canon_bak")
+  fi
+
+  for path in "${dirs_to_sum[@]}"; do
+    kb="$( (du -sk "$path" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
+    total_kb=$((total_kb + kb))
   done
 
   for vol in crux_crux_pgdata crux_crux_runtime crux_caddy_data crux_caddy_config; do
@@ -163,7 +182,7 @@ measure_crux_storage_mb() {
     "${CRUX_PROXY_CONTAINER:-crux-data-proxy-1}"; do
     lp="$(docker inspect -f '{{.LogPath}}' "$cname" 2>/dev/null || true)"
     if [[ -n "$lp" && -f "$lp" ]]; then
-      kb="$( (du -sk "$lp" 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
+      kb="$( (du -skc "${lp}"* 2>/dev/null || true) | awk 'END {print ($1+0)}' )"
       total_kb=$((total_kb + kb))
     fi
   done
@@ -172,21 +191,25 @@ measure_crux_storage_mb() {
 }
 
 reclaim_crux_storage() {
-  [[ "$DRY_RUN" == "1" ]] && return 0
+  if [[ "$DRY_RUN" == "1" ]]; then
+    return 0
+  fi
   local pg_c="${CRUX_POSTGRES_CONTAINER:-crux-postgres-1}"
   local dash_c="${CRUX_DASHBOARD_CONTAINER:-crux-crux-dashboard-1}"
   local pg_user pg_db
+  local -a enc_files=()
   pg_user="$(read_env_var CRUX_POSTGRES_USER)"
   pg_user="${pg_user:-crux}"
   pg_db="$(read_env_var CRUX_POSTGRES_DB)"
   pg_db="${pg_db:-crux}"
 
   if docker inspect -f '{{.State.Running}}' "$pg_c" 2>/dev/null | grep -qx "true"; then
-    docker exec "$pg_c" psql -U "$pg_user" -d "$pg_db" -c \
+    timeout 30s docker exec -e PGOPTIONS="-c lock_timeout=10000 -c statement_timeout=25000" "$pg_c" \
+      psql -U "$pg_user" -d "$pg_db" -c \
       "SELECT drop_chunks('live_price_ticks', older_than => NOW() - INTERVAL '24 hours');" >/dev/null 2>&1 || true
   fi
   if docker inspect -f '{{.State.Running}}' "$dash_c" 2>/dev/null | grep -qx "true"; then
-    docker exec "$dash_c" python -c \
+    timeout 45s docker exec -e PGOPTIONS="-c lock_timeout=10000 -c statement_timeout=35000" "$dash_c" python -c \
       "from crux.storage.factory import get_store; from crux.storage.postgres import close_all_postgres_pools
 try:
     get_store('/runtime/crux.db').prune_old_runtime_rows()
@@ -200,8 +223,8 @@ finally:
       enc_files=("${enc_files[@]:1}")
     done
   fi
-  docker image prune -f >/dev/null 2>&1 || true
-  docker builder prune -f --filter "until=72h" --keep-storage=2GB >/dev/null 2>&1 || true
+  timeout 30s docker image prune -f >/dev/null 2>&1 || true
+  timeout 30s docker builder prune -f --filter "until=72h" --keep-storage=2GB >/dev/null 2>&1 || true
 }
 
 mkdir -p "$STATE_DIR"

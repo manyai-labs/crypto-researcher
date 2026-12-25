@@ -418,6 +418,7 @@ def test_vps_storage_caps_defaults_and_drop_chunks_guardrails(
 
     pg_src = Path("src/crux/storage/postgres.py").read_text(encoding="utf-8")
     assert "add_retention_policy('live_price_ticks'" in pg_src
+    assert "set_chunk_time_interval('live_price_ticks', INTERVAL '1 day')" in pg_src
     assert "SELECT drop_chunks(%s::regclass, older_than => %s)" in pg_src
 
     compose_src = Path("docker/docker-compose.prod.yml").read_text(encoding="utf-8")
@@ -430,6 +431,9 @@ def test_vps_storage_caps_defaults_and_drop_chunks_guardrails(
     assert "CRUX_STORAGE_HARD_CAP_GB:-45" in monitor_src
     assert "measure_crux_storage_mb" in monitor_src
     assert "reclaim_crux_storage" in monitor_src
+    assert "timeout 30s docker exec" in monitor_src
+    assert "lock_timeout=10000" in monitor_src
+    assert 'canon_bak" == "$canon_crux"/*' in monitor_src
 
     backup_src = Path("scripts/vps/backup_crux_ledger.sh").read_text(encoding="utf-8")
     assert "CRUX_BACKUP_MAX_TOTAL_MB:-4096" in backup_src

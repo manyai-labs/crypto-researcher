@@ -472,14 +472,17 @@ class PostgresStore:
                     "SELECT create_hypertable('whale_position_snapshots', 'snapshot_ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
                 )
                 conn.execute(
-                    "SELECT create_hypertable('live_price_ticks', 'ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
+                    "SELECT create_hypertable('live_price_ticks', 'ts_utc', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE, migrate_data => TRUE)"
                 )
                 conn.execute(
                     "SELECT create_hypertable('hl_funding_history', 'ts_utc', if_not_exists => TRUE, migrate_data => TRUE)"
                 )
-                # Attach native 3-day TimescaleDB chunk retention to live_price_ticks in a savepoint
+                # Attach 1-day chunking + native 3-day TimescaleDB chunk retention to live_price_ticks in a savepoint
                 try:
                     conn.execute("SAVEPOINT sp_ts_retention")
+                    conn.execute(
+                        "SELECT set_chunk_time_interval('live_price_ticks', INTERVAL '1 day')"
+                    )
                     conn.execute(
                         "SELECT add_retention_policy('live_price_ticks', INTERVAL '3 days', if_not_exists => TRUE)"
                     )
